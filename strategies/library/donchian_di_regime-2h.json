@@ -2,7 +2,7 @@
   "manifest": {
     "id": "donchian_di_regime-2h",
     "display_name": "Donchian-DI Regime (2h)",
-    "plain_summary": "Donchian-DI with softer ADX gate (>20) + rangebound-cancellation: only trades when ADX trend exists.",
+    "plain_summary": "40-bar Donchian breakout with DI confirmation, ADX(14)>22, ATR%>0.4 and RVOL>1.0.",
     "creator": "@latentwill",
     "template": "donchian_di_regime",
     "regime_fit": [
@@ -92,12 +92,17 @@
         {
           "lhs": "adx_14",
           "op": ">",
-          "rhs": 20
+          "rhs": 22
+        },
+        {
+          "lhs": "atr_pct_14",
+          "op": ">",
+          "rhs": 0.4
         },
         {
           "lhs": "rvol_20",
           "op": ">",
-          "rhs": 1.2
+          "rhs": 1.0
         }
       ]
     },

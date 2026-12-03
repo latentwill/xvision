@@ -2,7 +2,7 @@
   "manifest": {
     "id": "supertrend_atr-15m",
     "display_name": "SuperTrend-ATR (15m)",
-    "plain_summary": "SuperTrend(10,3.0) direction flip with ATR%>0.5 + RVOL>1. Filter-gated LLM adjudicates trend start vs fakeout.",
+    "plain_summary": "SuperTrend(10,3.0) breakout with ADX(14)>18, ATR%>0.4 and RVOL>0.8. The trader confirms or vetoes the signal.",
     "creator": "@latentwill",
     "template": "supertrend_atr",
     "regime_fit": [
@@ -85,14 +85,19 @@
           "rhs": "supertrend_10_30"
         },
         {
+          "lhs": "adx_14",
+          "op": ">",
+          "rhs": 18
+        },
+        {
           "lhs": "atr_pct_14",
           "op": ">",
-          "rhs": 0.5
+          "rhs": 0.4
         },
         {
           "lhs": "rvol_20",
           "op": ">",
-          "rhs": 1.0
+          "rhs": 0.8
         }
       ]
     },
@@ -102,13 +107,14 @@
       "tags": [
         "trend",
         "flip",
+        "regime-gated",
         "volatility"
       ],
       "context": [
         "close",
         "supertrend_10_30",
-        "atr_pct_14",
         "adx_14",
+        "atr_pct_14",
         "rvol_20"
       ]
     }
