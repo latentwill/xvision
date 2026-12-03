@@ -40,6 +40,7 @@ pub struct BrokersReport {
     pub byreal_spot: BrokerEntry,
     pub degen_arena: BrokerEntry,
     pub hyperliquid: BrokerEntry,
+    pub aster: BrokerEntry,
 }
 
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
@@ -190,6 +191,54 @@ pub struct HyperliquidStored {
     pub network: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SetAsterReq {
+    pub api_key: String,
+    pub account_address: String,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AsterCredentials {
+    pub api_key: String,
+    pub account_address: String,
+    pub network: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct AsterStored {
+    pub stored: bool,
+    pub stored_key_id_suffix: Option<String>,
+    pub network: Option<String>,
+    pub base_url: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ResolvedAsterCredentials {
+    pub api_key: String,
+    pub account_address: String,
+    pub network: String,
+    pub base_url: Option<String>,
+    pub source: &'static str,
+}
+
+impl ResolvedAsterCredentials {
+    pub(crate) fn client(&self) -> ApiResult<xvision_execution::aster::ReqwestAsterApi> {
+        xvision_execution::aster::ReqwestAsterApi::from_credentials(
+            &self.api_key,
+            &self.account_address,
+            &self.network,
+            self.base_url.as_deref(),
+        )
+        .map_err(|e| ApiError::Validation(e.to_string()))
+    }
+}
+
 /// Request body for `set_orderly`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SetOrderlyReq {
@@ -240,7 +289,7 @@ pub struct OrderlyCredentials {
 
 /// On-disk file containing optional `[alpaca]` / `[byreal]` / `[byreal_spot]`
 /// / `[degen_arena]` / `[hyperliquid]` / `[orderly]` sections.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct BrokersSecretsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alpaca: Option<AlpacaCredentials>,
@@ -254,6 +303,8 @@ struct BrokersSecretsFile {
     hyperliquid: Option<HyperliquidCredentials>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     orderly: Option<OrderlyCredentials>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aster: Option<AsterCredentials>,
 }
 
 /// Request body for `set_alpaca`. Mirrors `AlpacaCredentials` but is
@@ -359,7 +410,11 @@ pub async fn get(ctx: &ApiContext) -> ApiResult<BrokersReport> {
 }
 
 async fn get_inner(xvn_home: &Path) -> ApiResult<BrokersReport> {
-    let stored = load_brokers_secrets(xvn_home).await?;
+    // Reporting can degrade; signing and mutations must never assume an unreadable store is empty.
+    let stored = load_brokers_secrets(xvn_home).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "cannot report stored broker credentials");
+        BrokersSecretsFile::default()
+    });
     Ok(BrokersReport {
         alpaca: alpaca_entry(stored.alpaca.as_ref()),
         orderly: orderly_entry(stored.orderly.as_ref()),
@@ -367,6 +422,7 @@ async fn get_inner(xvn_home: &Path) -> ApiResult<BrokersReport> {
         byreal_spot: byreal_spot_entry(stored.byreal_spot.as_ref()),
         degen_arena: degen_arena_entry(stored.degen_arena.as_ref()),
         hyperliquid: hyperliquid_entry(stored.hyperliquid.as_ref()),
+        aster: aster_entry(stored.aster.as_ref()),
     })
 }
 
@@ -535,6 +591,23 @@ fn hyperliquid_entry(stored: Option<&HyperliquidCredentials>) -> BrokerEntry {
     }
 }
 
+fn aster_entry(stored: Option<&AsterCredentials>) -> BrokerEntry {
+    let credentials = vec![cred("ASTER_API_KEY"), cred("ASTER_ACCOUNT_ADDRESS")];
+    BrokerEntry {
+        name: "Aster".into(),
+        kind: "aster".into(),
+        configured: stored.is_some() || credentials.iter().all(|c| c.is_set),
+        credentials,
+        stored: stored.is_some(),
+        stored_key_id_suffix: stored.map(|c| last4(&c.api_key)),
+        base_url: match stored {
+            Some(c) => c.base_url.clone(),
+            None => env::var("ASTER_BASE_URL").ok(),
+        },
+        note: Some("Aster perpetuals — use a trade-only signer and One-Way Mode.".into()),
+    }
+}
+
 fn cred(env_var: &str) -> CredentialRef {
     CredentialRef {
         env_var: env_var.into(),
@@ -566,65 +639,41 @@ fn brokers_secrets_path(xvn_home: &Path) -> PathBuf {
     xvn_home.join("secrets").join("brokers.toml")
 }
 
-/// Load the full secrets file. Missing or unreadable file → `Default` (no
-/// sections). Any I/O error other than `NotFound` (e.g. `EACCES` on a
-/// permission-denied `secrets/` directory, or `ENOTDIR` on a bad mount) is
-/// treated the same as "file absent": the broker dashboard renders the
-/// unconfigured state and the operator can set credentials from there. The
-/// error is logged at debug level so it's visible in verbose output without
-/// causing `settings.broker.load.error` on every page load (W27).
+/// Only a missing file permits credential resolution to fall back to the environment.
 async fn load_brokers_secrets(xvn_home: &Path) -> ApiResult<BrokersSecretsFile> {
     let path = brokers_secrets_path(xvn_home);
     match tokio::fs::read_to_string(&path).await {
         Ok(s) => toml::from_str::<BrokersSecretsFile>(&s)
-            .map_err(|e| ApiError::Internal(format!("parse {}: {e}", path.display()))),
+            .map_err(|_| ApiError::Internal(format!("invalid broker credentials TOML: {}", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BrokersSecretsFile::default()),
-        Err(e) => {
-            // Non-NotFound I/O errors (permission denied, ENOTDIR on bad
-            // mounts, etc.) are treated as "no config exists" rather than a
-            // hard error, so a cold install without a `secrets/` directory
-            // always renders the unconfigured state. The diagnostic is
-            // preserved at debug level for operator inspection.
-            tracing::debug!(
-                path = %path.display(),
-                error = %e,
-                "brokers.toml unreadable (treating as absent); \
-                 set credentials in Settings → Brokers to persist them"
-            );
-            Ok(BrokersSecretsFile::default())
-        }
+        Err(e) => Err(ApiError::Internal(format!("read {}: {e}", path.display()))),
     }
 }
 
-async fn save_brokers_secrets(xvn_home: &Path, file: &BrokersSecretsFile) -> ApiResult<()> {
+async fn mutate_brokers_secrets(xvn_home: &Path, update: impl FnOnce(&mut BrokersSecretsFile)) -> ApiResult<()> {
+    use tokio::io::AsyncWriteExt;
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    let _guard = LOCK.lock().await;
+    let mut file = load_brokers_secrets(xvn_home).await?;
+    update(&mut file);
     let path = brokers_secrets_path(xvn_home);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| ApiError::Internal(format!("mkdir {}: {e}", parent.display())))?;
-    }
-    let serialized = toml::to_string_pretty(file)
-        .map_err(|e| ApiError::Internal(format!("serialize brokers secrets: {e}")))?;
-    tokio::fs::write(&path, serialized)
+    let parent = path.parent().expect("brokers.toml has a secrets directory");
+    tokio::fs::create_dir_all(parent)
         .await
-        .map_err(|e| ApiError::Internal(format!("write {}: {e}", path.display())))?;
-    set_owner_only(&path)?;
-    Ok(())
-}
-
-/// Apply mode 0600 to a freshly-written secrets file on Unix. On
-/// non-Unix platforms this is a no-op — Windows ACLs require a
-/// different approach and v1 paper mode is Unix-targeted.
-#[cfg(unix)]
-fn set_owner_only(path: &Path) -> ApiResult<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(path, perms)
-        .map_err(|e| ApiError::Internal(format!("chmod 600 {}: {e}", path.display())))
-}
-
-#[cfg(not(unix))]
-fn set_owner_only(_path: &Path) -> ApiResult<()> {
+        .map_err(|e| ApiError::Internal(format!("mkdir {}: {e}", parent.display())))?;
+    let serialized = toml::to_string_pretty(&file)
+        .map_err(|e| ApiError::Internal(format!("serialize brokers secrets: {e}")))?;
+    let io_error = |e| ApiError::Internal(format!("write {}: {e}", path.display()));
+    // NamedTempFile uses exclusive creation and mode 0600 on Unix. TempPath
+    // removes the incomplete file on error or task cancellation.
+    let (temp, temp_path) = tempfile::NamedTempFile::new_in(parent).map_err(io_error)?.into_parts();
+    let mut temp = tokio::fs::File::from_std(temp);
+    temp.write_all(serialized.as_bytes()).await.map_err(io_error)?;
+    temp.flush().await.map_err(io_error)?;
+    temp.sync_all().await.map_err(io_error)?;
+    drop(temp);
+    temp_path.persist(&path).map_err(|e| io_error(e.error))?;
     Ok(())
 }
 
@@ -797,18 +846,17 @@ async fn set_alpaca_inner(xvn_home: &Path, req: SetAlpacaReq) -> ApiResult<Alpac
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut file = load_brokers_secrets(xvn_home).await?;
     let creds = AlpacaCredentials {
         api_key_id: req.api_key_id.trim().to_string(),
         api_secret_key: req.api_secret_key.trim().to_string(),
         base_url: base_url.clone(),
     };
-    file.alpaca = Some(creds.clone());
-    save_brokers_secrets(xvn_home, &file).await?;
+    let suffix = last4(&creds.api_key_id);
+    mutate_brokers_secrets(xvn_home, |file| file.alpaca = Some(creds)).await?;
 
     Ok(AlpacaStored {
         stored: true,
-        stored_key_id_suffix: Some(last4(&creds.api_key_id)),
+        stored_key_id_suffix: Some(suffix),
         base_url,
     })
 }
@@ -836,9 +884,7 @@ pub async fn clear_alpaca(ctx: &ApiContext) -> ApiResult<AlpacaStored> {
 }
 
 async fn clear_alpaca_inner(xvn_home: &Path) -> ApiResult<AlpacaStored> {
-    let mut file = load_brokers_secrets(xvn_home).await?;
-    file.alpaca = None;
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.alpaca = None).await?;
     Ok(AlpacaStored {
         stored: false,
         stored_key_id_suffix: None,
@@ -935,17 +981,16 @@ async fn set_byreal_inner(xvn_home: &Path, req: SetByrealReq) -> ApiResult<Byrea
         .as_ref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let mut file = load_brokers_secrets(xvn_home).await?;
     let creds = ByrealCredentials {
         private_key: req.private_key.trim().to_string(),
         network: network.clone(),
         account,
     };
-    file.byreal = Some(creds.clone());
-    save_brokers_secrets(xvn_home, &file).await?;
+    let suffix = last4(&creds.private_key);
+    mutate_brokers_secrets(xvn_home, |file| file.byreal = Some(creds)).await?;
     Ok(ByrealStored {
         stored: true,
-        stored_key_id_suffix: Some(last4(&creds.private_key)),
+        stored_key_id_suffix: Some(suffix),
         network,
     })
 }
@@ -972,9 +1017,7 @@ pub async fn clear_byreal(ctx: &ApiContext) -> ApiResult<ByrealStored> {
 }
 
 async fn clear_byreal_inner(xvn_home: &Path) -> ApiResult<ByrealStored> {
-    let mut file = load_brokers_secrets(xvn_home).await?;
-    file.byreal = None;
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.byreal = None).await?;
     Ok(ByrealStored {
         stored: false,
         stored_key_id_suffix: None,
@@ -1021,16 +1064,15 @@ async fn set_byreal_spot_inner(xvn_home: &Path, req: SetByrealSpotReq) -> ApiRes
         .as_ref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let mut file = load_brokers_secrets(xvn_home).await?;
     let creds = ByrealSpotCredentials {
         private_key: req.private_key.trim().to_string(),
         network: network.clone(),
     };
-    file.byreal_spot = Some(creds.clone());
-    save_brokers_secrets(xvn_home, &file).await?;
+    let suffix = last4(&creds.private_key);
+    mutate_brokers_secrets(xvn_home, |file| file.byreal_spot = Some(creds)).await?;
     Ok(ByrealSpotStored {
         stored: true,
-        stored_key_id_suffix: Some(last4(&creds.private_key)),
+        stored_key_id_suffix: Some(suffix),
         network,
     })
 }
@@ -1057,9 +1099,7 @@ pub async fn clear_byreal_spot(ctx: &ApiContext) -> ApiResult<ByrealSpotStored> 
 }
 
 async fn clear_byreal_spot_inner(xvn_home: &Path) -> ApiResult<ByrealSpotStored> {
-    let mut file = load_brokers_secrets(xvn_home).await?;
-    file.byreal_spot = None;
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.byreal_spot = None).await?;
     Ok(ByrealSpotStored {
         stored: false,
         stored_key_id_suffix: None,
@@ -1197,15 +1237,13 @@ async fn set_degen_arena_inner(xvn_home: &Path, req: SetDegenArenaReq) -> ApiRes
             "network must be \"testnet\" or \"mainnet\"".into(),
         ));
     }
-    let mut file = load_brokers_secrets(xvn_home).await?;
     let creds = DegenArenaCredentials {
         api_key: req.api_key.trim().to_string(),
         account_address: req.account_address.trim().to_string(),
         network: network.clone(),
     };
     let suffix = last4(&creds.api_key);
-    file.degen_arena = Some(creds);
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.degen_arena = Some(creds)).await?;
     Ok(DegenArenaStored {
         ok: true,
         stored_key_suffix: Some(suffix),
@@ -1235,13 +1273,166 @@ pub async fn clear_degen_arena(ctx: &ApiContext) -> ApiResult<DegenArenaStored> 
 }
 
 async fn clear_degen_arena_inner(xvn_home: &Path) -> ApiResult<DegenArenaStored> {
-    let mut file = load_brokers_secrets(xvn_home).await?;
-    file.degen_arena = None;
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.degen_arena = None).await?;
     Ok(DegenArenaStored {
         ok: false,
         stored_key_suffix: None,
         network: None,
+    })
+}
+
+// Aster secrets are resolved as a unit: never combine an environment key with a stored account or network.
+pub async fn resolve_aster_credentials(xvn_home: &Path) -> ApiResult<Option<ResolvedAsterCredentials>> {
+    let (creds, source) = match load_brokers_secrets(xvn_home).await?.aster {
+        Some(creds) => (creds, "store"),
+        None => {
+            let value = |name| env::var(name).ok().filter(|s| !s.trim().is_empty());
+            let (Some(api_key), Some(account_address)) =
+                (value("ASTER_API_KEY"), value("ASTER_ACCOUNT_ADDRESS"))
+            else {
+                return Ok(None);
+            };
+            (
+                AsterCredentials {
+                    api_key,
+                    account_address,
+                    network: value("ASTER_NETWORK").unwrap_or_else(|| "mainnet".into()),
+                    base_url: value("ASTER_BASE_URL"),
+                },
+                "env",
+            )
+        }
+    };
+    Ok(Some(ResolvedAsterCredentials {
+        network: aster_network(Some(&creds.network))?,
+        api_key: creds.api_key,
+        account_address: creds.account_address,
+        base_url: creds.base_url,
+        source,
+    }))
+}
+
+fn aster_network(raw: Option<&str>) -> ApiResult<String> {
+    let net = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mainnet")
+        .to_ascii_lowercase();
+    match net.as_str() {
+        "mainnet" | "testnet" => Ok(net),
+        _ => Err(ApiError::Validation(
+            "ASTER_NETWORK must be mainnet or testnet".into(),
+        )),
+    }
+}
+
+pub async fn set_aster(ctx: &ApiContext, req: SetAsterReq) -> ApiResult<AsterStored> {
+    update_aster(ctx, Some(req)).await
+}
+
+pub async fn clear_aster(ctx: &ApiContext) -> ApiResult<AsterStored> {
+    update_aster(ctx, None).await
+}
+
+async fn update_aster(ctx: &ApiContext, req: Option<SetAsterReq>) -> ApiResult<AsterStored> {
+    use xvision_execution::aster::ReqwestAsterApi;
+    let start = Instant::now();
+    let event = if req.is_some() {
+        "brokers.set_aster"
+    } else {
+        "brokers.clear_aster"
+    };
+    let result: ApiResult<_> = async {
+        let mut stored = AsterStored::default();
+        let creds = if let Some(req) = req {
+            let network = aster_network(req.network.as_deref())?;
+            let base_url = req
+                .base_url
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            ReqwestAsterApi::from_credentials(
+                &req.api_key,
+                &req.account_address,
+                &network,
+                base_url.as_deref(),
+            )
+            .map_err(|e| ApiError::Validation(e.to_string()))?;
+            stored = AsterStored {
+                stored: true,
+                stored_key_id_suffix: Some(last4(&req.api_key)),
+                network: Some(network.clone()),
+                base_url: base_url.clone(),
+            };
+            Some(AsterCredentials {
+                api_key: req.api_key,
+                account_address: req.account_address,
+                network,
+                base_url,
+            })
+        } else {
+            None
+        };
+        mutate_brokers_secrets(&ctx.xvn_home, |file| file.aster = creds).await?;
+        Ok(stored)
+    }
+    .await;
+    let outcome = match &result {
+        Ok(_) => Outcome::Ok,
+        Err(e) => Outcome::Error(e.to_string()),
+    };
+    let _ = audit::record(
+        ctx,
+        "settings",
+        event,
+        Some("aster"),
+        None,
+        outcome,
+        start.elapsed().as_millis() as i64,
+    )
+    .await;
+    result
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerTestReport {
+    pub ok: bool,
+    pub latency_ms: u32,
+    pub equity: Option<f64>,
+    pub error: Option<String>,
+}
+
+pub async fn test_aster_connection(xvn_home: &Path) -> ApiResult<BrokerTestReport> {
+    use xvision_execution::aster::AsterApi;
+    let start = Instant::now();
+    let probe: ApiResult<_> = async {
+        let creds = resolve_aster_credentials(xvn_home)
+            .await?
+            .ok_or_else(|| ApiError::Validation("Aster credentials not configured".into()))?;
+        let api = creds.client()?;
+        let (account, mode) = tokio::try_join!(api.account_summary(), api.position_mode())
+            .map_err(|e| ApiError::Validation(e.to_string()))?;
+        if mode.dual_side_position {
+            return Err(ApiError::Validation(
+                "Aster Hedge Mode is active; switch to One-Way Mode".into(),
+            ));
+        }
+        Ok(account.total_margin_balance)
+    }
+    .await;
+    let latency_ms = start.elapsed().as_millis() as u32;
+    Ok(match probe {
+        Ok(equity) => BrokerTestReport {
+            ok: true,
+            latency_ms,
+            equity: Some(equity),
+            error: None,
+        },
+        Err(e) => BrokerTestReport {
+            ok: false,
+            latency_ms,
+            equity: None,
+            error: Some(e.to_string()),
+        },
     })
 }
 
@@ -1350,15 +1541,13 @@ async fn set_hyperliquid_inner(xvn_home: &Path, req: SetHyperliquidReq) -> ApiRe
             "network must be \"testnet\" or \"mainnet\"".into(),
         ));
     }
-    let mut file = load_brokers_secrets(xvn_home).await?;
     let creds = HyperliquidCredentials {
         api_key: req.api_key.trim().to_string(),
         account_address: req.account_address.trim().to_string(),
         network: network.clone(),
     };
     let suffix = last4(&creds.api_key);
-    file.hyperliquid = Some(creds);
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.hyperliquid = Some(creds)).await?;
     Ok(HyperliquidStored {
         stored: true,
         stored_key_id_suffix: Some(suffix),
@@ -1388,9 +1577,7 @@ pub async fn clear_hyperliquid(ctx: &ApiContext) -> ApiResult<HyperliquidStored>
 }
 
 async fn clear_hyperliquid_inner(xvn_home: &Path) -> ApiResult<HyperliquidStored> {
-    let mut file = load_brokers_secrets(xvn_home).await?;
-    file.hyperliquid = None;
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.hyperliquid = None).await?;
     Ok(HyperliquidStored {
         stored: false,
         stored_key_id_suffix: None,
@@ -1497,7 +1684,6 @@ async fn set_orderly_inner(xvn_home: &Path, req: SetOrderlyReq) -> ApiResult<Ord
         .as_ref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let mut file = load_brokers_secrets(xvn_home).await?;
     let creds = OrderlyCredentials {
         api_key: req.api_key.trim().to_string(),
         api_secret: req.api_secret.trim().to_string(),
@@ -1505,8 +1691,7 @@ async fn set_orderly_inner(xvn_home: &Path, req: SetOrderlyReq) -> ApiResult<Ord
         base_url: base_url.clone(),
     };
     let suffix = last4(&creds.api_key);
-    file.orderly = Some(creds);
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.orderly = Some(creds)).await?;
     Ok(OrderlyStored {
         stored: true,
         stored_key_id_suffix: Some(suffix),
@@ -1536,9 +1721,7 @@ pub async fn clear_orderly(ctx: &ApiContext) -> ApiResult<OrderlyStored> {
 }
 
 async fn clear_orderly_inner(xvn_home: &Path) -> ApiResult<OrderlyStored> {
-    let mut file = load_brokers_secrets(xvn_home).await?;
-    file.orderly = None;
-    save_brokers_secrets(xvn_home, &file).await?;
+    mutate_brokers_secrets(xvn_home, |file| file.orderly = None).await?;
     Ok(OrderlyStored {
         stored: false,
         stored_key_id_suffix: None,
@@ -1661,12 +1844,84 @@ mod tests {
         (ctx, dir)
     }
 
+    #[tokio::test]
+    async fn aster_credentials_and_probe() {
+        use std::os::unix::fs::PermissionsExt;
+        let (ctx, dir) = fresh_ctx().await;
+        let mut server = mockito::Server::new_async().await;
+        let req = SetAsterReq {
+            api_key: "0x0000000000000000000000000000000000000000000000000000000000000001".into(),
+            account_address: "0x1111111111111111111111111111111111111111".into(),
+            network: Some("testnet".into()),
+            base_url: Some(server.url()),
+        };
+        let mut master = req.clone();
+        master.account_address = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf".into();
+        assert!(set_aster(&ctx, master)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("master account"));
+        let stored = set_aster(&ctx, req.clone()).await.unwrap();
+        assert_eq!(stored.stored_key_id_suffix.as_deref(), Some("0001"));
+        assert_eq!(
+            std::fs::metadata(brokers_secrets_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let report = get(&ctx).await.unwrap();
+        assert!(report.aster.configured && report.aster.stored);
+        assert!(!serde_json::to_string(&report).unwrap().contains(&req.api_key));
+        let creds = resolve_aster_credentials(dir.path()).await.unwrap().unwrap();
+        assert_eq!((creds.source, creds.network.as_str()), ("store", "testnet"));
+        let _account = server.mock("GET", "/fapi/v3/account").match_query(mockito::Matcher::Any).with_body(r#"{"totalMarginBalance":"101","totalWalletBalance":"99","availableBalance":"70","totalUnrealizedProfit":"2"}"#).create_async().await;
+        for dual in [false, true] {
+            let mode = server
+                .mock("GET", "/fapi/v3/positionSide/dual")
+                .match_query(mockito::Matcher::Any)
+                .with_body(serde_json::json!({"dualSidePosition":dual}).to_string())
+                .create_async()
+                .await;
+            let probe = test_aster_connection(dir.path()).await.unwrap();
+            assert_eq!(probe.ok, !dual, "{:?}", probe.error);
+            if dual {
+                assert!(probe.error.unwrap().contains("One-Way Mode"));
+            } else {
+                assert_eq!(probe.equity, Some(101.));
+            }
+            mode.remove_async().await;
+        }
+        assert!(!clear_aster(&ctx).await.unwrap().stored);
+        assert!(load_brokers_secrets(dir.path()).await.unwrap().aster.is_none());
+    }
+
     fn req(key: &str, secret: &str, base_url: Option<&str>) -> SetAlpacaReq {
         SetAlpacaReq {
             api_key_id: key.into(),
             api_secret_key: secret.into(),
             base_url: base_url.map(String::from),
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_broker_saves_preserve_sibling_sections() {
+        let dir = TempDir::new().unwrap();
+        let (alpaca, byreal) = tokio::join!(
+            set_alpaca_inner(dir.path(), req("alpaca-key", "secret", None)),
+            set_byreal_inner(dir.path(), SetByrealReq {
+                private_key: "byreal-key".into(),
+                network: None,
+                account: None,
+            }),
+        );
+        alpaca.unwrap();
+        byreal.unwrap();
+        let file = load_brokers_secrets(dir.path()).await.unwrap();
+        assert_eq!(file.alpaca.unwrap().api_key_id, "alpaca-key");
+        assert_eq!(file.byreal.unwrap().private_key, "byreal-key");
     }
 
     #[tokio::test]
@@ -1956,12 +2211,7 @@ mod tests {
         let secrets_dir = dir.path().join("secrets");
         assert!(!secrets_dir.exists());
         // load_brokers_secrets is the internal function that gates get_inner.
-        let result = load_brokers_secrets(dir.path()).await;
-        assert!(
-            result.is_ok(),
-            "must return Ok(default) when secrets dir absent; got {result:?}"
-        );
-        let file = result.unwrap();
+        let file = load_brokers_secrets(dir.path()).await.expect("absent secrets directory");
         assert!(file.alpaca.is_none(), "alpaca must be None on fresh home");
         assert!(file.byreal.is_none(), "byreal must be None on fresh home");
     }

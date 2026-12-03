@@ -1,61 +1,27 @@
 //! End-to-end tests for remote CLI policy over `POST /api/cli/jobs`.
 //! The remote surface supports normal operator/eval commands by default while
-//! rejecting categorically dangerous subcommands. The opt-in
-//! `XVN_DASHBOARD_CLI_DEVMODE` flag (off by default) turns the policy into a
-//! FULL bypass for trusted dev nodes — every argv is accepted, including
-//! live-trade and host-admin verbs. These tests pin both modes.
+//! rejecting categorically dangerous subcommands. Dev mode (off by default)
+//! turns the policy into a FULL bypass for trusted dev nodes — every argv is
+//! accepted, including live-trade and host-admin verbs. `serve` turns it on
+//! only for `XVN_DASHBOARD_CLI_DEVMODE` on a loopback bind; these tests set it
+//! on `AppState` directly and pin both modes.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Mutex;
 
 use axum_test::TestServer;
 use tempfile::TempDir;
 use xvision_dashboard::server::build_router;
 use xvision_dashboard::AppState;
 
-const DEVMODE_ENV: &str = "XVN_DASHBOARD_CLI_DEVMODE";
-
-/// Process-wide lock so devmode-mutating tests don't race each other.
-/// The static `Mutex` is the smallest tool that fixes this; pulling in
-/// `serial_test` for one suite is overkill.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct DevmodeGuard {
-    prev: Option<String>,
-    _lock: std::sync::MutexGuard<'static, ()>,
-}
-
-impl Drop for DevmodeGuard {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(v) => std::env::set_var(DEVMODE_ENV, v),
-            None => std::env::remove_var(DEVMODE_ENV),
-        }
-    }
-}
-
-fn devmode_off() -> DevmodeGuard {
-    let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = std::env::var(DEVMODE_ENV).ok();
-    std::env::remove_var(DEVMODE_ENV);
-    DevmodeGuard { prev, _lock: lock }
-}
-
-fn devmode_on() -> DevmodeGuard {
-    let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = std::env::var(DEVMODE_ENV).ok();
-    std::env::set_var(DEVMODE_ENV, "1");
-    DevmodeGuard { prev, _lock: lock }
-}
-
-async fn boot() -> (TestServer, TempDir) {
+async fn boot(devmode: bool) -> (TestServer, TempDir) {
     let tmp = TempDir::new().unwrap();
     let cli = write_fake_cli(tmp.path());
     let state = AppState::new(tmp.path().to_path_buf())
         .await
         .expect("init dashboard state")
-        .with_cli_command_for_tests(cli);
+        .with_cli_command_for_tests(cli)
+        .with_cli_devmode(devmode);
     let server = TestServer::new(build_router(state)).unwrap();
     (server, tmp)
 }
@@ -71,13 +37,13 @@ fn write_fake_cli(root: &std::path::Path) -> std::path::PathBuf {
 
 #[tokio::test]
 async fn bars_fetch_allowed_argv_creates_job() {
-    let _guard = devmode_off();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(false).await;
     let resp = server
         .post("/api/cli/jobs")
         .json(&serde_json::json!({
             "argv": [
                 "bars", "fetch",
+                "--source", "aster",
                 "--asset", "BTC/USD",
                 "--granularity", "1h",
                 "--from", "2025-01-01",
@@ -90,8 +56,7 @@ async fn bars_fetch_allowed_argv_creates_job() {
 
 #[tokio::test]
 async fn strategy_create_is_allowed_without_devmode() {
-    let _guard = devmode_off();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(false).await;
     let resp = server
         .post("/api/cli/jobs")
         .json(&serde_json::json!({
@@ -103,8 +68,7 @@ async fn strategy_create_is_allowed_without_devmode() {
 
 #[tokio::test]
 async fn eval_run_is_allowed_without_devmode() {
-    let _guard = devmode_off();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(false).await;
     let resp = server
         .post("/api/cli/jobs")
         .json(&serde_json::json!({
@@ -116,8 +80,7 @@ async fn eval_run_is_allowed_without_devmode() {
 
 #[tokio::test]
 async fn bars_fetch_with_unknown_flag_is_rejected() {
-    let _guard = devmode_off();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(false).await;
     let resp = server
         .post("/api/cli/jobs")
         .json(&serde_json::json!({
@@ -129,8 +92,7 @@ async fn bars_fetch_with_unknown_flag_is_rejected() {
 
 #[tokio::test]
 async fn unknown_subcommand_is_rejected_with_400() {
-    let _guard = devmode_off();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(false).await;
     let resp = server
         .post("/api/cli/jobs")
         .json(&serde_json::json!({ "argv": ["not-a-command"] }))
@@ -145,8 +107,7 @@ async fn unknown_subcommand_is_rejected_with_400() {
 
 #[tokio::test]
 async fn devmode_bypass_allows_otherwise_unsupported_argv() {
-    let _guard = devmode_on();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(true).await;
     // Unsupported heads are rejected by default; the full devmode bypass lets
     // them through (the job still shells out to the real `xvn`, which validates).
     let resp = server
@@ -158,8 +119,7 @@ async fn devmode_bypass_allows_otherwise_unsupported_argv() {
 
 #[tokio::test]
 async fn devmode_bypass_allows_dashboard_subcommand() {
-    let _guard = devmode_on();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(true).await;
     let resp = server
         .post("/api/cli/jobs")
         .json(&serde_json::json!({ "argv": ["dashboard", "serve"] }))
@@ -169,8 +129,7 @@ async fn devmode_bypass_allows_dashboard_subcommand() {
 
 #[tokio::test]
 async fn devmode_bypass_allows_mutating_and_admin_nested_subcommands() {
-    let _guard = devmode_on();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(true).await;
     for argv in [
         serde_json::json!(["strategy", "new", "--name", "remote-test"]),
         serde_json::json!(["agent", "create", "--name", "remote-agent"]),
@@ -188,8 +147,7 @@ async fn devmode_bypass_allows_mutating_and_admin_nested_subcommands() {
 
 #[tokio::test]
 async fn fire_trade_is_rejected_in_default_mode() {
-    let _guard = devmode_off();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(false).await;
     let resp = server
         .post("/api/cli/jobs")
         .json(&serde_json::json!({ "argv": ["fire-trade", "--whatever"] }))
@@ -201,8 +159,7 @@ async fn fire_trade_is_rejected_in_default_mode() {
 
 #[tokio::test]
 async fn mutating_nested_subcommands_are_rejected() {
-    let _guard = devmode_off();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(false).await;
 
     for argv in [
         serde_json::json!(["scenario", "rm", "sc_1"]),
@@ -224,8 +181,7 @@ async fn mutating_nested_subcommands_are_rejected() {
 
 #[tokio::test]
 async fn fire_trade_is_allowed_in_devmode() {
-    let _guard = devmode_on();
-    let (server, _tmp) = boot().await;
+    let (server, _tmp) = boot(true).await;
     // The whole point of full devmode: even live-trade verbs are reachable on
     // a trusted dev node. NEVER set the env on a node with live broker creds.
     let resp = server
@@ -233,4 +189,18 @@ async fn fire_trade_is_allowed_in_devmode() {
         .json(&serde_json::json!({ "argv": ["fire-trade", "--whatever"] }))
         .await;
     resp.assert_status_ok();
+}
+
+/// The env var alone no longer flips the bypass at request time: only
+/// `serve` (via `resolve_devmode`, loopback binds only) can turn it on.
+#[tokio::test]
+async fn devmode_env_var_alone_does_not_enable_bypass() {
+    std::env::set_var("XVN_DASHBOARD_CLI_DEVMODE", "1");
+    let (server, _tmp) = boot(false).await;
+    let resp = server
+        .post("/api/cli/jobs")
+        .json(&serde_json::json!({ "argv": ["dashboard", "serve"] }))
+        .await;
+    std::env::remove_var("XVN_DASHBOARD_CLI_DEVMODE");
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
 }

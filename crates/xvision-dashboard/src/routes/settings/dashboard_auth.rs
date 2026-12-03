@@ -7,10 +7,15 @@
 //! current password. Clearing the password (sending `null`) also requires
 //! the current password.
 
-use axum::{extract::State, Json};
+use std::net::SocketAddr;
+
+use axum::{
+    extract::{ConnectInfo, State},
+    Json,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::session::hash_token;
+use crate::auth::password::{self, PasswordMatch, THROTTLE};
 use crate::error::DashboardError;
 use crate::state::AppState;
 
@@ -49,9 +54,18 @@ pub async fn get(State(state): State<AppState>) -> Result<Json<DashboardAuthStat
     }))
 }
 
+fn hash_failed(e: anyhow::Error) -> DashboardError {
+    tracing::error!(error = %e, "failed to hash dashboard password");
+    internal("failed to hash dashboard password")
+}
+
 /// `PUT /api/settings/dashboard-auth`
+///
+/// Wrong `current_password` attempts count toward the same per-IP throttle
+/// as `POST /api/auth/login`.
 pub async fn put(
     State(state): State<AppState>,
+    peer_opt: Option<ConnectInfo<SocketAddr>>,
     Json(body): Json<SetDashboardAuthRequest>,
 ) -> Result<Json<DashboardAuthStatus>, DashboardError> {
     let current_hash: Option<String> =
@@ -72,7 +86,7 @@ pub async fn put(
                     msg: "password must not be empty".into(),
                 });
             }
-            let hash = hash_token(new_password);
+            let hash = password::hash_blocking(new_password).await.map_err(hash_failed)?;
             sqlx::query("UPDATE dashboard_auth SET password_hash = ?1 WHERE id = 1")
                 .bind(&hash)
                 .execute(&state.pool)
@@ -84,13 +98,20 @@ pub async fn put(
         }
         // Changing or clearing an existing password.
         (new_password_opt, Some(existing_hash)) => {
+            let ip = peer_opt.map(|ci| ci.0.ip());
+            if THROTTLE.blocked(ip) {
+                return Err(DashboardError::TooManyRequests(
+                    "too many failed attempts; try again in a few minutes".into(),
+                ));
+            }
             let current = body.current_password.as_deref().unwrap_or("");
-            let current_candidate = hash_token(current);
-            if current_candidate != *existing_hash {
+            if password::verify_blocking(current, existing_hash).await == PasswordMatch::No {
+                THROTTLE.record_failure(ip);
                 return Err(DashboardError::Unauthorized(
                     "current password is incorrect".into(),
                 ));
             }
+            THROTTLE.record_success(ip);
             match new_password_opt {
                 Some(new_password) => {
                     if new_password.is_empty() {
@@ -99,7 +120,7 @@ pub async fn put(
                             msg: "password must not be empty".into(),
                         });
                     }
-                    let hash = hash_token(new_password);
+                    let hash = password::hash_blocking(new_password).await.map_err(hash_failed)?;
                     sqlx::query("UPDATE dashboard_auth SET password_hash = ?1 WHERE id = 1")
                         .bind(&hash)
                         .execute(&state.pool)

@@ -60,36 +60,51 @@ pub fn is_due(time_local: &str, now_hour: u32, now_minute: u32, now_secs: u32) -
     // Total-seconds for the scheduled moment and the current moment.
     let sched_secs = h * 3600 + m * 60;
     let cur_secs = now_hour * 3600 + now_minute * 60 + now_secs;
-    // Absolute difference, wrapping midnight (only relevant when checking near
-    // midnight, but 30s window makes this rare).
+    // Absolute difference wrapping 24h midnight (e.g. 23:59:50 vs 00:00 -> 10s).
     let diff = (cur_secs as i64 - sched_secs as i64).unsigned_abs();
-    diff <= 30
+    diff.min(86_400 - diff) <= 30
+}
+
+fn fired_within_90s(last_run_at: Option<&str>, now_utc: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(raw) = last_run_at else {
+        return false;
+    };
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) else {
+        return false;
+    };
+    let elapsed = now_utc.signed_duration_since(parsed.with_timezone(&chrono::Utc)).num_seconds();
+    (0..90).contains(&elapsed)
 }
 
 // ---------------------------------------------------------------------------
 // Core tick — injectable clock for testability
 // ---------------------------------------------------------------------------
 
-/// Process one tick of the schedule loop.
-///
-/// `now_fn` returns `(hour, minute, seconds_within_minute)` in local time.
-/// Production callers pass `|| { let l = Local::now(); (l.hour(), l.minute(), l.second()) }`.
-/// Tests inject a deterministic triple.
-pub async fn tick_schedules_with_clock<F>(pool: &SqlitePool, now_fn: F) -> Result<()>
+/// Process one tick of the schedule loop and return any newly created
+/// `(session_id, schedule)` pairs so long-lived server loops can launch them.
+pub async fn tick_schedules_with_clock_collect<F>(
+    pool: &SqlitePool,
+    now_fn: F,
+) -> Result<Vec<(String, OptimizerSchedule)>>
 where
     F: Fn() -> (u32, u32, u32),
 {
     let (now_h, now_m, now_s) = now_fn();
     let schedules = load_enabled_schedules(pool).await?;
+    let mut launched = Vec::new();
+    let now_utc = chrono::Utc::now();
 
-    for sched in &schedules {
+    for sched in schedules {
         if !is_due(&sched.time_local, now_h, now_m, now_s) {
+            continue;
+        }
+        if fired_within_90s(sched.last_run_at.as_deref(), now_utc) {
             continue;
         }
 
         // Check whether a session is already active.
         let active = super::session::get_active_session(pool).await?;
-        let now_ts = chrono::Utc::now().to_rfc3339();
+        let now_ts = now_utc.to_rfc3339();
 
         if active.is_some() {
             // Log a skip event. We use a deterministic "sched-<id>" fake
@@ -99,8 +114,15 @@ where
             super::events_store::append_event(pool, &session_key, None, "schedule_skipped", &payload).await?;
         } else {
             // Fire: create a new session.
-            super::session::create_session(pool, &sched.strategy_id, &sched.config_json, "once", None)
-                .await?;
+            let session_id = super::session::create_session(
+                pool,
+                &sched.strategy_id,
+                &sched.config_json,
+                "once",
+                None,
+            )
+            .await?;
+            launched.push((session_id, sched.clone()));
         }
 
         // Stamp last_run_at regardless of whether we fired or skipped.
@@ -111,17 +133,34 @@ where
             .await?;
     }
 
-    Ok(())
+    Ok(launched)
 }
 
-/// Production tick — uses the real local clock.
-pub async fn tick_schedules(pool: &SqlitePool) -> Result<()> {
+/// Process one tick of the schedule loop.
+///
+/// `now_fn` returns `(hour, minute, seconds_within_minute)` in local time.
+/// Production callers pass `|| { let l = Local::now(); (l.hour(), l.minute(), l.second()) }`.
+/// Tests inject a deterministic triple.
+pub async fn tick_schedules_with_clock<F>(pool: &SqlitePool, now_fn: F) -> Result<()>
+where
+    F: Fn() -> (u32, u32, u32),
+{
+    tick_schedules_with_clock_collect(pool, now_fn).await.map(|_| ())
+}
+
+/// Production tick — uses the real local clock and returns newly created sessions.
+pub async fn tick_schedules_and_collect(pool: &SqlitePool) -> Result<Vec<(String, OptimizerSchedule)>> {
     use chrono::Timelike;
-    tick_schedules_with_clock(pool, || {
+    tick_schedules_with_clock_collect(pool, || {
         let l = Local::now();
         (l.hour(), l.minute(), l.second())
     })
     .await
+}
+
+/// Production tick — uses the real local clock.
+pub async fn tick_schedules(pool: &SqlitePool) -> Result<()> {
+    tick_schedules_and_collect(pool).await.map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -383,5 +422,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0, "not-due schedule should not fire");
+    }
+
+    #[test]
+    fn test_is_due_midnight_wraparound() {
+        assert!(is_due("00:00", 23, 59, 45));
+        assert!(is_due("23:59", 23, 59, 25));
+        assert!(is_due("00:00", 0, 0, 20));
+        assert!(!is_due("00:00", 23, 58, 0));
+    }
+
+    #[tokio::test]
+    async fn test_double_fire_suppressed_within_90s() {
+        let pool = open_pool().await;
+        insert_schedule(&pool, "09:00", "strat-dedup", true).await;
+
+        let launched1 = tick_schedules_with_clock_collect(&pool, || (9, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(launched1.len(), 1);
+
+        // Seal the first session finished so only the 90s guard protects against double-fire.
+        sqlx::query("UPDATE autooptimizer_session_state SET state = 'finished'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let launched2 = tick_schedules_with_clock_collect(&pool, || (9, 0, 20))
+            .await
+            .unwrap();
+        assert!(launched2.is_empty(), "same schedule must not fire twice within 90s");
     }
 }

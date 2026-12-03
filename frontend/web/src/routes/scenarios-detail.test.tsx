@@ -307,8 +307,11 @@ describe("ScenariosDetailRoute bars cache actions", () => {
     ).toBeInTheDocument();
   });
 
-  it("starts a bars fetch CLI job and refreshes the scenario chart after completion", async () => {
-    vi.mocked(scenarioApi.getScenario).mockResolvedValue(scenario);
+  it.each(["alpaca", "aster"])("fetches %s bars and refreshes the scenario chart after completion", async (source) => {
+    vi.mocked(scenarioApi.getScenario).mockResolvedValue({
+      ...scenario,
+      data_source: source === "aster" ? { type: "AsterHistorical" } : scenario.data_source,
+    });
     vi.mocked(chartApi.getScenarioChart).mockResolvedValue(chartPayload);
     vi.mocked(cliApi.createCliJob).mockResolvedValue({
       job_id: "job-1",
@@ -373,6 +376,8 @@ describe("ScenariosDetailRoute bars cache actions", () => {
           "2025-04-01",
           "--to",
           "2025-06-30",
+          "--source",
+          source,
         ],
       });
     });

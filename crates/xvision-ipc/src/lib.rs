@@ -1,15 +1,7 @@
 //! Cross-platform local IPC sockets.
 //!
-//! xvision uses two newline-delimited-JSON IPC channels over a local socket:
-//!
-//! * the **sidecar IPC** between `xvision-agent-client` and the `xvision-agentd`
-//!   Node sidecar (a connect side plus two listen sides), and
-//! * the **optimizer IPC** between `xvn optimize run` and the dashboard
-//!   (a connect side plus a listen side).
-//!
-//! Both were written directly against `tokio::net::Unix{Stream,Listener}`, which
-//! does not exist on Windows and broke the `x86_64-pc-windows-msvc` release
-//! build. This crate abstracts the transport behind [`LocalStream`] /
+//! The optimizer CLI and dashboard exchange newline-delimited JSON over
+//! local sockets. This crate abstracts the transport behind [`LocalStream`] /
 //! [`LocalListener`] so the same newline-JSON code compiles and runs on:
 //!
 //! * **unix** — Unix domain sockets (filesystem paths), and

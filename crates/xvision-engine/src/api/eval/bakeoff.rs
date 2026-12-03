@@ -320,6 +320,7 @@ async fn run_one_arm(
         eval_req,
         req.broker.clone(),
         Arc::clone(&arm.dispatch),
+        None,
         req.findings_model.clone(),
         Arc::clone(&req.tools),
     )

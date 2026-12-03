@@ -4,7 +4,7 @@ import { Topbar } from "@/components/shell/Topbar";
 import {
   useBlob,
   useLineageNode,
-  promoteStrategy,
+  acceptStrategy,
   formatGateVerdict,
   type StrategyBlob,
 } from "../api";
@@ -36,25 +36,25 @@ function blobDisplayName(blob: StrategyBlob | undefined): string | null {
 export function StrategyInspector() {
   const { hash = "" } = useParams<{ hash: string }>();
   const navigate = useNavigate();
-  const [promoting, setPromoting] = useState(false);
-  const [promoteError, setPromoteError] = useState<string | null>(null);
+  const [accepting, setAccepting] = useState(false);
+  const [acceptError, setAcceptError] = useState<string | null>(null);
 
   const { data: blob, isLoading: blobLoading, isError: blobError } = useBlob(hash);
   const { data: node, isLoading: nodeLoading } = useLineageNode(hash);
 
   const displayName = blobDisplayName(blob);
 
-  const handlePromote = async () => {
-    setPromoting(true);
-    setPromoteError(null);
+  const handleAccept = async () => {
+    setAccepting(true);
+    setAcceptError(null);
     try {
-      await promoteStrategy(hash);
+      await acceptStrategy(hash);
       navigate("/strategies");
     } catch (e) {
-      console.error("promote failed", e);
-      setPromoteError("Promote failed. Please try again.");
+      console.error("accept failed", e);
+      setAcceptError("Accept failed. Please try again.");
     } finally {
-      setPromoting(false);
+      setAccepting(false);
     }
   };
 
@@ -135,24 +135,24 @@ export function StrategyInspector() {
               </div>
             </section>
 
-            {/* ── Promote action ─────────────────────────────────────────────── */}
+            {/* ── Accept action ──────────────────────────────────────────────── */}
             <section className="rounded-md border border-border bg-surface-card p-5 space-y-3">
               <SectionHeader title="Actions" />
               <div className="flex items-center gap-4">
                 <button
                   type="button"
                   className="rounded border border-border bg-surface-elev px-3 py-1.5 text-[12px] font-medium text-text-1 hover:bg-surface-muted disabled:opacity-50"
-                  onClick={handlePromote}
-                  disabled={promoting}
+                  onClick={handleAccept}
+                  disabled={accepting}
                 >
-                  {promoting ? "Promoting…" : "Promote to Eval"}
+                  {accepting ? "Accepting…" : "Accept Strategy"}
                 </button>
-                {promoteError && (
-                  <p className="text-[12px] text-danger">{promoteError}</p>
+                {acceptError && (
+                  <p className="text-[12px] text-danger">{acceptError}</p>
                 )}
               </div>
               <p className="text-[11px] text-text-3">
-                Promote this optimizer-produced strategy to the eval queue for full backtesting.
+                Save this optimizer-produced candidate as a normal strategy with optimizer provenance.
               </p>
             </section>
           </>

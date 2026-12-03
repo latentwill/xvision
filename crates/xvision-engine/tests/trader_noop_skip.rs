@@ -16,14 +16,16 @@
 //! 4. Portfolio flat (`position_size == 0`) → LLM IS called regardless of
 //!    noop_skip.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::pipeline::{run_pipeline, PipelineInputs, ResolvedAgentSlot};
 use xvision_engine::agents::InputsPolicy;
@@ -32,10 +34,6 @@ use xvision_engine::strategies::risk::RiskPreset;
 use xvision_engine::strategies::slot::LLMSlot;
 use xvision_engine::strategies::{ActivationMode, PipelineDef, Strategy};
 use xvision_engine::tools::ToolRegistry;
-
-fn mock_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agentd.js")
-}
 
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
@@ -47,35 +45,21 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock(decision_json: &str) -> (ClineDispatchCtx, TempDir, PathBuf) {
-    let dir = TempDir::new().expect("tempdir");
-    let socket = dir.path().join("agentd.sock");
-    let steps = dir.path().join("steps.jsonl");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::json!({
-            "decisionJson": decision_json,
-            "recordStepsPath": steps,
-        })
-        .to_string(),
-    )
-    .expect("write mock config");
-    let client = AgentClient::spawn(&mock_bin(), &socket)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-        steps,
-    )
+fn native_fixture_ctx(decision_json: &str) -> (NativeDispatchCtx, TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let steps = dir.path().join("requests.jsonl");
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(decision_json),
+            Some(steps.to_path_buf()),
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    (ctx, dir, steps)
 }
 
 fn sidecar_step_count(path: &Path) -> usize {
@@ -211,7 +195,7 @@ async fn noop_skip_fires_when_seed_allows_only_hold() {
     let strategy = fixture_strategy();
     let agent_slots = vec![trader_slot(/* noop_skip = */ true)];
     let (cline, _sidecar_dir, steps) =
-        spawn_mock(r#"{"action":"hold","conviction":0.1,"justification":"unused"}"#).await;
+        native_fixture_ctx(r#"{"action":"hold","conviction":0.1,"justification":"unused"}"#);
 
     let (call_count, dispatch) = CountingDispatch::new(
         r#"{"action":"long_open","conviction":0.9,"justification":"would have gone long"}"#,
@@ -236,8 +220,8 @@ async fn noop_skip_fires_when_seed_allows_only_hold() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -288,7 +272,7 @@ async fn noop_skip_does_not_fire_just_because_portfolio_is_long() {
     let strategy = fixture_strategy();
     let agent_slots = vec![trader_slot(/* noop_skip = */ true)];
     let (cline, _sidecar_dir, steps) =
-        spawn_mock(r#"{"action":"hold","conviction":0.1,"justification":"hold in corner"}"#).await;
+        native_fixture_ctx(r#"{"action":"hold","conviction":0.1,"justification":"hold in corner"}"#);
 
     let (call_count, dispatch) =
         CountingDispatch::new(r#"{"action":"hold","conviction":0.1,"justification":"hold in corner"}"#);
@@ -312,8 +296,8 @@ async fn noop_skip_does_not_fire_just_because_portfolio_is_long() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -338,7 +322,7 @@ async fn noop_skip_does_not_fire_just_because_portfolio_is_long() {
 async fn noop_skip_disabled_calls_llm_even_when_only_hold_is_available() {
     let strategy = fixture_strategy();
     let (cline, _sidecar_dir, steps) =
-        spawn_mock(r#"{"action":"hold","conviction":0.1,"justification":"hold in corner"}"#).await;
+        native_fixture_ctx(r#"{"action":"hold","conviction":0.1,"justification":"hold in corner"}"#);
     let agent_slots = vec![trader_slot(/* noop_skip = */ false)];
 
     let (call_count, dispatch) =
@@ -363,8 +347,8 @@ async fn noop_skip_disabled_calls_llm_even_when_only_hold_is_available() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -387,7 +371,7 @@ async fn noop_skip_disabled_calls_llm_even_when_only_hold_is_available() {
 #[tokio::test]
 async fn noop_skip_does_not_fire_when_portfolio_flat() {
     let (cline, _sidecar_dir, steps) =
-        spawn_mock(r#"{"action":"long_open","conviction":0.8,"justification":"bullish entry"}"#).await;
+        native_fixture_ctx(r#"{"action":"long_open","conviction":0.8,"justification":"bullish entry"}"#);
     let strategy = fixture_strategy();
     let agent_slots = vec![trader_slot(/* noop_skip = */ true)];
 
@@ -414,8 +398,8 @@ async fn noop_skip_does_not_fire_when_portfolio_flat() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await

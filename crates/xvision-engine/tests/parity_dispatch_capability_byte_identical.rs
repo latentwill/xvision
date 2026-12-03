@@ -1,28 +1,21 @@
-//! Parity guard for the Cline-only trader capability dispatch.
+//! Parity guard for the native trader capability dispatch.
+
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
 
 use async_trait::async_trait;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
 use xvision_engine::agent::dispatch_capability::{
-    dispatch_capability, AgentOutput, ClineDispatchCtx, DispatchInput,
+    dispatch_capability, AgentOutput, DispatchInput, NativeDispatchCtx,
 };
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::pipeline::ResolvedAgentSlot;
 use xvision_engine::agents::Capability;
 use xvision_engine::strategies::slot::LLMSlot;
 use xvision_engine::tools::ToolRegistry;
-
-fn mock_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
 
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
@@ -32,20 +25,6 @@ fn anthropic_entry() -> ProviderEntry {
         api_key_env: "K".into(),
         enabled_models: vec!["claude-sonnet-4-6".into()],
     }
-}
-
-async fn spawn_mock(decision_json: &str) -> (Arc<AgentClient>, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::json!({ "decisionJson": decision_json }).to_string(),
-    )
-    .expect("write mock agentd config");
-    let client = AgentClient::spawn(&mock_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar");
-    (Arc::new(client), dir)
 }
 
 struct RecordingDispatch {
@@ -106,7 +85,6 @@ const CANNED_JSON: &str = r#"{"action":"hold","conviction":0.3,"justification":"
 async fn raw_response_text_is_byte_identical_to_trader_decision_response_text() {
     let resolved_slot = resolved_trader();
     let slot = resolved_slot.slot.clone();
-    let (client, _sidecar_dir) = spawn_mock(CANNED_JSON).await;
     let dispatch: Arc<dyn LlmDispatch> = Arc::new(RecordingDispatch::new(
         r#"{"action":"flat","conviction":0.0,"justification":"unused"}"#,
     ));
@@ -143,15 +121,14 @@ async fn raw_response_text_is_byte_identical_to_trader_decision_response_text() 
         agent_roles: &["trader".to_string()],
         activates: Capability::Trader,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(ClineDispatchCtx {
-            client,
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
+        runtime: AgentRuntime::Native,
+        native: Some(NativeDispatchCtx {
+            stream_dispatch: Some(native_fixture::stream(serde_json::json!(CANNED_JSON), None)),
+            ..NativeDispatchCtx::new(
+                anthropic_entry(),
+                None,
+                xvision_engine::eval::run::RunMode::Backtest,
+            )
         }),
         model_call_span_id: None,
     })
@@ -166,7 +143,7 @@ async fn raw_response_text_is_byte_identical_to_trader_decision_response_text() 
     };
     assert_eq!(raw_text, trader_text);
     assert_eq!(raw_text, CANNED_JSON);
-    // The mock sidecar usage is (input=11, output=7).
+    // The scripted stream usage is (input=11, output=7).
     assert_eq!(outcome.input_tokens, 11);
     assert_eq!(outcome.output_tokens, 7);
 }

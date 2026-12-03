@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
-use xvision_agent_client::protocol::{SideEffectLevel, ToolDescriptor};
+use xvision_observability::{SideEffectLevel, ToolDescriptor};
 
 use crate::tools::{Tool, ToolName};
 

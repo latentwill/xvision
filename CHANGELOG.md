@@ -12,9 +12,48 @@ container reports must match the tag pulled.
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-03
+
+### Added
+
+- **Aster Perps integration** — Aster Perps execution client (`xvision-execution`),
+  historical bars & perp feed (`xvision-data`), engine/CLI scenario & live
+  venue wiring, and dashboard/UI support.
+- **Stage-B Python `dspy/` & causal veto slot** — standalone `dspy/` project
+  (`bootstrap`, `miprov2`, `gepa`) with strict leak guards, `xvn optimize
+  export-wakeups` & `apply-dspy`, and deterministic `veto_slot` sizing hook in
+  the backtest executor.
+- **Higher-timeframe closed-bar filters** — non-lookahead `h4_`, `h8_`, `d1_`,
+  and `w1_` filter operands in `xvision-filters`.
+- **Dashboard & CI security hardening** — Host allowlist & same-origin write
+  protection (M-11), loopback-only CLI devmode (M-12), argon2id dashboard
+  password & signed login cookie dropping `?token=` (M-13), gitleaks
+  secret-scan CI & pre-commit config, and `.dockerignore` build-context
+  exclusions (L-16).
+
+### Changed
+
+- **Native Rust `genai` runtime** — retired the `xvision-agentd` Node sidecar
+  and `xvision-agent-client` crate; cut over live, eval, replay, and optimizer
+  execution to in-process `genai` streaming dispatch (`build_native_ctx` /
+  `with_native_runtime`) with Groq shutdown policy enforcement.
+- **Deploy image & local build hygiene** — `Dockerfile.deploy` drops the
+  `agentd` stage, keeps `apt-get` signature checks enabled (M-14), and copies
+  pinned `node:22.23.4-bookworm-slim` for `npx` broker adapters; `scripts/cargo`
+  adds Kache support and workspace-local `target-dir`.
+- **AutoOptimizer compounding recovery & autoresearch cleanup** — multi-gen
+  active-leaf lineage traversal, `xvn optimize accept` flow, deterministic local
+  coordinate polish, immediate autoresearch stop termination, and updated ops
+  docs/skills.
+
 ### Fixed
 
-- **Forward-test accuracy pass** — live runs now report honest win rate /
+- **Eval & optimizer parity** — fixed F01 PnL double-counting, mechanistic
+  warmup seeding, `InputsPolicy::Causal` next-bar stripping, `OptimizerLogTee`
+  fd double-close on shutdown, strategy tool override merging, and loopback
+  enforcement for the Impeccable live server (L-18).
+- **Pre-existing `[Unreleased]` fixes included in 0.39.0:**
+  - **Forward-test accuracy pass** — live runs now report honest win rate /
   realized round-trips (counters were hardcoded zero); `--stale-data-max-age-ms`
   is enforced against wall-clock bar age per its contract;
   `--max-agent-ms` actually cancels the agent and discards the late decision

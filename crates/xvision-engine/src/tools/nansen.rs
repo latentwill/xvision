@@ -27,8 +27,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use xvision_agent_client::protocol::{SideEffectLevel, ToolDescriptor};
 use xvision_data::nansen::{NansenClient, NansenError};
+use xvision_observability::{SideEffectLevel, ToolDescriptor};
 
 use crate::tools::{Tool, ToolName};
 
@@ -266,10 +266,7 @@ mod tests {
     async fn smart_money_flow_descriptor_and_name() {
         let t = NansenSmartMoneyFlowTool::for_test("http://unused".into());
         assert_eq!(t.name().as_str(), "nansen_smart_money_flow");
-        assert_eq!(
-            t.descriptor().side_effect_level,
-            xvision_agent_client::protocol::SideEffectLevel::ExternalRead
-        );
+        assert_eq!(t.descriptor().side_effect_level, SideEffectLevel::ExternalRead);
     }
 
     #[tokio::test]

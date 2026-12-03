@@ -15,9 +15,7 @@ pub enum RunStatus {
     Completed,
     Failed,
     Cancelled,
-    /// Sidecar crashed mid-run; retry produced a new attempt. The
-    /// `xvision-agent-client` supervisor sets this when it gives up on the
-    /// current sidecar attempt and asks the recorder to mark it.
+    /// Execution stopped before a terminal decision was recorded.
     Interrupted,
     /// Cline `maxIterations` was hit without a `submit_decision` call —
     /// the agent never produced a terminal action.
@@ -197,6 +195,18 @@ impl SpanKind {
             Self::RiskGate => "risk.gate",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+    pub output_schema: serde_json::Value,
+    pub timeout_ms: u32,
+    pub side_effect_level: SideEffectLevel,
+    pub requires_approval: bool,
 }
 
 /// Per the Cline SDK design's tool metadata: what side effects a tool can

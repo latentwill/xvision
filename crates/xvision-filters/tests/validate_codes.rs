@@ -90,6 +90,7 @@ fn unknown_indicator_bad_period_validator() {
     let bad = Operand::Indicator(IndicatorRef {
         name: IndicatorName::Rsi,
         period: Some(1000),
+        timeframe: None,
         bar_offset: None,
     });
     let filter = base_filter(one_cond(bad, Operator::Gt, Operand::Numeric(50.0)));
@@ -106,6 +107,7 @@ fn unknown_indicator_close_with_period_validator() {
     let bad = Operand::Indicator(IndicatorRef {
         name: IndicatorName::Close,
         period: Some(20),
+        timeframe: None,
         bar_offset: None,
     });
     let filter = base_filter(one_cond(
@@ -125,6 +127,7 @@ fn unknown_indicator_periodic_without_period_validator() {
     let bad = Operand::Indicator(IndicatorRef {
         name: IndicatorName::Ema,
         period: None,
+        timeframe: None,
         bar_offset: None,
     });
     let filter = base_filter(one_cond(bad, Operator::Gt, Operand::Numeric(100.0)));
@@ -359,6 +362,7 @@ fn future_leak_via_struct_construction() {
     let bad = Operand::Indicator(IndicatorRef {
         name: IndicatorName::Ema,
         period: Some(20),
+        timeframe: None,
         bar_offset: Some(1),
     });
     let filter = base_filter(one_cond(bad, Operator::Gt, ind(IndicatorName::Ema, 50)));
@@ -756,4 +760,22 @@ fn validate_empty_tree_group_with_no_leaves() {
     )]));
     let err = validate(&filter).unwrap_err();
     assert_eq!(err.code(), "E_FILTER_EMPTY_TREE");
+}
+
+#[test]
+fn validate_rejects_lower_timeframe_htf_operand_and_accepts_higher() {
+    let mut filter = base_filter(one_cond(
+        Operand::Indicator(IndicatorRef::parse_dsl("h4_ema_20").unwrap()),
+        Operator::Lt,
+        Operand::Indicator(IndicatorRef::close()),
+    ));
+    filter.timeframe = xvision_filters::Timeframe::from("1d");
+    assert_err(
+        validate(&filter),
+        "E_FILTER_UNKNOWN_INDICATOR",
+        "/conditions/all/0/lhs",
+    );
+
+    filter.timeframe = xvision_filters::Timeframe::from("1h");
+    assert!(validate(&filter).is_ok());
 }

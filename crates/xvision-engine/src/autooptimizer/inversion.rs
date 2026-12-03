@@ -411,6 +411,7 @@ pub struct InversionPairResult {
 /// Runs both the forward and reverse mutations against `day_scenario` and
 /// `baseline_scenario`, then flags `symmetric_noise` when the day-window
 /// Sharpe delta is smaller than `EPSILON` (0.05).
+#[deprecated(note = "removed from cycle gate: reverse_child==parent and vetoed non-Sharpe/simplicity wins")]
 pub async fn run_inversion_pair(
     parent: &Strategy,
     forward_diff: &MutationDiff,

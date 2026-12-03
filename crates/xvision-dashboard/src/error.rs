@@ -37,6 +37,9 @@ pub enum DashboardError {
     /// proof-of-address). 401.
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    /// 429 — too many failed password attempts from one client.
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
     /// A required external dependency (e.g. chain RPC env config) is not
     /// available; the route degrades loudly with 503 rather than guessing.
     #[error("service unavailable: {0}")]
@@ -131,6 +134,11 @@ impl IntoResponse for DashboardError {
             DashboardError::Unauthorized(m) => (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "code": "unauthorized", "message": m.clone() })),
+            )
+                .into_response(),
+            DashboardError::TooManyRequests(m) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "code": "too_many_requests", "message": m.clone() })),
             )
                 .into_response(),
             DashboardError::ServiceUnavailable(m) => (

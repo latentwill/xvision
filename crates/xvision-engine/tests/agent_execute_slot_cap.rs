@@ -20,6 +20,7 @@ use xvision_engine::agent::execute::{execute_slot, ExecuteSlotError, SlotInput, 
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::strategies::slot::LLMSlot;
 use xvision_engine::tools::{Tool, ToolName, ToolRegistry};
+use xvision_observability::{SideEffectLevel, ToolDescriptor};
 
 /// Dispatch double that always returns a `ToolUse` block calling
 /// `xvision_health_ping`. Counts how many times it was called so a
@@ -75,15 +76,15 @@ impl Tool for CountingHealthTool {
         "test health ping"
     }
 
-    fn descriptor(&self) -> xvision_agent_client::protocol::ToolDescriptor {
-        xvision_agent_client::protocol::ToolDescriptor {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
             name: self.name().as_str().to_string(),
             version: "1".to_string(),
             description: self.description().to_string(),
             input_schema: serde_json::json!({ "type": "object" }),
             output_schema: serde_json::json!({ "type": "object" }),
             timeout_ms: 1_000,
-            side_effect_level: xvision_agent_client::protocol::SideEffectLevel::ReadOnly,
+            side_effect_level: SideEffectLevel::ReadOnly,
             requires_approval: false,
         }
     }

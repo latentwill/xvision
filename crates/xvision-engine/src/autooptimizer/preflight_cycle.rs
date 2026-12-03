@@ -32,45 +32,26 @@ pub async fn preflight_cycle(
     Ok(())
 }
 
-/// Check 4 (Phase 7): Block strategies that match known anti-patterns
-/// promoted to auto-reject after ≥ 3 recurrences.
+/// Check 4: Ensure the anti-patterns registry schema is ready and surface any
+/// strategy-scoped advisory patterns in logs without blocking the workspace.
 async fn check_anti_patterns(pool: &SqlitePool, strategy_id: &str) -> Result<(), PreflightReject> {
-    // F30: ensure the table exists before querying — on a fresh deploy the
-    // migration may not have been applied before the first preflight run.
     crate::autooptimizer::anti_pattern::ensure_schema(pool)
         .await
         .map_err(|e| PreflightReject {
             message: format!("preflight: failed to ensure anti-patterns schema: {e}"),
         })?;
-    let patterns = crate::autooptimizer::anti_pattern::load_auto_reject_patterns(pool)
-        .await
-        .map_err(|e| PreflightReject {
-            message: format!("preflight: failed to load anti-patterns: {e}"),
-        })?;
-
-    if patterns.is_empty() {
-        return Ok(());
+    if let Ok(patterns) =
+        crate::autooptimizer::anti_pattern::load_advisory_anti_patterns(pool, strategy_id, 5).await
+    {
+        if !patterns.is_empty() {
+            tracing::info!(
+                strategy_id,
+                count = patterns.len(),
+                "loaded per-strategy advisory anti-patterns for mutator context"
+            );
+        }
     }
-
-    let mut blockers = Vec::new();
-    for p in &patterns {
-        blockers.push(format!(
-            "  [{code}] {desc} (seen {count}x)",
-            code = p.code,
-            desc = p.description.chars().take(120).collect::<String>(),
-            count = p.occurrence_count,
-        ));
-    }
-
-    Err(PreflightReject {
-        message: format!(
-            "preflight: strategy {strategy_id} blocked by {n} auto-reject anti-pattern(s):\n{list}\n\
-             These failure patterns have recurred across multiple cycles. \
-             Adjust the strategy or mutator prompt to avoid them.",
-            n = patterns.len(),
-            list = blockers.join("\n"),
-        ),
-    })
+    Ok(())
 }
 
 /// Check 1: All agent slots resolve and have model bindings.

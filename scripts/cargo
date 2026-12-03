@@ -6,13 +6,26 @@
 #     scripts/cargo build --workspace
 #     scripts/cargo test  -p xvision-engine
 #
-# It runs the disk guard first (frees space in tiers if low), then execs the
-# real cargo. The guard never blocks the build — if it errors, the build still
-# runs.
+# Prefer the installed Kache unless another wrapper is configured in the
+# environment. XVISION_KACHE=1 requires Kache; 0 skips it.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-"$here/cargo-disk-guard.sh" || true
+wrapper=$(command -v kache || true)
+mode=${XVISION_KACHE:-auto}
+if [[ $mode == 1 || ( $mode == auto && -n $wrapper && -z ${RUSTC_WRAPPER:-} ) ]]; then
+  [[ -n $wrapper ]] || { echo "kache is not on PATH" >&2; exit 1; }
+  export KACHE_CACHE_DIR="${KACHE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/xvision/kache}"
+  XVISION_DISK_MIN_GB=32 "$here/cargo-disk-guard.sh" --check >&2
+  CARGO_TARGET_DIR="$KACHE_CACHE_DIR" XVISION_DISK_MIN_GB=32 "$here/cargo-disk-guard.sh" --check >&2
+  export RUSTC_WRAPPER="$wrapper" CARGO_INCREMENTAL=0
+  export KACHE_MAX_SIZE=1GiB KACHE_LOCAL_ONLY=1
+  export KACHE_ADAPTIVE_INCREMENTAL=0 KACHE_SEED_NEW_TARGETS=0
+  export KACHE_AUTO_RECOVER_TARGETS=0 KACHE_AUTO_CLEAN_ORPHANED_TARGETS=0
+  export KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS=0 KACHE_AUTO_CLEAN_OUTDATED_UNITS=0
+else
+  "$here/cargo-disk-guard.sh" --check >&2
+fi
 
 # Resolve the real cargo (avoid recursing into this wrapper if scripts/ is on PATH).
 real_cargo="${CARGO:-$HOME/.cargo/bin/cargo}"

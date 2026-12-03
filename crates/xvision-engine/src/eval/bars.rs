@@ -87,6 +87,18 @@ pub fn compute_scenario_cache_key(
 /// so warmup and main bars never collide on a shared key.
 pub const WARMUP_DATA_SOURCE_TAG: &str = "alpaca-historical-v1-warmup";
 
+pub const ASTER_HISTORICAL_DATA_SOURCE_TAG: &str = "aster-historical-v1";
+pub const ASTER_WARMUP_DATA_SOURCE_TAG: &str = "aster-historical-v1-warmup";
+pub const ASTER_LIVE_WARMUP_DATA_SOURCE_TAG: &str = "aster-historical-v1-live-warmup";
+
+pub fn is_aster_data_source_tag(tag: &str) -> bool {
+    tag.starts_with(ASTER_HISTORICAL_DATA_SOURCE_TAG)
+}
+
+pub fn data_source_tag_for(scenario: &super::scenario::Scenario) -> &'static str {
+    scenario.data_source.historical_tag()
+}
+
 /// Compute the `[start, end)` window for fetching `count` bars
 /// immediately before `scenario_start`. End matches `scenario_start`
 /// exactly so the warmup window is contiguous with the decision window.
@@ -111,12 +123,13 @@ pub async fn load_warmup_bars(
     granularity: BarGranularity,
     scenario_start: DateTime<Utc>,
     count: u32,
+    warmup_tag: &str,
 ) -> ApiResult<Vec<MarketBar>> {
     if count == 0 {
         return Ok(Vec::new());
     }
     let (start, end) = warmup_window_for(granularity, scenario_start, count);
-    let cache_key = compute_cache_key(asset_pair, granularity, start, end, WARMUP_DATA_SOURCE_TAG);
+    let cache_key = compute_cache_key(asset_pair, granularity, start, end, warmup_tag);
     load_bars(
         ctx,
         &BarCacheArgs {
@@ -125,7 +138,7 @@ pub async fn load_warmup_bars(
             granularity,
             start,
             end,
-            data_source_tag: WARMUP_DATA_SOURCE_TAG.into(),
+            data_source_tag: warmup_tag.into(),
         },
     )
     .await
@@ -431,6 +444,8 @@ pub async fn load_bars(ctx: &ApiContext, args: &BarCacheArgs) -> ApiResult<Vec<M
     //    serialize on this mutex so only one upstream fetch fires.
     let lock = ctx.bars_singleflight_lock(&args.cache_key).await;
     let _guard = lock.lock().await;
+    // Decide before fetching: a window may close while the request is in flight.
+    let open_aster_window = is_aster_data_source_tag(&args.data_source_tag) && args.end > Utc::now();
 
     if let Some(bars) = read_bars_cache(ctx, &args.cache_key).await? {
         match validate_candle_integrity(&bars, args) {
@@ -461,7 +476,7 @@ pub async fn load_bars(ctx: &ApiContext, args: &BarCacheArgs) -> ApiResult<Vec<M
     //    OTHER cache entries (same asset, granularity, data_source) that
     //    overlap or abut the request. Fetch only the uncovered gaps instead
     //    of re-downloading bars we already have on disk.
-    let coverage = check_bar_coverage(
+    let mut coverage = check_bar_coverage(
         ctx,
         &args.asset_pair,
         args.granularity,
@@ -471,6 +486,15 @@ pub async fn load_bars(ctx: &ApiContext, args: &BarCacheArgs) -> ApiResult<Vec<M
     )
     .await
     .map_err(|e| ApiError::Internal(format!("coverage check: {e}")))?;
+    if !coverage.fully_covered && args.data_source_tag == ASTER_WARMUP_DATA_SOURCE_TAG {
+        // `xvn bars fetch --source aster` populates historical, not warmup, rows.
+        let historical = check_bar_coverage(
+            ctx, &args.asset_pair, args.granularity, args.start, args.end, ASTER_HISTORICAL_DATA_SOURCE_TAG,
+        ).await?;
+        if historical.fully_covered {
+            coverage = historical;
+        }
+    }
 
     let bars = if coverage.fully_covered {
         // All bars already cached — merge from overlapping cache entries.
@@ -480,11 +504,7 @@ pub async fn load_bars(ctx: &ApiContext, args: &BarCacheArgs) -> ApiResult<Vec<M
         // merge everything into one contiguous window.
         load_cached_and_fetch_gaps(ctx, args, &coverage.covered, &coverage.gaps).await?
     } else {
-        // No coverage at all — fetch the full window from Alpaca (original path).
-        ctx.alpaca_fetcher()
-            .fetch_crypto_bars(&args.asset_pair, args.granularity, args.start, args.end)
-            .await
-            .map_err(|e| ApiError::Validation(format!("alpaca fetch: {e}")))?
+        fetch_window(ctx, args, args.start, args.end).await?
     };
 
     // 4. Candle integrity pre-pass: hard-fail on structural corruption,
@@ -501,6 +521,9 @@ pub async fn load_bars(ctx: &ApiContext, args: &BarCacheArgs) -> ApiResult<Vec<M
         }
     };
     log_candle_gaps(&args.asset_pair, &gap_findings);
+    if open_aster_window {
+        return Ok(bars);
+    }
 
     // 5. Persist — uncompressed for small windows, gzip above threshold.
     let raw = serialise_bars(&bars);
@@ -524,6 +547,25 @@ pub async fn load_bars(ctx: &ApiContext, args: &BarCacheArgs) -> ApiResult<Vec<M
     .await?;
 
     Ok(bars)
+}
+
+async fn fetch_window(
+    ctx: &ApiContext,
+    args: &BarCacheArgs,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> ApiResult<Vec<MarketBar>> {
+    if is_aster_data_source_tag(&args.data_source_tag) {
+        ctx.aster_bars_fetcher()
+            .fetch_bars(&args.asset_pair, args.granularity, start, end)
+            .await
+            .map_err(|e| ApiError::Validation(format!("aster fetch: {e}")))
+    } else {
+        ctx.alpaca_fetcher()
+            .fetch_crypto_bars(&args.asset_pair, args.granularity, start, end)
+            .await
+            .map_err(|e| ApiError::Validation(format!("alpaca fetch: {e}")))
+    }
 }
 
 /// Load bars from overlapping cache entries and slice to the requested window.
@@ -609,11 +651,7 @@ async fn load_cached_and_fetch_gaps(
 
     // 2. Fetch each gap from Alpaca.
     for gap in gaps {
-        let gap_bars = ctx
-            .alpaca_fetcher()
-            .fetch_crypto_bars(&args.asset_pair, args.granularity, gap.start, gap.end)
-            .await
-            .map_err(|e| ApiError::Validation(format!("alpaca fetch (gap): {e}")))?;
+        let gap_bars = fetch_window(ctx, args, gap.start, gap.end).await?;
         all_bars.extend(gap_bars);
     }
 
@@ -657,6 +695,41 @@ async fn read_bars_cache(ctx: &ApiContext, cache_key: &str) -> ApiResult<Option<
             Ok(None)
         }
     }
+}
+
+/// Load and merge bars directly from SQLite `bars_cache` without network fetches.
+pub async fn load_cached_bars_only(
+    pool: &sqlx::SqlitePool,
+    asset_pair: &str,
+    granularity: BarGranularity,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> anyhow::Result<Vec<MarketBar>> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT bars_blob, compression FROM bars_cache \
+         WHERE asset = ? AND granularity = ? AND window_end >= ? AND window_start <= ? \
+         ORDER BY window_start ASC",
+    )
+    .bind(asset_pair)
+    .bind(granularity.as_alpaca_str())
+    .bind(start.to_rfc3339())
+    .bind(end.to_rfc3339())
+    .fetch_all(pool)
+    .await?;
+
+    let mut all_bars: Vec<MarketBar> = Vec::new();
+    for row in rows {
+        let blob: Vec<u8> = row.try_get("bars_blob")?;
+        let compression: String = row.try_get("compression")?;
+        if let Ok(bars) = deserialise_bars(&blob, &compression) {
+            all_bars.extend(bars);
+        }
+    }
+    all_bars.sort_by_key(|b| b.timestamp);
+    all_bars.dedup_by_key(|b| b.timestamp);
+    all_bars.retain(|b| b.timestamp >= start && b.timestamp <= end);
+    Ok(all_bars)
 }
 
 #[allow(clippy::too_many_arguments)]

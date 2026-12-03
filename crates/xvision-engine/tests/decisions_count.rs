@@ -551,3 +551,99 @@ async fn unpaused_run_with_same_setup_does_submit() {
         metrics.n_trades
     );
 }
+
+#[tokio::test]
+async fn mechanistic_daily_strategy_fires_on_05z_bars() {
+    use xvision_engine::strategies::{
+        ClosePolicy, DecisionMode, EntryDirection, EntryRule, MechanisticConfig,
+    };
+
+    let store = fresh_store().await;
+    #[allow(deprecated)]
+    let mut scenario = canonical_scenarios()
+        .into_iter()
+        .next()
+        .expect("canonical scenario");
+    scenario.venue.slippage = SlippageModel::None;
+
+    // 60 daily bars all stamped 05:00:00Z (non-UTC-midnight Alpaca equity daily bar timestamps).
+    // Scenario window covers bars 50..60 while warmup seeds 0..50 so mechanistic_ready() passes.
+    let t0 = Utc.with_ymd_and_hms(2025, 1, 1, 5, 0, 0).unwrap();
+    let all_bars: Vec<Ohlcv> = (0..65)
+        .map(|i| {
+            let close = 100.0 + (i as f64) * 1.5;
+            Ohlcv {
+                timestamp: t0 + Duration::days(i),
+                open: close - 0.5,
+                high: close + 1.0,
+                low: close - 1.0,
+                close,
+                volume: 1_000.0,
+            }
+        })
+        .collect();
+    scenario.time_window.start = all_bars[0].timestamp;
+    scenario.time_window.end = all_bars.last().unwrap().timestamp + Duration::hours(1);
+
+    let mut strategy: Strategy = serde_json::from_value(serde_json::json!({
+        "manifest": {
+            "id": "01HZ1DMECH0000000000000000",
+            "display_name": "Daily 05Z Mechanistic Test",
+            "plain_summary": "Tests 1d mechanistic cadence on non-midnight 05:00Z daily bars.",
+            "creator": "@test",
+            "template": "custom",
+            "regime_fit": [],
+            "asset_universe": ["BTC/USD"],
+            "decision_cadence_minutes": 1440,
+            "required_tools": [],
+            "risk_preset_or_config": "balanced"
+        },
+        "agents": [{"agent_id": "01HZAGENT0000000000000000A", "role": "trader"}],
+        "risk": {
+            "risk_pct_per_trade": 0.02,
+            "max_concurrent_positions": 1,
+            "max_leverage": 1.0,
+            "stop_loss_atr_multiple": 2.0,
+            "daily_loss_kill_pct": 0.05
+        }
+    }))
+    .unwrap();
+    strategy.decision_mode = DecisionMode::Mechanistic;
+    strategy.mechanistic_config = Some(MechanisticConfig {
+        entry_rules: vec![EntryRule {
+            signal_name: "trend_follow".into(),
+            direction: EntryDirection::Long,
+        }],
+        close_policies: vec![ClosePolicy::TimeExit { bars: 3 }],
+        entry_session_utc: None,
+        veto_slot: None,
+    });
+
+    let mut run = Run::new_queued(
+        strategy.manifest.id.clone(),
+        scenario.id.clone(),
+        RunMode::Backtest,
+    );
+    store.create(&run).await.unwrap();
+
+    let dispatch: Arc<dyn LlmDispatch> = Arc::new(MockDispatch::echo("{}"));
+    let executor = Executor::with_bars(all_bars);
+    let metrics = executor
+        .run(
+            &mut run,
+            &strategy,
+            &scenario,
+            &[],
+            dispatch,
+            Arc::new(ToolRegistry::empty()),
+            &store,
+        )
+        .await
+        .expect("1d mechanistic run must succeed");
+
+    assert!(
+        metrics.n_trades > 0,
+        "1d mechanistic strategy on 05:00Z bars must execute trades (got n_trades={})",
+        metrics.n_trades
+    );
+}

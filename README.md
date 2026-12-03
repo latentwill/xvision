@@ -128,9 +128,29 @@ bootstraps a session cookie so you never need to pass the token again.
 ```bash
 git clone https://github.com/latentwill/xvision
 cd xvision
-cargo build --release
+scripts/cargo build --release
 ./target/release/xvn init
 ```
+
+#### Local macOS builds with Kache
+
+Running an installed `xvn` needs neither Cargo nor a cache. For source work,
+install the matching `kache` and `kache-engine` binaries from the
+[Kache release](https://github.com/kunobi-ninja/kache/releases) on `PATH`.
+No `cargo install`, global `kache init`, or cache-warming build is needed.
+
+`scripts/cargo` uses Kache when it is on `PATH` and `RUSTC_WRAPPER` is unset.
+Use `XVISION_KACHE=1` to require it, or `XVISION_KACHE=0` to skip it.
+No dedicated volume or worktree setup is needed. Each checkout writes Cargo’s
+required build outputs to its own `target/`; avoid sharing `CARGO_TARGET_DIR`
+between worktrees. The installed `xvn` does not need those outputs.
+
+Cached builds share `${XDG_CACHE_HOME:-$HOME/.cache}/xvision/kache` (override
+with `KACHE_CACHE_DIR`) with a 1 GiB cache budget. Before invoking Cargo, the
+wrapper requires 32 GiB free on both the cache and target filesystems. This
+check is not a reservation, and the cache budget does not limit `target/`.
+The wrapper does not clean or warm either directory. When space is tight,
+use the installed binary rather than rebuilding.
 
 ### First run (all platforms)
 

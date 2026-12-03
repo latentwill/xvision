@@ -12,7 +12,6 @@ exclude = ["probes/m0-byreal"]
 # config. Explicit `cargo test --workspace` additionally runs the identity /
 # marketplace crates' own tests.
 default-members = [
-    "crates/xvision-agent-client",
     "crates/xvision-core",
     "crates/xvision-data",
     "crates/xvision-memory",
@@ -29,7 +28,7 @@ default-members = [
 # Bumped per image deploy while pre-1.0. Minor is the release train
 # (0.21.0 -> 0.22.0 -> ...); patch is reserved for same-train hotfixes.
 # See docs/VERSIONING.md and bump via `scripts/bump-version.sh <new-version>`.
-version = "0.38.0"
+version = "0.39.0"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -62,6 +61,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # cli / http / chain
 clap    = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "charset", "http2"] }
+genai = { version = "0.7.6", default-features = false, features = ["rustls-tls"] }
 alloy   = { version = "2", features = ["full"] }
 
 # error

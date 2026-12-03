@@ -9,7 +9,8 @@
 //!    drive a 2×2 matrix under `MockDispatch` and verify the compare
 //!    integration over the resulting arm run-ids.
 
-use std::path::Path;
+#[path = "support/native_provider.rs"]
+mod native_provider;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -221,7 +222,7 @@ async fn save_test_strategy(ctx: &ApiContext, agent_id: &str) {
                 name: "main".into(),
                 provider: "local".into(),
                 model: "strategy-default".into(),
-                system_prompt: "Use the supplied OHLCV context, risk limits, and scenario metadata to produce a disciplined trading decision. Explain position sizing, invalidation, and risk controls before choosing an action.".into(),
+                system_prompt: native_provider::TRADER_PROMPT.into(),
                 skill_ids: vec![],
                 max_tokens: Some(1024),
                 max_wall_ms: None,
@@ -286,63 +287,6 @@ async fn save_test_strategy(ctx: &ApiContext, agent_id: &str) {
     store.save(&strategy).await.unwrap();
 }
 
-async fn write_local_candle_provider(home: &Path) -> tokio::task::JoinHandle<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind local-candle test listener");
-    let addr = listener.local_addr().expect("local listener addr");
-    let config_dir = home.join("config");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("default.toml"),
-        format!(
-            r#"
-[runtime]
-mode = "backtest"
-executor = "alpaca"
-random_seed = 42
-
-[[providers]]
-name = "local"
-kind = "openai-compat"
-base_url = "http://{addr}"
-api_key_env = "XVN_BAKEOFF_MOCK_KEY"
-enabled_models = ["model-a", "model-b", "strategy-default"]
-
-[trader]
-model_path = "models/x.gguf"
-temperature = 0.0
-forward_paper_temperature = 0.4
-max_tokens = 512
-[trader.vectors]
-enabled = false
-config = "off"
-
-[backtest]
-step = 24
-horizon = 16
-bootstrap_resamples = 1000
-bootstrap_block_size = 8
-
-[paths]
-data_root = "data"
-vectors = "data/vectors"
-probes = "data/probes"
-sqlite_url = "sqlite://x.db"
-"#,
-        ),
-    )
-    .unwrap();
-    std::env::set_var("XVN_BAKEOFF_MOCK_KEY", "test-key");
-    std::env::set_var(
-        "XVN_AGENTD_BIN",
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../xvision-engine/tests/fixtures/mock_agentd.js"),
-    );
-
-    tokio::spawn(async move { while let Ok((_stream, _peer)) = listener.accept().await {} })
-}
-
 fn hold_dispatch() -> Arc<dyn LlmDispatch> {
     Arc::new(MockDispatch::echo(
         r#"{"action":"hold","conviction":0.0,"justification":"cli-bakeoff hold"}"#,
@@ -356,7 +300,12 @@ fn hold_dispatch() -> Arc<dyn LlmDispatch> {
 #[tokio::test]
 async fn bakeoff_2x2_all_arms_terminal_and_compare_lists_them() {
     let (ctx, _d) = ctx_with_tables().await;
-    let _local_provider = write_local_candle_provider(&ctx.xvn_home).await;
+    let _local_provider = native_provider::install(
+        &ctx.xvn_home,
+        "local",
+        &["model-a", "model-b", "strategy-default"],
+    )
+    .await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let s1 = "01CLIBAKEOFF000000000000001A";

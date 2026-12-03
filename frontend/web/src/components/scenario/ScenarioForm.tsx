@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { historicalBarsSource, type HistoricalBarsSource } from '../../api/chart';
 import type { AssetClass } from '../../api/types.gen/AssetClass';
 import type { CalendarRef } from '../../api/types.gen/CalendarRef';
 import type { CreateScenarioRequest } from '../../api/types.gen/CreateScenarioRequest';
@@ -30,6 +31,7 @@ export type ScenarioFormDraft = {
   from: string;
   to: string;
   granularity: ScenarioGranularity;
+  data_source?: HistoricalBarsSource;
   calendar?: CalendarRef;
 };
 
@@ -41,14 +43,17 @@ export type ScenarioFormProps = {
   error?: string;
   onSubmit: (req: CreateScenarioRequest) => void;
   onCancel?: () => void;
-  /** Fires whenever the four preview-relevant fields change. */
+  /** Fires whenever a preview input changes. */
   onDraftChange?: (draft: ScenarioFormDraft) => void;
   layout?: 'wizard' | 'inline';
 };
 
 const ASSET_CLASS: AssetClass = 'Crypto';
 const QUOTE_CURRENCY: QuoteCurrency = 'Usd';
-const VENUE: Venue = 'Alpaca';
+const HISTORICAL_VENUES = [
+  { value: 'Alpaca', label: 'Alpaca' },
+  { value: 'Aster', label: 'Aster Perps' },
+] as const;
 const SCENARIO_SOURCE: ScenarioSource = 'User';
 const DEFAULT_CALENDAR: CalendarRef = 'Continuous24x7';
 const REPLAY_MODE: ReplayMode = { mode: 'Continuous' };
@@ -65,6 +70,17 @@ const SCENARIO_CAPITAL = {
 /// only exports type aliases, not constants.
 const DEFAULT_WARMUP_BARS = 200;
 const DEFAULT_SLIPPAGE: SlippageModel = { model: 'linear', bps: 5 };
+const MAX_FEE_BPS = 0xffff_ffff; // Fees are u32 on the wire.
+
+function validFee(bps: number) {
+  return Number.isInteger(bps) && bps >= 0 && bps <= MAX_FEE_BPS;
+}
+
+function historicalDataSource(venue: Venue): DataSource {
+  return venue === 'Aster'
+    ? { type: 'AsterHistorical' }
+    : { type: 'AlpacaHistorical', feed: null, adjustment: 'Raw' };
+}
 
 export function ScenarioForm({
   initial,
@@ -92,11 +108,15 @@ export function ScenarioForm({
   const [tagDraft, setTagDraft] = useState('');
   const [notes, setNotes] = useState(initial?.notes ?? '');
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [venue, setVenue] = useState<Venue>(initial?.venue?.venue ?? 'Alpaca');
+  const [dataSource, setDataSource] = useState<DataSource>(
+    () => initial?.data_source ?? historicalDataSource(venue),
+  );
   const [feesMaker, setFeesMaker] = useState(
-    initial?.venue?.fees?.maker_bps ?? 10,
+    initial?.venue?.fees?.maker_bps ?? (venue === 'Aster' ? 1 : 10),
   );
   const [feesTaker, setFeesTaker] = useState(
-    initial?.venue?.fees?.taker_bps ?? 25,
+    initial?.venue?.fees?.taker_bps ?? (venue === 'Aster' ? 4 : 25),
   );
   const [slippage, setSlippage] = useState<SlippageModel>(
     initial?.venue?.slippage ?? DEFAULT_SLIPPAGE,
@@ -115,10 +135,10 @@ export function ScenarioForm({
 
   useEffect(() => {
     if (onDraftChange) {
-      onDraftChange({ from, to, granularity, calendar });
+      onDraftChange({ from, to, granularity, calendar, data_source: historicalBarsSource(dataSource) });
     }
     // Intentionally include onDraftChange — parent should memoize if needed.
-  }, [from, to, granularity, calendar, onDraftChange]);
+  }, [from, to, granularity, calendar, dataSource, onDraftChange]);
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -142,16 +162,16 @@ export function ScenarioForm({
     }
     setWarmupError(null);
 
+    if (!validFee(feesMaker) || !validFee(feesTaker)) {
+      setAdvancedOpen(true);
+      return;
+    }
+
     const fillModel: FillModel = {
       market_order_fill: MARKET_ORDER_FILL,
       limit_order_fill: LIMIT_ORDER_FILL,
       partial_fills: false,
       volume_constraints: null,
-    };
-    const dataSource: DataSource = {
-      type: 'AlpacaHistorical',
-      feed: null,
-      adjustment: 'Raw',
     };
 
     const submittedTags = appendDraftTag(tags, tagDraft);
@@ -170,7 +190,7 @@ export function ScenarioForm({
       timezone: 'UTC',
       calendar,
       venue: {
-        venue: VENUE,
+        venue,
         fees: { maker_bps: feesMaker, taker_bps: feesTaker },
         slippage,
         latency: { decision_to_fill_ms: latencyMs },
@@ -317,7 +337,22 @@ export function ScenarioForm({
         </div>
       </Section>
 
-      <Section title="Venue (Alpaca)">
+      <Section title="Venue">
+        <SignalSelectMenu
+          ariaLabel="Scenario venue"
+          value={venue}
+          options={HISTORICAL_VENUES}
+          onChange={(next) => {
+            if (next === venue) return;
+            const nextVenue = next === 'Aster' ? 'Aster' : 'Alpaca';
+            setVenue(nextVenue);
+            if (dataSource.type !== 'SyntheticWalk') {
+              setDataSource(historicalDataSource(nextVenue));
+            }
+            setFeesMaker(nextVenue === 'Aster' ? 1 : 10);
+            setFeesTaker(nextVenue === 'Aster' ? 4 : 25);
+          }}
+        />
         <button
           type="button"
           className="text-text-3 text-[13px]"
@@ -331,6 +366,9 @@ export function ScenarioForm({
               <Field label="Fees maker (bps)">
                 <input
                   type="number"
+                  min={0}
+                  max={MAX_FEE_BPS}
+                  step={1}
                   className="input"
                   value={feesMaker}
                   onChange={(e) => setFeesMaker(+e.target.value)}
@@ -339,12 +377,18 @@ export function ScenarioForm({
               <Field label="Fees taker (bps)">
                 <input
                   type="number"
+                  min={0}
+                  max={MAX_FEE_BPS}
+                  step={1}
                   className="input"
                   value={feesTaker}
                   onChange={(e) => setFeesTaker(+e.target.value)}
                 />
               </Field>
             </Row>
+            {(!validFee(feesMaker) || !validFee(feesTaker)) && (
+              <div className="text-danger text-[12px]">Fees must be whole numbers between 0 and {MAX_FEE_BPS} bps.</div>
+            )}
             <Row>
               <Field label="Slippage (linear bps)">
                 <input

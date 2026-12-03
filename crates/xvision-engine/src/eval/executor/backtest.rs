@@ -18,6 +18,7 @@
 //!   run-accounting counter doc at the counter declarations below (U4).
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -185,16 +186,9 @@ pub struct Executor {
     injected_asset_bars: Option<BTreeMap<xvision_core::trading::AssetSymbol, Vec<Ohlcv>>>,
     /// Optional run-level market-data context keyed by asset + timeframe.
     market_data: Option<crate::eval::market_data::MarketDataContext>,
-    /// Stage 1 (Cline runtime unification) — which runtime drives the
-    /// LLM-backed slots for this run. Defaults to `LlmDispatch`; the eval
-    /// entry point sets it from `RuntimeConfig.agent_runtime` and pairs it
-    /// with `cline` when `Cline` is selected. Threaded into every
-    /// `run_pipeline` invocation via `PipelineInputs.runtime`.
+    /// Resolved runtime for this run.
     agent_runtime: xvision_core::config::AgentRuntime,
-    /// The live sidecar context, present only when the eval entry point
-    /// spawned a Cline client for this run. `None` keeps dispatch on
-    /// `LlmDispatch` regardless of `agent_runtime`.
-    cline: Option<crate::agent::dispatch_capability::ClineDispatchCtx>,
+    native: Option<crate::agent::dispatch_capability::NativeDispatchCtx>,
     /// F9 (2026-06-04): when `Some(variant)`, this run is an autooptimizer
     /// honesty-check (canary) executing a deliberately-sabotaged strategy
     /// (`kill-trades`, `remove-loss-limit`, `absurd-cadence`). The broker-rule
@@ -282,7 +276,7 @@ impl Executor {
             injected_asset_bars: None,
             market_data: None,
             agent_runtime: Default::default(),
-            cline: None,
+            native: None,
             canary_sabotage: None,
             attest_hook: None,
             attest_every_n_trades: DEFAULT_ATTEST_EVERY_N_TRADES,
@@ -318,7 +312,7 @@ impl Executor {
             injected_asset_bars: None,
             market_data: None,
             agent_runtime: Default::default(),
-            cline: None,
+            native: None,
             canary_sabotage: None,
             attest_hook: None,
             attest_every_n_trades: DEFAULT_ATTEST_EVERY_N_TRADES,
@@ -350,7 +344,7 @@ impl Executor {
             injected_asset_bars: None,
             market_data: None,
             agent_runtime: Default::default(),
-            cline: None,
+            native: None,
             canary_sabotage: None,
             attest_hook: None,
             attest_every_n_trades: DEFAULT_ATTEST_EVERY_N_TRADES,
@@ -376,7 +370,7 @@ impl Executor {
             injected_asset_bars: None,
             market_data: None,
             agent_runtime: Default::default(),
-            cline: None,
+            native: None,
             canary_sabotage: None,
             attest_hook: None,
             attest_every_n_trades: DEFAULT_ATTEST_EVERY_N_TRADES,
@@ -532,33 +526,20 @@ impl Executor {
         self
     }
 
-    /// Stage 1 (Cline runtime unification) — select the agent runtime and,
-    /// for `Cline`, the live sidecar context. Builder-style so the eval
-    /// entry point can chain after `with_bars` / `with_observability`:
-    ///   `Executor::with_bars(bars).with_cline_runtime(runtime, Some(ctx))`.
-    ///
-    /// When `runtime == Cline` but `cline` is `None`, the dispatcher falls
-    /// back to `LlmDispatch` (the `should_use_cline` guard), so a flag flip
-    /// without a wired client never silently drops a decision.
-    pub fn with_cline_runtime(
+    /// Attach the in-process provider and tool context.
+    pub fn with_native_runtime(
         mut self,
         runtime: xvision_core::config::AgentRuntime,
-        cline: Option<crate::agent::dispatch_capability::ClineDispatchCtx>,
+        native: Option<crate::agent::dispatch_capability::NativeDispatchCtx>,
     ) -> Self {
         self.agent_runtime = runtime;
-        self.cline = cline;
+        self.native = native;
         self
     }
 
-    /// Returns `true` when the executor has a live `ClineDispatchCtx`, meaning
-    /// the trader slot will be dispatched via `execute_slot_cline` rather than
-    /// falling back to `LlmDispatch`.
-    ///
-    /// **Test-only accessor.** Production code must not branch on this;
-    /// use `should_use_cline` inside the pipeline dispatch path instead.
-    /// `pub` (not `#[cfg(test)]`) so integration tests in `tests/` can reach it.
-    pub fn cline_is_wired(&self) -> bool {
-        self.cline.is_some()
+    /// Whether an in-process trader runtime is attached.
+    pub fn native_is_wired(&self) -> bool {
+        self.native.is_some()
     }
 
     fn emit(&self, event: ProgressEvent) {
@@ -677,6 +658,22 @@ impl RunExecutor for Executor {
 
 impl Executor {
     #[allow(clippy::too_many_arguments)]
+    async fn while_active<T>(
+        store: &RunStore,
+        run_id: &str,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::select! {
+            result = work => result,
+            result = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    if store.is_cancelled(run_id).await? { anyhow::bail!("eval run stopped"); }
+                }
+            } => result,
+        }
+    }
+
     async fn run_inner(
         &self,
         run: &mut Run,
@@ -1027,11 +1024,9 @@ impl Executor {
         // table-only path.
         let mut filter_hook = crate::eval::filter_hook::FilterHook::new(strategy)?
             .map(|hook| hook.with_obs(self.obs_emitter.clone()));
-        if strategy.decision_mode != DecisionMode::Mechanistic {
-            if let (Some(hook), Some(asset)) = (filter_hook.as_mut(), active.first()) {
-                if let Some(warmup) = self.warmup_bars.get(asset) {
-                    hook.seed_warmup(warmup);
-                }
+        if let (Some(hook), Some(asset)) = (filter_hook.as_mut(), active.first()) {
+            if let Some(warmup) = self.warmup_bars.get(asset) {
+                hook.seed_warmup(warmup);
             }
         }
         // ERROR-1 (docs/QA/2026-06-14-eval-test-gemini-flash-churn-findings.md):
@@ -1177,9 +1172,10 @@ impl Executor {
                 filter_trigger_context = None;
             }
             // Cadence gate: only fire on timestamps whose minute-aligned
-            // value is divisible by the strategy's cadence. Timestamp-level
-            // (shared across all assets at this ts).
-            if (ts.timestamp() / 60) % cadence_min != 0 {
+            // value is divisible by the strategy's cadence. Skip modulo gating
+            // for daily+ cadences (>= 1440m) because daily session bars (e.g.
+            // Alpaca equities 05:00Z / 06:00Z) are not midnight-aligned UTC.
+            if cadence_min < 1440 && (ts.timestamp() / 60) % cadence_min != 0 {
                 timeline_idx += 1;
                 continue;
             }
@@ -1842,8 +1838,8 @@ impl Executor {
                 // dispatch handles so the tool chokepoint can (a) reject
                 // cross-asset market-data fetches (asset guard) and (b) anchor
                 // Nansen backtest calls to the simulated clock (`as_of`).
-                // No-op when `cline` is absent (non-sidecar run).
-                if let Some(cline) = self.cline.as_ref() {
+                // No-op when no native context is attached.
+                if let Some(cline) = self.native.as_ref() {
                     publish_decision_context(
                         &cline.tool_asset_guard,
                         &cline.as_of_guard,
@@ -1859,6 +1855,7 @@ impl Executor {
                 // `seed_inputs` by value; cloning here is cheap relative to
                 // the LLM dispatch and keeps the repair turn deterministic
                 // for the A/B-cache pairing acceptance criterion.
+                let mut veto_size_mult = 1.0_f64;
                 let parsed: TraderOutput = if strategy.decision_mode == DecisionMode::Mechanistic {
                     if store.is_terminal(&run.id).await? {
                         // F36: capture partial metrics+tokens before bailing.
@@ -1886,7 +1883,7 @@ impl Executor {
                         .mechanistic_config
                         .as_ref()
                         .expect("validate_strategy ensures mechanistic_config with has_rules");
-                    mechanistic_action(
+                    let mut mech_out = mechanistic_action(
                         cfg,
                         book.position(asset_sym),
                         book.entry_price(asset_sym),
@@ -1899,7 +1896,56 @@ impl Executor {
                         filter_trigger_context.as_ref(),
                         history_slice,
                         bar.timestamp,
-                    )
+                    );
+                    if (mech_out.action == "long_open" || mech_out.action == "short_open")
+                        && book.position(asset_sym).abs() < f64::EPSILON
+                    {
+                        if let Some(veto_cfg) = cfg.veto_slot.as_ref().filter(|v| v.enabled) {
+                            let features =
+                                crate::autooptimizer::wakeup_cohort::build_causal_features(
+                                    bar,
+                                    history_slice,
+                                    filter_trigger_context.as_ref(),
+                                );
+                            let direction = if mech_out.action == "long_open" {
+                                "long"
+                            } else {
+                                "short"
+                            };
+                            let signal_name = cfg
+                                .entry_rules
+                                .first()
+                                .map(|r| r.signal_name.as_str())
+                                .unwrap_or("entry");
+                            match crate::autooptimizer::dspy_slot::evaluate_veto_slot(
+                                dispatch.as_ref(),
+                                veto_cfg,
+                                direction,
+                                signal_name,
+                                &features,
+                            )
+                            .await
+                            {
+                                Ok(decision) if decision.vetoed => {
+                                    mech_out.action = "hold".into();
+                                    mech_out.conviction = 0.0;
+                                    mech_out.justification =
+                                        format!("dspy_veto: {}", decision.rationale);
+                                }
+                                Ok(decision) => {
+                                    veto_size_mult = decision.size_mult;
+                                    mech_out.conviction = decision.size_mult;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        %err,
+                                        "dspy veto_slot call failed; falling through to mechanistic action"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    mech_out
                 } else {
                     let seed_for_repair = seed.clone();
                     // WS-17: open a `decision.model` span as a CHILD of this
@@ -1932,54 +1978,55 @@ impl Executor {
                         )
                         .await;
                     }
-                    let outs = run_pipeline(PipelineInputs {
-                        strategy,
-                        agent_slots,
-                        seed_inputs: seed,
-                        dispatch: dispatch.clone(),
-                        tools: tools.clone(),
-                        obs: self.obs_emitter.clone(),
-                        memory_recorder: self.memory_recorder.clone(),
-                        // V2D Phase 1.5 — backtest dispatches with the scenario
-                        // start so the recorder's Pattern recall can exclude
-                        // anything trained inside the replay window. Run/scenario
-                        // provenance flows down to Observation writes.
-                        scenario_start: Some(scenario.time_window.start),
-                        source_window_start: Some(source_window_start),
-                        source_window_end: Some(source_window_end),
-                        run_id: run.id.clone(),
-                        scenario_id: scenario.id.clone(),
-                        cycle_idx: decision_idx as i64,
-                        trace_attrs: None,
-                        provider_catalogs: self.provider_catalogs.clone(),
-                        // Phase C — Filter capability runtime context. The
-                        // executor owns the cache for the run's lifetime; the
-                        // pipeline borrows it mutably for this cycle.
-                        filter_ctx: Some(crate::agent::pipeline::FilterPipelineCtx {
-                            signal_cache: &mut signal_cache,
-                            bar_period_minutes,
-                            multi_filter_config,
-                            bar_ts: bar.timestamp,
-                            strategy_id: strategy.manifest.id.clone(),
-                            // Multi-asset (B4): scope each asset's filter signals
-                            // to `Asset(asset)` so two assets at the same bar keep
-                            // independent signal-cache entries. Single-asset runs
-                            // simply key everything under the one asset.
-                            scope: crate::agent::dispatch_capability::SignalScope::Asset(asset_sym),
+                    let outs = Self::while_active(
+                        store,
+                        &run.id,
+                        run_pipeline(PipelineInputs {
+                            strategy,
+                            agent_slots,
+                            seed_inputs: seed,
+                            dispatch: dispatch.clone(),
+                            tools: tools.clone(),
+                            obs: self.obs_emitter.clone(),
+                            memory_recorder: self.memory_recorder.clone(),
+                            // V2D Phase 1.5 — backtest dispatches with the scenario
+                            // start so the recorder's Pattern recall can exclude
+                            // anything trained inside the replay window. Run/scenario
+                            // provenance flows down to Observation writes.
+                            scenario_start: Some(scenario.time_window.start),
+                            source_window_start: Some(source_window_start),
+                            source_window_end: Some(source_window_end),
+                            run_id: run.id.clone(),
+                            scenario_id: scenario.id.clone(),
+                            cycle_idx: decision_idx as i64,
+                            trace_attrs: None,
+                            provider_catalogs: self.provider_catalogs.clone(),
+                            // Phase C — Filter capability runtime context. The
+                            // executor owns the cache for the run's lifetime; the
+                            // pipeline borrows it mutably for this cycle.
+                            filter_ctx: Some(crate::agent::pipeline::FilterPipelineCtx {
+                                signal_cache: &mut signal_cache,
+                                bar_period_minutes,
+                                multi_filter_config,
+                                bar_ts: bar.timestamp,
+                                strategy_id: strategy.manifest.id.clone(),
+                                // Multi-asset (B4): scope each asset's filter signals
+                                // to `Asset(asset)` so two assets at the same bar keep
+                                // independent signal-cache entries. Single-asset runs
+                                // simply key everything under the one asset.
+                                scope: crate::agent::dispatch_capability::SignalScope::Asset(asset_sym),
+                            }),
+                            // Phase D — unified Recorder. Wired by callers that
+                            // construct an `EvalRecorder` and thread it via
+                            // `BacktestExecutor::with_recorder`. The default `None`
+                            // keeps the legacy bus-driven emission path untouched.
+                            recorder: self.recorder.as_deref(),
+                            runtime: self.agent_runtime,
+                            native: self.native.clone(),
+                            // WS-17: parent for the captured chain-of-thought.
+                            model_call_span_id: decision_model_span_id.clone(),
                         }),
-                        // Phase D — unified Recorder. Wired by callers that
-                        // construct an `EvalRecorder` and thread it via
-                        // `BacktestExecutor::with_recorder`. The default `None`
-                        // keeps the legacy bus-driven emission path untouched.
-                        recorder: self.recorder.as_deref(),
-                        // Stage 1 — Cline runtime selection. `LlmDispatch` by
-                        // default; `Cline` + the spawned sidecar ctx when the
-                        // eval entry point selected it.
-                        runtime: self.agent_runtime,
-                        cline: self.cline.clone(),
-                        // WS-17: parent for the captured chain-of-thought.
-                        model_call_span_id: decision_model_span_id.clone(),
-                    })
+                    )
                     .await;
                     // WS-17: close the `decision.model` span on BOTH arms
                     // before propagating — an Err would otherwise leave the
@@ -1991,6 +2038,26 @@ impl Executor {
                             Ok(_) => obs.emit_span_finished_ok(dm_span_id).await,
                             Err(e) => obs.emit_span_finished_error(dm_span_id, &e.to_string()).await,
                         }
+                    }
+                    if outs.is_err() && store.is_cancelled(&run.id).await? {
+                        persist_partial_snapshot(
+                            store,
+                            &run.id,
+                            &equity_curve,
+                            initial,
+                            equity,
+                            strategy.manifest.decision_cadence_minutes,
+                            realized_count,
+                            wins,
+                            n_trades,
+                            decision_idx,
+                            total_input_tokens,
+                            total_output_tokens,
+                            book.realized(),
+                            decision_bars.len() as u32,
+                        )
+                        .await;
+                        finish_decision_span_error!("eval run stopped");
                     }
                     let outs = outs?;
                     total_input_tokens += outs.total_input_tokens as u64;
@@ -2445,7 +2512,8 @@ impl Executor {
                     // slightly different price); it is sufficient for notional /
                     // precision checks.
                     let estimated_qty = {
-                        let usd_at_risk = equity * strategy.risk.risk_pct_per_trade;
+                        let usd_at_risk =
+                            equity * strategy.risk.risk_pct_per_trade * veto_size_mult;
                         (usd_at_risk / next_bar_open).max(0.0)
                     };
                     let pending = PendingOrder {
@@ -2729,7 +2797,7 @@ impl Executor {
                             taker_bps: effective_taker_bps,
                             maker_bps: effective_maker_bps,
                             equity,
-                            risk_pct: strategy.risk.risk_pct_per_trade,
+                            risk_pct: strategy.risk.risk_pct_per_trade * veto_size_mult,
                             slippage_model: effective_slippage_model.clone(),
                             fee_source,
                             asset: asset.clone(),
@@ -3329,14 +3397,17 @@ impl Executor {
         // price before computing metrics. Applied at NORMAL COMPLETION only
         // (all bars consumed). Early-stop/cancel bails above this point, so
         // this block is unreachable on a cancelled run.
+        // Note: `equity` from `book.equity(&marks)` already includes unrealized
+        // PnL on open legs; closing converts unrealized into `book.realized()`
+        // without changing total equity.
         for (_asset, pnl) in book.close_all_at_mark() {
             realized_count += 1;
             n_trades += 1;
             if pnl > 0.0 {
                 wins += 1;
             }
-            equity += pnl;
         }
+        equity = book.equity(&BTreeMap::new());
 
         let cadence_minutes = strategy.manifest.decision_cadence_minutes;
         let strategy_return_pct = total_return_pct(initial, equity);
@@ -3521,11 +3592,14 @@ impl Executor {
         // Venue symbols of the active set, surfaced in each seed as
         // `active_assets` so the trader sees the cross-asset context
         // (mirrors the multi-asset backtest path).
-        let active_venue_symbols: Vec<String> = active.iter().map(|a| a.as_alpaca_pair()).collect();
-        // Per-asset venue-symbol strings, resolved once so the hot loop
-        // doesn't reallocate them per bar.
-        let asset_pairs: BTreeMap<xvision_core::trading::AssetSymbol, String> =
-            active.iter().map(|a| (*a, a.as_alpaca_pair())).collect();
+        let mut asset_pairs: BTreeMap<_, _> = active.iter().map(|a| (*a, a.as_alpaca_pair())).collect();
+        // The stream is built from LiveConfig, not the strategy universe.
+        if let Some(cfg) = run.live_config.as_ref().filter(|cfg| cfg.broker_creds_ref == "aster") {
+            for pair in cfg.assets.iter().map(crate::eval::live_config::aster_pair) {
+                asset_pairs.insert(crate::eval::live_config::aster_base(pair).map_err(|e| anyhow!("{e}"))?, pair.to_owned());
+            }
+        }
+        let active_venue_symbols: Vec<_> = active.iter().map(|base| asset_pairs[base].clone()).collect();
 
         use crate::strategies::{CapitalMode, ExecutionMode};
         match &strategy.manifest.execution_mode {
@@ -3729,6 +3803,7 @@ impl Executor {
                 counts.join(", "),
             );
             for (asset, bars) in warmup {
+                let pair = asset_pairs.get(&asset).cloned().unwrap_or_else(|| asset.as_alpaca_pair());
                 // Emit initial-equity chart points for warmup bars so the
                 // dashboard chart shows the full lookback window.
                 for bar in &bars {
@@ -3759,7 +3834,7 @@ impl Executor {
                     store
                         .record_bar(
                             &run.id,
-                            &asset.as_alpaca_pair(),
+                            &pair,
                             bar_count,
                             bar.timestamp,
                             bar.open,
@@ -4702,7 +4777,7 @@ impl Executor {
 
         // Publish the current asset + bar timestamp into the shared dispatch
         // handles (mirrors the backtest write at the top of `let parsed`).
-        if let Some(cline) = self.cline.as_ref() {
+        if let Some(cline) = self.native.as_ref() {
             publish_decision_context(&cline.tool_asset_guard, &cline.as_of_guard, &asset, bar.timestamp)
                 .await;
         }
@@ -5108,35 +5183,39 @@ impl Executor {
                     .await;
                 }
 
-                let outs = run_pipeline(PipelineInputs {
-                    strategy,
-                    agent_slots,
-                    seed_inputs: seed,
-                    dispatch: dispatch.clone(),
-                    tools: tools.clone(),
-                    obs: self.obs_emitter.clone(),
-                    memory_recorder: self.memory_recorder.clone(),
-                    scenario_start: None,
-                    source_window_start: Some(source_window_start),
-                    source_window_end: Some(source_window_end),
-                    run_id: run.id.clone(),
-                    scenario_id: scenario.id.clone(),
-                    cycle_idx: decision_idx as i64,
-                    trace_attrs: None,
-                    provider_catalogs: self.provider_catalogs.clone(),
-                    filter_ctx: Some(crate::agent::pipeline::FilterPipelineCtx {
-                        signal_cache,
-                        bar_period_minutes,
-                        multi_filter_config,
-                        bar_ts: bar.timestamp,
-                        strategy_id: strategy.manifest.id.clone(),
-                        scope: crate::agent::dispatch_capability::SignalScope::Asset(asset_sym),
+                let outs = Self::while_active(
+                    store,
+                    &run.id,
+                    run_pipeline(PipelineInputs {
+                        strategy,
+                        agent_slots,
+                        seed_inputs: seed,
+                        dispatch: dispatch.clone(),
+                        tools: tools.clone(),
+                        obs: self.obs_emitter.clone(),
+                        memory_recorder: self.memory_recorder.clone(),
+                        scenario_start: None,
+                        source_window_start: Some(source_window_start),
+                        source_window_end: Some(source_window_end),
+                        run_id: run.id.clone(),
+                        scenario_id: scenario.id.clone(),
+                        cycle_idx: decision_idx as i64,
+                        trace_attrs: None,
+                        provider_catalogs: self.provider_catalogs.clone(),
+                        filter_ctx: Some(crate::agent::pipeline::FilterPipelineCtx {
+                            signal_cache,
+                            bar_period_minutes,
+                            multi_filter_config,
+                            bar_ts: bar.timestamp,
+                            strategy_id: strategy.manifest.id.clone(),
+                            scope: crate::agent::dispatch_capability::SignalScope::Asset(asset_sym),
+                        }),
+                        recorder: self.recorder.as_deref(),
+                        runtime: self.agent_runtime,
+                        native: self.native.clone(),
+                        model_call_span_id: decision_model_span_id.clone(),
                     }),
-                    recorder: self.recorder.as_deref(),
-                    runtime: self.agent_runtime,
-                    cline: self.cline.clone(),
-                    model_call_span_id: decision_model_span_id.clone(),
-                })
+                )
                 .await;
                 if let (Some(obs), Some(dm_span_id)) =
                     (self.obs_emitter.as_ref(), decision_model_span_id.as_ref())
@@ -5668,7 +5747,8 @@ impl Executor {
         let mut closed_with_profit = 0usize;
         let mut any_fill = false;
         for (asset_sym, pos, entry, last_mark) in open {
-            let asset = asset_sym.as_alpaca_pair();
+            let asset = run.live_config.as_ref().and_then(|cfg| cfg.aster_pair_for(asset_sym))
+                .map(str::to_owned).unwrap_or_else(|| asset_sym.as_alpaca_pair());
             // Reference price: the leg's last mark (falls back to entry inside
             // the book). A flat close is sized at |pos| regardless, and the
             // broker reports the true fill price; this only seeds the
@@ -7568,7 +7648,6 @@ pub fn build_decision_seed(input: DecisionSeedInput<'_>) -> serde_json::Value {
             "market_data": {
                 "asset": input.asset,
                 "current_bar": current_bar_json,
-                "next_bar_open": input.next_bar_open,
                 "reference_price_usd": input.bar.close,
                 "reference_price_source": input.reference_price_source,
                 "bar_history": bar_history,
@@ -7632,6 +7711,7 @@ pub fn inject_briefing_indicators_into_seed(
             Some(IndicatorRef {
                 name: bi.name,
                 period,
+                timeframe: None,
                 bar_offset: None,
             })
         })
@@ -8421,5 +8501,59 @@ mod mark_to_market_tests {
 
         assert_eq!(realized_count, 1);
         assert_eq!(wins, 0, "loss should not count as win");
+    }
+}
+
+#[cfg(test)]
+mod causal_seed_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn causal_decision_seed_omits_next_bar_open() {
+        let bar = Ohlcv {
+            timestamp: chrono::Utc.with_ymd_and_hms(2025, 1, 1, 5, 0, 0).unwrap(),
+            open: 100.0,
+            high: 102.0,
+            low: 99.0,
+            close: 101.0,
+            volume: 500.0,
+        };
+        let active = vec!["BTC/USD".to_string()];
+        let risk: RiskConfig = serde_json::from_value(serde_json::json!({
+            "risk_pct_per_trade": 0.01,
+            "max_concurrent_positions": 1,
+            "max_leverage": 1.0,
+            "stop_loss_atr_multiple": 2.0,
+            "daily_loss_kill_pct": 0.05
+        }))
+        .unwrap();
+        let seed = build_decision_seed(DecisionSeedInput {
+            decision_idx: 0,
+            asset: "BTC/USD",
+            active_assets: &active,
+            bar: &bar,
+            history_slice: &[],
+            inputs_policy: InputsPolicy::Causal,
+            equity: 10_000.0,
+            position_size: 0.0,
+            entry_price: 0.0,
+            mark_price: 101.0,
+            unrealized_pnl_pct: 0.0,
+            next_bar_open: 123.45,
+            reference_price_source: "eval_bar.close",
+            bars_held: 0,
+            stop_loss_price: 0.0,
+            take_profit_price: 0.0,
+            risk_config: &risk,
+            perps: PerpsContext::default(),
+            supported_timeframes: &[],
+            last_closed_times: std::collections::BTreeMap::new(),
+        });
+        assert!(seed.pointer("/market_data/next_bar_open").is_none());
+        assert_eq!(
+            seed.pointer("/market_data/reference_price_usd").and_then(|v| v.as_f64()),
+            Some(101.0)
+        );
     }
 }

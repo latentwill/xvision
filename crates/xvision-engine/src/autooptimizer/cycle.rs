@@ -19,18 +19,19 @@ use crate::autooptimizer::content_hash::ContentHash;
 use crate::autooptimizer::diversity::diversity_decay_for_cycle;
 use crate::autooptimizer::dspy_flywheel::{handle_cycle_dspy, query_dsr_prefix, DspyContext};
 use crate::autooptimizer::eval_adapter::PaperTestRunner;
-use crate::autooptimizer::evidence::{persist_finding, persist_gate_record, GateRecord};
+use crate::autooptimizer::evidence::{
+    load_recent_gate_records_for_hashes, persist_finding, persist_gate_record, GateRecord,
+};
 use crate::autooptimizer::grid::{mutation_diff_for_combination, GridCombination};
-use crate::autooptimizer::inversion::run_inversion_pair;
 use crate::autooptimizer::gate::{
     aggregate_regime_verdicts, check_net_return, check_pool_consistency, check_simplicity_equal_or_simpler,
-    evaluate, GateInput, GateVerdict, Objective, SimplicityStats,
+    evaluate, has_safety_failure, GateInput, GateVerdict, Objective, SimplicityStats,
 };
 use crate::autooptimizer::judge::{run_judge, Finding, Judge};
 use crate::autooptimizer::lineage::{LineageNode, LineageStatus, LineageStore};
-use crate::autooptimizer::mutator::{MutationDiff, Mutator};
+use crate::autooptimizer::mutator::{MutationDiff, MutationKind, Mutator};
 use crate::autooptimizer::mutator_ladder::{record_outcome, record_proposal};
-use crate::autooptimizer::parent_policy::{select_parents, ParentPolicy};
+use crate::autooptimizer::parent_policy::{select_parents_for_root, ParentPolicy};
 use crate::autooptimizer::pool_eval::{
     compare_pool_evaluations, evaluate_pool, PoolComparison, PoolEvaluation,
 };
@@ -71,27 +72,23 @@ pub async fn run_grid_evaluation(
     let (parent_day, parent_untouched, parent_pool) = if scenario_pool_active {
         let evaluation =
             evaluate_pool(paper_tester, strategy, &cycle_config.scenario_pool).await?;
-        for outcome in &evaluation.outcomes {
-            ensure_window_trade_floor(
-                &format!("pool window {}", outcome.scenario_id),
-                outcome.n_trades as u32,
-                min_window_trades,
-            )?;
-        }
         (MetricsSummary::default(), MetricsSummary::default(), Some(evaluation))
     } else {
         let parent_day = paper_tester.run(strategy, &cycle_config.day_scenario).await?;
         let parent_untouched = paper_tester
             .run(strategy, &cycle_config.baseline_scenario)
             .await?;
-        ensure_window_trade_floor("day", parent_day.n_trades, min_window_trades)?;
-        ensure_window_trade_floor(
-            "baseline-untouched",
-            parent_untouched.n_trades,
-            min_window_trades,
-        )?;
         (parent_day, parent_untouched, None)
     };
+    let low_trade_rescue = min_window_trades > 0
+        && if let Some(ref evaluation) = parent_pool {
+            let total: usize = evaluation.outcomes.iter().map(|o| o.n_trades).sum();
+            let mean = total as f64 / evaluation.outcomes.len().max(1) as f64;
+            mean < min_window_trades as f64
+        } else {
+            parent_day.n_trades < min_window_trades
+                || parent_untouched.n_trades < min_window_trades
+        };
     let parent_regime_metrics = if cycle_config.regime_set.is_empty() {
         HashMap::new()
     } else {
@@ -100,16 +97,6 @@ pub async fn run_grid_evaluation(
             let (day, baseline) = build_regime_scenario_pair(cycle_config, regime)?;
             let day_metrics = paper_tester.run(strategy, &day).await?;
             let baseline_metrics = paper_tester.run(strategy, &baseline).await?;
-            ensure_window_trade_floor(
-                &format!("regime '{}' day", regime.label),
-                day_metrics.n_trades,
-                min_window_trades,
-            )?;
-            ensure_window_trade_floor(
-                &format!("regime '{}' baseline-untouched", regime.label),
-                baseline_metrics.n_trades,
-                min_window_trades,
-            )?;
             metrics.insert(
                 regime.label.clone(),
                 (day_metrics, baseline_metrics),
@@ -192,6 +179,7 @@ pub async fn run_grid_evaluation(
             &cycle_config.baseline_scenario,
             pool_comparison.as_ref(),
             Some(simplicity.clone()),
+            low_trade_rescue,
             &progress,
             cycle_id,
             &parent_node.bundle_hash.to_hex(),
@@ -249,6 +237,9 @@ pub struct CycleConfig {
     pub parent_strategies: HashMap<String, Strategy>,
     /// Optional explicit parent bundle hashes.
     pub explicit_parent_hashes: Vec<ContentHash>,
+    /// Optional root bundle hash scoping `active_leaves` selection to a single
+    /// strategy lineage tree while allowing multi-generation auto-advance.
+    pub root_bundle_hash: Option<ContentHash>,
     /// F24: the metric this cycle optimizes (gate objective). Defaults to Sharpe.
     pub objective: Objective,
     /// Regime windows for the regime-matrix feature (Phase 2).
@@ -318,15 +309,26 @@ pub struct CycleResult {
     pub errored_count: usize,
 }
 
-fn resolve_selected_parent_strategy<'a>(
-    cycle_config: &'a CycleConfig,
+async fn resolve_selected_parent_strategy(
+    cycle_config: &CycleConfig,
+    strategy_blob_store: &BlobStore,
     parent_node: &LineageNode,
-) -> Result<&'a Strategy> {
+) -> Result<Strategy> {
     let parent_hash = parent_node.bundle_hash.to_hex();
-    cycle_config
-        .parent_strategies
-        .get(&parent_hash)
-        .with_context(|| format!("selected parent {parent_hash} missing from parent_strategies"))
+    if let Some(strategy) = cycle_config.parent_strategies.get(&parent_hash) {
+        return Ok(strategy.clone());
+    }
+    let json = strategy_blob_store
+        .get_json(&parent_node.bundle_hash)
+        .await
+        .with_context(|| {
+            format!(
+                "selected parent {parent_hash} missing from parent_strategies and strategy_blob_store"
+            )
+        })?;
+    serde_json::from_value::<Strategy>(json).with_context(|| {
+        format!("selected parent {parent_hash} blob is not a valid Strategy JSON")
+    })
 }
 
 struct MutationOutcome {
@@ -515,9 +517,10 @@ pub async fn run_cycle(
 
     let lineage_store = LineageStore::new(pool.clone());
     let parents = if cycle_config.explicit_parent_hashes.is_empty() {
-        select_parents(
+        select_parents_for_root(
             parent_policy,
             &lineage_store,
+            cycle_config.root_bundle_hash.as_ref(),
             cycle_config.num_parents,
             cycle_config.sabotage_seed,
         )
@@ -576,7 +579,8 @@ pub async fn run_cycle(
             break;
         }
         let ph = parent_node.bundle_hash.to_hex();
-        let parent_strategy = resolve_selected_parent_strategy(cycle_config, parent_node)?;
+        let parent_strategy =
+            resolve_selected_parent_strategy(cycle_config, strategy_blob_store, parent_node).await?;
         progress(CycleProgressEvent::ParentSelected {
             session_id: String::new(),
             cycle_id: cycle_id.clone(),
@@ -586,7 +590,8 @@ pub async fn run_cycle(
             if cycle_config.regime_set.is_empty() && !cycle_config.scenario_pool.is_empty() {
                 if !parent_pool_cache.contains_key(&parent_node.bundle_hash) {
                     let evaluation =
-                        evaluate_pool(paper_tester, parent_strategy, &cycle_config.scenario_pool).await?;
+                        evaluate_pool(paper_tester, &parent_strategy, &cycle_config.scenario_pool)
+                            .await?;
                     parent_pool_cache.insert(parent_node.bundle_hash, evaluation);
                 }
                 parent_pool_cache.get(&parent_node.bundle_hash)
@@ -597,7 +602,7 @@ pub async fn run_cycle(
             pool,
             strategy_blob_store,
             parent_node,
-            parent_strategy,
+            &parent_strategy,
             &cycle_id,
             min_improvement,
             holdout_min_improvement,
@@ -641,6 +646,7 @@ pub async fn run_cycle(
         run_cycle_canary(
             &parents,
             cycle_config,
+            strategy_blob_store,
             config,
             mutator,
             paper_tester,
@@ -710,6 +716,7 @@ fn honesty_check_warranted(
 async fn run_cycle_canary<F>(
     parents: &[LineageNode],
     cycle_config: &CycleConfig,
+    strategy_blob_store: &BlobStore,
     config: &AutoOptimizerConfig,
     mutator: &Mutator,
     paper_tester: &dyn PaperTestRunner,
@@ -721,12 +728,16 @@ async fn run_cycle_canary<F>(
 where
     F: Fn(CycleProgressEvent),
 {
-    let canary_parent = parents.iter().find(|n| {
-        cycle_config
-            .parent_strategies
-            .contains_key(&n.bundle_hash.to_hex())
-    });
-    let Some(cn) = canary_parent else {
+    let mut resolved_canary: Option<Strategy> = None;
+    for node in parents {
+        if let Ok(strategy) =
+            resolve_selected_parent_strategy(cycle_config, strategy_blob_store, node).await
+        {
+            resolved_canary = Some(strategy);
+            break;
+        }
+    }
+    let Some(s) = resolved_canary else {
         return Ok(HonestyCheckResult {
             parent_hash: ContentHash::of_bytes(b""),
             gate_verdict: GateVerdict::Fail {
@@ -737,7 +748,6 @@ where
             message: "Honesty check skipped: no canary parent available this cycle.".to_string(),
         });
     };
-    let s = &cycle_config.parent_strategies[&cn.bundle_hash.to_hex()];
     let mi = min_improvement;
     let hmi = holdout_min_improvement;
     let obj = cycle_config.objective;
@@ -746,7 +756,7 @@ where
     // `?` only ever propagates a genuine internal bug (e.g. strategy
     // serialization) — which cycle-level isolation (R3) then seals.
     let check = run_honesty_check(
-        s,
+        &s,
         mutator,
         paper_tester,
         move |pd, cd, pu, cu| GateInput {
@@ -761,6 +771,7 @@ where
             child_n_trades: cd.n_trades,
             min_trade_retention_ratio: config.min_trade_retention_ratio,
             min_realized_return_ratio: config.min_realized_return_ratio,
+            low_trade_rescue: false,
         },
         &cycle_config.day_scenario,
         &cycle_config.baseline_scenario,
@@ -870,6 +881,76 @@ fn objective_metric(
 
 const LOW_TRADE_PARENT_FILL_LEG_FLOOR: u32 = 5;
 
+#[derive(Debug, Clone)]
+struct AttemptScorecard {
+    source: String,
+    change: String,
+    verdict: String,
+    delta_day: Option<f64>,
+    delta_holdout: Option<f64>,
+    child_trades: Option<u32>,
+    parent_trades: Option<u32>,
+    reason: String,
+}
+
+fn format_attempt_scorecards(scorecards: &[AttemptScorecard]) -> Option<String> {
+    if scorecards.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "Recent candidate feedback (Prior Attempt Scorecards — learn from what passed and failed):"
+            .to_string(),
+        "| Source | Change | Verdict | Day Δ | Holdout Δ | Trades (child/parent) | Reason |"
+            .to_string(),
+        "|---|---|---|---|---|---|---|".to_string(),
+    ];
+    for sc in scorecards.iter().take(12) {
+        let d_day = sc
+            .delta_day
+            .map(|v| format!("{v:+.4}"))
+            .unwrap_or_else(|| "-".to_string());
+        let d_hold = sc
+            .delta_holdout
+            .map(|v| format!("{v:+.4}"))
+            .unwrap_or_else(|| "-".to_string());
+        let trades = match (sc.child_trades, sc.parent_trades) {
+            (Some(c), Some(p)) => format!("{c}/{p}"),
+            _ => "-".to_string(),
+        };
+        let change = sc.change.replace('|', "/").chars().take(60).collect::<String>();
+        let reason = sc.reason.replace('|', "/").chars().take(100).collect::<String>();
+        lines.push(format!(
+            "| {} | {} | {} | {} | {} | {} | {} |",
+            sc.source, change, sc.verdict, d_day, d_hold, trades, reason
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+fn summarize_diff_compact(diff: &MutationDiff) -> String {
+    if !diff.params.is_empty() {
+        diff.params
+            .iter()
+            .map(|p| format!("{}={}", p.key, p.after))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else if !diff.filter.is_empty() {
+        diff.filter
+            .iter()
+            .map(|f| format!("{}={}", f.path, f.after))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else if diff.create_filter.is_some() {
+        "create_filter".to_string()
+    } else if !diff.tools.added.is_empty() || !diff.tools.removed.is_empty() {
+        format!("tools +{} -{}", diff.tools.added.len(), diff.tools.removed.len())
+    } else if !diff.prose.is_empty() {
+        format!("prose({})", diff.prose.len())
+    } else {
+        "empty".to_string()
+    }
+}
+
 fn low_trade_parent_context(
     parent_day: &MetricsSummary,
     parent_untouched: &MetricsSummary,
@@ -877,17 +958,18 @@ fn low_trade_parent_context(
     config: &AutoOptimizerConfig,
     objective: Objective,
 ) -> Option<String> {
-    if parent_day.n_trades >= LOW_TRADE_PARENT_FILL_LEG_FLOOR {
+    let floor = config.min_window_trades.max(LOW_TRADE_PARENT_FILL_LEG_FLOOR);
+    if parent_day.n_trades >= floor && parent_untouched.n_trades >= config.min_window_trades {
         return None;
     }
 
     let filter_allowed = config.allowed_mutation_kinds.iter().any(|k| k == "filter");
     let filter_guidance = match (filter_allowed, parent.filter.is_some()) {
         (true, true) => {
-            "Priority 1: propose ONE filter-loosening variant for this writer slot. \
-             Use only listed tunable filter paths and move thresholds in the pass-more-bars direction \
-             (for example: lower lower-bound thresholds, raise upper-bound thresholds, reduce cooldown). \
-             Do not guess unlisted paths."
+            "Priority 1 (Filter-Loosening Rescue): propose ONE filter-loosening variant for this \
+             writer slot. Use ONLY listed tunable filter paths and move thresholds in the \
+             pass-more-bars direction (lower lower-bound thresholds like ADX/RVOL, raise upper-bound \
+             thresholds, reduce cooldown_bars, raise or clear max_wakeups_per_day). Do not guess unlisted paths."
         }
         (true, false) => {
             "Priority 1: because no filter exists, use the offered filter creation path only if it can \
@@ -901,17 +983,19 @@ fn low_trade_parent_context(
 
     Some(format!(
         "Current parent sample-size warning:\n\
-         - Parent day-window fill legs: {day_trades} (below the {floor}-leg scoring floor).\n\
+         - Parent day-window fill legs: {day_trades}, holdout fill legs: {holdout_trades} (below the {floor}-leg floor).\n\
          - Parent day-window {objective}: {day_score:.4}.\n\
          - Parent holdout-window {objective}: {holdout_score:.4}.\n\
          At this sample size, a 0.0 objective delta can mean 'not enough fills to measure', not \
-         'no behavioral change'.\n\
+         'no behavioral change'. Low-trade rescue mode is active: increasing trade volume with \
+         bounded drawdown passes.\n\
          {filter_guidance}\n\
          Priority 2: if this writer slot is focused on params/prose instead of filter, tune conviction, \
          sizing, or exit management only in ways that can create measurable fill-leg differences. \
          Return exactly ONE experiment; sibling writer calls handle other variants.",
         day_trades = parent_day.n_trades,
-        floor = LOW_TRADE_PARENT_FILL_LEG_FLOOR,
+        holdout_trades = parent_untouched.n_trades,
+        floor = floor,
         objective = objective.label(),
         day_score = objective.oriented_value(parent_day),
         holdout_score = objective.oriented_value(parent_untouched),
@@ -1072,12 +1156,17 @@ where
             phase: Phase::EvalUntouchedWindow,
             duration_ms: unt_t0.elapsed().as_millis() as u64,
         });
-        ensure_window_trade_floor("day", pd.n_trades, config.min_window_trades)?;
-        ensure_window_trade_floor(
-            "baseline-untouched",
-            pu.n_trades,
-            config.min_window_trades,
-        )?;
+        if config.min_window_trades > 0
+            && (pd.n_trades < config.min_window_trades || pu.n_trades < config.min_window_trades)
+        {
+            tracing::info!(
+                cycle_id,
+                day_trades = pd.n_trades,
+                untouched_trades = pu.n_trades,
+                min_window_trades = config.min_window_trades,
+                "parent below min_window_trades; entering low-trade filter-loosening rescue mode"
+            );
+        }
         (pd, pu)
     } else {
         (MetricsSummary::default(), MetricsSummary::default())
@@ -1099,16 +1188,6 @@ where
         let pu = paper_tester
             .run(parent_strategy, &regime_baseline_scen)
             .await?;
-        ensure_window_trade_floor(
-            &format!("regime '{}' day", rw.label),
-            pd.n_trades,
-            config.min_window_trades,
-        )?;
-        ensure_window_trade_floor(
-            &format!("regime '{}' baseline-untouched", rw.label),
-            pu.n_trades,
-            config.min_window_trades,
-        )?;
         parent_regime_metrics.insert(rw.label.clone(), (pd, pu));
     }
 
@@ -1156,6 +1235,55 @@ where
         .await
         .map(|kids| kids.into_iter().map(|n| n.bundle_hash).collect())
         .unwrap_or_default();
+
+    // Load cross-cycle gate records for this parent/children + per-strategy
+    // advisory anti-patterns directly from SQLite so mutator feedback never
+    // relies solely on Tier::Pattern distillation.
+    let mut prior_hashes: Vec<ContentHash> = Vec::with_capacity(avoid.len() + 1);
+    prior_hashes.push(parent_node.bundle_hash);
+    prior_hashes.extend(avoid.iter().copied());
+    let cross_cycle_scorecards: Vec<AttemptScorecard> =
+        match load_recent_gate_records_for_hashes(pool, &prior_hashes, 6).await {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|r| AttemptScorecard {
+                    source: "prior-cycle".to_string(),
+                    change: r
+                        .rationale
+                        .unwrap_or_else(|| r.bundle_hash.chars().take(8).collect()),
+                    verdict: if r.verdict == "passed" {
+                        "passed".to_string()
+                    } else {
+                        "rejected".to_string()
+                    },
+                    delta_day: r.delta_day,
+                    delta_holdout: r.delta_holdout,
+                    child_trades: r.child_n_trades,
+                    parent_trades: r.parent_n_trades,
+                    reason: r.reason.unwrap_or_default(),
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+    let advisory_anti_pattern_text: Option<String> =
+        match crate::autooptimizer::anti_pattern::load_advisory_anti_patterns(
+            pool,
+            &parent_strategy.manifest.id,
+            5,
+        )
+        .await
+        {
+            Ok(patterns) if !patterns.is_empty() => {
+                let items = patterns
+                    .into_iter()
+                    .map(|p| format!("- [{}] ({}x) {}", p.code, p.occurrence_count, p.description))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(format!("Recurring strategy failure modes to avoid:\n{items}"))
+            }
+            _ => None,
+        };
+    let mut within_cycle_scorecards: Vec<AttemptScorecard> = Vec::new();
 
     // Resolve each agent's real system_prompt from the agent library and
     // build a `parent_for_mutator` clone that has prompt_override injected on
@@ -1319,6 +1447,15 @@ where
         } else {
             (parent_day.clone(), parent_untouched.clone())
         };
+        let low_trade_rescue = config.min_window_trades > 0
+            && if let Some(parent_pool) = parent_pool_evaluation {
+                let total: usize = parent_pool.outcomes.iter().map(|o| o.n_trades).sum();
+                let mean = total as f64 / parent_pool.outcomes.len().max(1) as f64;
+                mean < config.min_window_trades as f64
+            } else {
+                gate_parent_day.n_trades < config.min_window_trades
+                    || gate_parent_untouched.n_trades < config.min_window_trades
+            };
         let low_trade_context = if cycle_config.regime_set.is_empty() {
             low_trade_parent_context(
                 &gate_parent_day,
@@ -1340,8 +1477,26 @@ where
         } else {
             None
         };
+        let mut combined_scorecards = within_cycle_scorecards.clone();
+        combined_scorecards.extend(cross_cycle_scorecards.iter().cloned());
+        let scorecard_text = format_attempt_scorecards(&combined_scorecards);
+        let mut advisory_parts: Vec<String> = Vec::new();
+        if let Some(sc) = scorecard_text {
+            advisory_parts.push(sc);
+        }
+        if let Some(ap) = advisory_anti_pattern_text.as_deref() {
+            advisory_parts.push(ap.to_string());
+        }
+        if let Some(mem_ctx) = mutation_memory_context.as_deref() {
+            advisory_parts.push(mem_ctx.to_string());
+        }
+        let merged_memory_context = if advisory_parts.is_empty() {
+            None
+        } else {
+            Some(advisory_parts.join("\n\n"))
+        };
         let writer_advisory_context = combine_writer_advisory_context(
-            mutation_memory_context.as_deref(),
+            merged_memory_context.as_deref(),
             gate_context.as_deref(),
             low_trade_context.as_deref(),
         );
@@ -1457,7 +1612,7 @@ where
                 }
             }
         };
-        let diff = diff_result.expect("diff_result is None only on continue paths above");
+        let mut diff = diff_result.expect("diff_result is None only on continue paths above");
         // Phase 2 dimension gate: simplicity — reject parameter explosions before
         // spending backtest tokens. The numeric gate still runs afterward for
         // candidates that pass this dimension.
@@ -1486,8 +1641,8 @@ where
         // tournament path does not, and a no-op child's content hash equals the
         // parent's — inserting it would overwrite (corrupt) the parent node and
         // create a self-parent cycle in the lineage graph.
-        let candidate = diff.apply_to(&enriched_parent);
-        let candidate_hash = serde_json::to_value(&candidate)
+        let mut candidate = diff.apply_to(&enriched_parent);
+        let mut candidate_hash = serde_json::to_value(&candidate)
             .map(|v| ContentHash::of_json(&v))
             .ok();
         let is_identity = candidate_hash.as_ref() == Some(&parent_node.bundle_hash);
@@ -1522,29 +1677,40 @@ where
             continue;
         }
 
-        // Honesty-gate reinforcement: check the candidate's prose prompt for
-        // semantic integrity before spending evaluation cycles. Catches clearly
-        // broken mutations (zero sizing, reversed signals, truncated prompts)
-        // that would otherwise pollute experiment results.
-        if let Some(override_prompt) = candidate.agents.iter().find_map(|a| {
-            let p = a.prompt.as_str();
-            if p.is_empty() {
-                None
-            } else {
-                Some(p)
-            }
-        }) {
-            if let Err(failures) = crate::autooptimizer::canary::validate_prompt_semantics(override_prompt) {
-                let reason = format!("semantic prompt check failed: {}", failures.join("; "));
-                tracing::debug!(cycle_id, %reason, "rejecting semantically broken mutation");
-                no_candidate_count += 1;
-                progress(CycleProgressEvent::NoCandidate {
-                    session_id: String::new(),
-                    cycle_id: cycle_id.to_string(),
-                    parent_hash: parent_node.bundle_hash.to_hex(),
-                    reason,
-                });
-                continue;
+        // Honesty-gate reinforcement: check prose prompt semantic integrity ONLY
+        // when the mutation actually targets prose (don't block filter/param
+        // mutations on unrelated existing agent prompts).
+        if diff.kind == MutationKind::Prose || !diff.prose.is_empty() {
+            if let Some(override_prompt) = candidate.agents.iter().find_map(|a| {
+                let p = a.prompt.as_str();
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p)
+                }
+            }) {
+                if let Err(failures) = crate::autooptimizer::canary::validate_prompt_semantics(override_prompt) {
+                    let reason = format!("semantic prompt check failed: {}", failures.join("; "));
+                    tracing::debug!(cycle_id, %reason, "rejecting semantically broken prose mutation");
+                    no_candidate_count += 1;
+                    within_cycle_scorecards.push(AttemptScorecard {
+                        source: format!("attempt-{mutation_idx}"),
+                        change: summarize_diff_compact(&diff),
+                        verdict: "no_candidate".to_string(),
+                        delta_day: None,
+                        delta_holdout: None,
+                        child_trades: None,
+                        parent_trades: None,
+                        reason: reason.clone(),
+                    });
+                    progress(CycleProgressEvent::NoCandidate {
+                        session_id: String::new(),
+                        cycle_id: cycle_id.to_string(),
+                        parent_hash: parent_node.bundle_hash.to_hex(),
+                        reason,
+                    });
+                    continue;
+                }
             }
         }
         // Strategy-level semantic integrity check: validates the candidate's risk
@@ -1563,6 +1729,25 @@ where
                 reason,
             });
             continue;
+        }
+        if candidate.is_mechanistic() && cycle_config.regime_set.is_empty() {
+            if let Ok((polished_diff, polished_candidate)) =
+                crate::autooptimizer::grid::local_coordinate_polish(
+                    paper_tester,
+                    &enriched_parent,
+                    diff.clone(),
+                    candidate.clone(),
+                    sampled_day,
+                    cycle_config.objective,
+                )
+                .await
+            {
+                diff = polished_diff;
+                candidate = polished_candidate;
+                candidate_hash = serde_json::to_value(&candidate)
+                    .map(|v| ContentHash::of_json(&v))
+                    .ok();
+            }
         }
         // F32 backstop: drop a candidate this parent has already produced (in a
         // prior cycle OR earlier this cycle) before it spends four backtests on a
@@ -1635,6 +1820,7 @@ where
             );
         }
 
+        let change_summary = summarize_diff_compact(&diff);
         let gate_t0 = Instant::now();
         let gate_result = gate_and_classify(
             &enriched_parent,
@@ -1654,6 +1840,7 @@ where
             sampled_baseline,
             pool_comparison.as_ref(),
             Some(simplicity),
+            low_trade_rescue,
             progress,
             cycle_id,
             &ph_str,
@@ -1721,6 +1908,16 @@ where
             GateVerdict::Fail { reason } => Some(reason.clone()),
             GateVerdict::Pass => None,
         };
+        within_cycle_scorecards.push(AttemptScorecard {
+            source: format!("attempt-{mutation_idx}"),
+            change: change_summary,
+            verdict: outcome_str.to_string(),
+            delta_day: outcome.gate_scores.as_ref().map(|gs| gs.delta_day),
+            delta_holdout: outcome.gate_scores.as_ref().map(|gs| gs.delta_holdout),
+            child_trades: outcome.gate_scores.as_ref().and_then(|gs| gs.child_n_trades),
+            parent_trades: outcome.gate_scores.as_ref().and_then(|gs| gs.parent_n_trades),
+            reason: gate_reason.clone().unwrap_or_else(|| "passed".to_string()),
+        });
         progress(CycleProgressEvent::MutationGated {
             session_id: String::new(),
             cycle_id: cycle_id.to_string(),
@@ -1954,23 +2151,22 @@ where
                         pattern_id,
                     });
                 }
-                // Phase 7: record findings in the anti-pattern registry.
-                for f in &findings {
-                    if f.code == "parse_error" {
-                        continue;
-                    }
-                    if let Err(e) =
-                        crate::autooptimizer::anti_pattern::record_finding(pool, &f.code, &f.summary).await
-                    {
-                        tracing::warn!("anti-pattern recording failed (best-effort): {e}");
-                    }
-                }
+                // Active (winning) candidates must NEVER be recorded into anti-patterns.
                 active.push(node);
             }
             LineageStatus::Quarantined => {
                 suspect.push(node);
             }
             LineageStatus::Rejected => {
+                if let GateVerdict::Fail { ref reason } = outcome.verdict {
+                    let _ = crate::autooptimizer::anti_pattern::record_finding_for_strategy(
+                        pool,
+                        &parent_strategy.manifest.id,
+                        "GATE_REJECT",
+                        reason,
+                    )
+                    .await;
+                }
                 rejected.push(node);
             }
         }
@@ -1996,6 +2192,7 @@ async fn gate_and_classify<F>(
     sampled_baseline: &Scenario,
     pool_comparison: Option<&PoolComparison>,
     simplicity: Option<SimplicityStats>,
+    low_trade_rescue: bool,
     progress: &F,
     cycle_id: &str,
     parent_hash_str: &str,
@@ -2095,48 +2292,8 @@ where
             child_day.sharpe - parent_day.sharpe
         };
 
-        // Fix 4: restore the inversion-pair guard for regime-path Active candidates.
-        // The multi-window rule filters overfit by requiring improvement across
-        // multiple market regimes, but a symmetric noise mutation can still pass
-        // every regime window (the forward and reverse diffs both look good in
-        // each regime). Run the same inversion check the legacy path uses —
-        // scoped only to Active candidates — and downgrade to Rejected on noise.
         let (regime_status, verdict) = match regime_status {
-            LineageStatus::Active => {
-                progress(CycleProgressEvent::PhaseStarted {
-                    session_id: String::new(),
-                    cycle_id: cycle_id.to_string(),
-                    parent_hash: Some(parent_hash_str.to_string()),
-                    phase: Phase::ReverseCheck,
-                    detail: "Inversion-pair symmetric-noise check".to_string(),
-                });
-                let t0 = Instant::now();
-                let inv = run_inversion_pair(
-                    parent_strategy,
-                    &diff,
-                    paper_tester,
-                    &cycle_config.day_scenario,
-                    &cycle_config.baseline_scenario,
-                )
-                .await?;
-                progress(CycleProgressEvent::PhaseFinished {
-                    session_id: String::new(),
-                    cycle_id: cycle_id.to_string(),
-                    parent_hash: Some(parent_hash_str.to_string()),
-                    phase: Phase::ReverseCheck,
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                });
-                if inv.symmetric_noise {
-                    (
-                        LineageStatus::Rejected,
-                        GateVerdict::Fail {
-                            reason: "inversion-pair symmetric noise".to_string(),
-                        },
-                    )
-                } else {
-                    (LineageStatus::Active, GateVerdict::Pass)
-                }
-            }
+            LineageStatus::Active => (LineageStatus::Active, GateVerdict::Pass),
             LineageStatus::Quarantined => (
                 LineageStatus::Quarantined,
                 GateVerdict::Fail {
@@ -2218,26 +2375,57 @@ where
     // gate_check would compare against a fictitious zero-drawdown parent and
     // reject everything. Pool acceptance = net-return guard + pool consistency
     // (+ simplicity rescue + inversion check below); legacy gate otherwise.
-    let mut raw_verdict = if pool_comparison.is_some() {
-        GateVerdict::Pass
-    } else {
-        gate_check(
-            parent_day,
-            &child_day,
-            parent_untouched,
-            &child_untouched,
+    let legacy_gate_input = if pool_comparison.is_none() {
+        Some(GateInput {
+            parent_day_metrics: parent_day.clone(),
+            child_day_metrics: child_day.clone(),
+            parent_untouched_metrics: parent_untouched.clone(),
+            child_untouched_metrics: child_untouched.clone(),
             min_improvement,
             holdout_min_improvement,
-            cycle_config.objective,
-            parent_day.n_trades,
-            child_day.n_trades,
+            objective: cycle_config.objective,
+            parent_n_trades: parent_day.n_trades,
+            child_n_trades: child_day.n_trades,
             min_trade_retention_ratio,
             min_realized_return_ratio,
-        )
+            low_trade_rescue,
+        })
+    } else {
+        None
+    };
+    let mut raw_verdict = match &legacy_gate_input {
+        None => GateVerdict::Pass,
+        Some(input) => evaluate(input),
     };
     let mut honesty_failed = false;
+    let mut safety_failed = legacy_gate_input
+        .as_ref()
+        .is_some_and(has_safety_failure)
+        || low_trade_rescue;
     if let Some(comparison) = pool_comparison {
-        if let Some(reason) = check_net_return(&child_day, sampled_day.capital.initial) {
+        if low_trade_rescue {
+            let parent_total_trades: usize = comparison.parent.outcomes.iter().map(|o| o.n_trades).sum();
+            let child_total_trades: usize = comparison.child.outcomes.iter().map(|o| o.n_trades).sum();
+            let dd_worst = child_day
+                .max_drawdown_pct
+                .abs()
+                .max(child_untouched.max_drawdown_pct.abs());
+            if child_total_trades <= parent_total_trades || child_total_trades < 2 {
+                honesty_failed = true;
+                raw_verdict = GateVerdict::Fail {
+                    reason: format!(
+                        "low-trade rescue (pool): child executed {child_total_trades} trades vs parent {parent_total_trades}"
+                    ),
+                };
+            } else if !dd_worst.is_finite() || dd_worst > 15.0 {
+                safety_failed = true;
+                raw_verdict = GateVerdict::Fail {
+                    reason: format!(
+                        "low-trade rescue (pool): drawdown {dd_worst:.2}% exceeds 15% safety ceiling"
+                    ),
+                };
+            }
+        } else if let Some(reason) = check_net_return(&child_day, sampled_day.capital.initial) {
             honesty_failed = true;
             raw_verdict = GateVerdict::Fail {
                 reason: reason.to_string(),
@@ -2282,10 +2470,11 @@ where
                 )
             };
             // Simplicity rescue (Karpathy criterion): a strict deletion that is
-            // not worse within tolerance is a WIN and overrides an objective or
-            // safety rejection — but never the honesty guards (net return,
-            // pool consistency), which fail the candidate outright above.
+            // not worse within tolerance rescues an objective miss ONLY — never
+            // overriding safety guards (trade floor, drawdown, non-finite) or
+            // pool/net-return honesty guards.
             if !honesty_failed
+                && !safety_failed
                 && !matches!(raw_verdict, GateVerdict::Pass)
                 && check_simplicity_equal_or_simpler(
                     stats,
@@ -2301,39 +2490,7 @@ where
     let delta_sharpe = child_day.sharpe - parent_day.sharpe;
 
     let (verdict, status) = if matches!(raw_verdict, GateVerdict::Pass) {
-        progress(CycleProgressEvent::PhaseStarted {
-            session_id: String::new(),
-            cycle_id: cycle_id.to_string(),
-            parent_hash: Some(parent_hash_str.to_string()),
-            phase: Phase::ReverseCheck,
-            detail: "Inversion-pair symmetric-noise check".to_string(),
-        });
-        let t0 = Instant::now();
-        let inv = run_inversion_pair(
-            parent_strategy,
-            &diff,
-            paper_tester,
-            sampled_day,
-            sampled_baseline,
-        )
-        .await?;
-        progress(CycleProgressEvent::PhaseFinished {
-            session_id: String::new(),
-            cycle_id: cycle_id.to_string(),
-            parent_hash: Some(parent_hash_str.to_string()),
-            phase: Phase::ReverseCheck,
-            duration_ms: t0.elapsed().as_millis() as u64,
-        });
-        if inv.symmetric_noise {
-            (
-                GateVerdict::Fail {
-                    reason: "inversion-pair symmetric noise".to_string(),
-                },
-                LineageStatus::Rejected,
-            )
-        } else {
-            (GateVerdict::Pass, LineageStatus::Active)
-        }
+        (GateVerdict::Pass, LineageStatus::Active)
     } else {
         (raw_verdict, LineageStatus::Rejected)
     };
@@ -2714,34 +2871,6 @@ pub fn ensure_window_trade_floor(
     );
 }
 
-fn gate_check(
-    parent_day: &MetricsSummary,
-    child_day: &MetricsSummary,
-    parent_untouched: &MetricsSummary,
-    child_untouched: &MetricsSummary,
-    min_improvement: f64,
-    holdout_min_improvement: f64,
-    objective: Objective,
-    parent_n_trades: u32,
-    child_n_trades: u32,
-    min_trade_retention_ratio: f64,
-    min_realized_return_ratio: f64,
-) -> GateVerdict {
-    evaluate(&GateInput {
-        parent_day_metrics: parent_day.clone(),
-        child_day_metrics: child_day.clone(),
-        parent_untouched_metrics: parent_untouched.clone(),
-        child_untouched_metrics: child_untouched.clone(),
-        min_improvement,
-        holdout_min_improvement,
-        objective,
-        parent_n_trades,
-        child_n_trades,
-        min_trade_retention_ratio,
-        min_realized_return_ratio,
-    })
-}
-
 // ── Phase 2: regime-matrix pure helper ───────────────────────────────────────
 
 /// Inputs to the per-regime evaluation aggregation.
@@ -2790,6 +2919,7 @@ pub fn classify_from_regime_outcomes(
             child_n_trades: r.child_day.n_trades,
             min_trade_retention_ratio,
             min_realized_return_ratio,
+            low_trade_rescue: false,
         });
         let delta_sharpe = r.child_day.sharpe - r.parent_day.sharpe;
         rows.push(RegimeResultRow {
@@ -2950,7 +3080,7 @@ mod tests {
         .expect("two fill legs should trigger context");
 
         assert!(context.contains("Parent day-window fill legs: 2"), "{context}");
-        assert!(context.contains("below the 5-leg scoring floor"), "{context}");
+        assert!(context.contains("below the 10-leg floor"), "{context}");
         assert!(context.contains("filter-loosening variant"), "{context}");
         assert!(context.contains("Return exactly ONE experiment"), "{context}");
         assert!(
@@ -2964,8 +3094,8 @@ mod tests {
         let strategy = filter_strategy();
         let config = AutoOptimizerConfig::default();
         let context = low_trade_parent_context(
-            &metrics_with_trades(5, 0.25),
-            &metrics_with_trades(8, 0.20),
+            &metrics_with_trades(10, 0.25),
+            &metrics_with_trades(10, 0.20),
             &strategy,
             &config,
             Objective::Sharpe,
@@ -3034,8 +3164,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn selected_parent_without_strategy_errors_instead_of_skipping_cycle() {
+    #[tokio::test]
+    async fn selected_parent_without_strategy_errors_instead_of_skipping_cycle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let blob_store = BlobStore::new(tmp.path().join("blobs"));
         let cfg = CycleConfig {
             num_parents: 1,
             mutations_per_parent: 1,
@@ -3048,6 +3180,7 @@ mod tests {
             baseline_scenario: pool_scenario("baseline", 2026),
             parent_strategies: HashMap::new(),
             explicit_parent_hashes: Vec::new(),
+            root_bundle_hash: None,
             objective: Objective::Sharpe,
             regime_set: Vec::new(),
             scenario_pool: Vec::new(),
@@ -3060,7 +3193,8 @@ mod tests {
         };
         let selected = active_node();
 
-        let err = resolve_selected_parent_strategy(&cfg, &selected)
+        let err = resolve_selected_parent_strategy(&cfg, &blob_store, &selected)
+            .await
             .expect_err("missing selected parent strategy must not be silently skipped")
             .to_string();
 

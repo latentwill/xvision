@@ -18,8 +18,7 @@ use xvision_engine::api::{Actor, ApiContext};
 use xvision_engine::eval::live_config::{LiveConfig, StopPolicy};
 use xvision_engine::eval::run::RunMode;
 use xvision_engine::eval::scenario::{AssetClass, AssetRef};
-use xvision_engine::safety::SafetyLimits;
-use xvision_engine::safety::VenueLabel;
+use xvision_engine::safety::{SafetyGate, SafetyLimits, SafetyManager, VenueLabel};
 
 use crate::exit::{CliError, CliResult, ResultExt, XvnExit};
 
@@ -30,8 +29,8 @@ use crate::exit::{CliError, CliResult, ResultExt, XvnExit};
 /// Arguments for `xvn live`.
 #[derive(Args, Debug)]
 pub struct LiveArgs {
-    /// Execution venue / broker-creds key. Only `byreal` is currently wired
-    /// for real-money perps. The value becomes `LiveConfig.broker_creds_ref`.
+    /// Execution venue / broker credential key, e.g. `byreal`, `hyperliquid` or `aster`.
+    /// Aster uses the network configured in Settings → Brokers or ASTER_NETWORK.
     #[arg(long, default_value = "byreal")]
     pub venue: String,
 
@@ -48,7 +47,7 @@ pub struct LiveArgs {
     #[arg(long)]
     pub display_name: String,
 
-    /// Asset to trade (Alpaca crypto pair format, e.g. `BTC/USD`).
+    /// Asset to trade, e.g. `BTC/USD` or `ASTER` on Aster perpetuals.
     #[arg(long)]
     pub asset: String,
 
@@ -159,7 +158,9 @@ pub async fn run(args: LiveArgs) -> CliResult<()> {
     let network_env = args.network.to_ascii_lowercase();
     // Safety: std::env::set_var is not async-signal-safe, but this is the
     // single-threaded CLI entry point (no competing reads at this stage).
-    std::env::set_var("BYREAL_NETWORK", &network_env);
+    if args.venue == "byreal" {
+        std::env::set_var("BYREAL_NETWORK", &network_env);
+    }
 
     let mut live_config = build_live_launch(&args).map_err(|e| CliError {
         exit: XvnExit::Usage,
@@ -172,7 +173,7 @@ pub async fn run(args: LiveArgs) -> CliResult<()> {
     })?;
 
     // Open context EARLY — pre-flight needs it
-    let ctx = open_ctx(args.xvn_home.clone())
+    let ctx = open_ctx(args.xvn_home.clone(), live_config.venue_label)
         .await
         .exit_with(XvnExit::Upstream)?;
 
@@ -228,23 +229,45 @@ pub async fn run(args: LiveArgs) -> CliResult<()> {
     Ok(())
 }
 
-async fn open_ctx(override_path: Option<std::path::PathBuf>) -> anyhow::Result<ApiContext> {
+async fn open_ctx(override_path: Option<std::path::PathBuf>, venue: VenueLabel) -> anyhow::Result<ApiContext> {
     let xvn_home = crate::commands::home::resolve_xvn_home(override_path)?;
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "operator".to_string());
-    ApiContext::open(&xvn_home, Actor::Cli { user })
+    let ctx = ApiContext::open(&xvn_home, Actor::Cli { user })
         .await
-        .map_err(|e| anyhow::anyhow!("open ApiContext: {e}"))
+        .map_err(|e| anyhow::anyhow!("open ApiContext: {e}"))?;
+    let safety_manager = SafetyManager::new(ctx.db.clone());
+    safety_manager.bootstrap(venue == VenueLabel::Live).await?;
+    Ok(ctx.with_safety_gate(SafetyGate::new(safety_manager)))
 }
-
-// ---------------------------------------------------------------------------
-// Unit tests — TDD (pure builder only; no I/O)
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_context_denies_excess_drawdown_and_restores_persisted_pause() {
+        use xvision_engine::safety::{AuthContext, SafetyGateError, SafetyLimitCheck};
+
+        let home = tempfile::tempdir().unwrap();
+        let venue = VenueLabel::Testnet;
+        let ctx = open_ctx(Some(home.path().into()), venue).await.unwrap();
+        let auth = AuthContext::system();
+        let limits = SafetyLimits { max_drawdown_usd: Some(10.0), ..Default::default() };
+        let counters = SafetyLimitCheck { current_drawdown_usd: 11.0, ..Default::default() };
+        let result = ctx.safety_gate.check_broker_submit(
+            &auth, "aster", None, None, venue, venue, Some(&limits), Some(&counters),
+        ).await;
+        assert!(matches!(result, Err(SafetyGateError::SafetyLimit { .. })));
+
+        SafetyManager::new(ctx.db.clone()).pause(Some("maintenance".into()), &auth).await.unwrap();
+        let reopened = open_ctx(Some(home.path().into()), venue).await.unwrap();
+        let result = reopened.safety_gate.check_broker_submit(
+            &auth, "aster", None, None, venue, venue, None, None,
+        ).await;
+        assert!(matches!(result, Err(SafetyGateError::SafetyPaused { reason }) if reason == "maintenance"));
+    }
 
     fn base_args() -> LiveArgs {
         LiveArgs {

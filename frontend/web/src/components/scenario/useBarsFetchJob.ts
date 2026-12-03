@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
+import type { HistoricalBarsSource } from "@/api/chart";
 import {
   createCliJob,
   getCliJob,
@@ -16,29 +17,18 @@ export type BarsFetchSpec = {
   granularity: string;
   from: string;
   to: string;
+  data_source?: HistoricalBarsSource;
   invalidateQueryKeys: QueryKey[];
 };
 
 export function useBarsFetchJob(spec: BarsFetchSpec | null) {
   const qc = useQueryClient();
-  const [jobId, setJobId] = useState<string | null>(null);
   const invalidatedJobIds = useRef<Set<string>>(new Set());
 
-  const argv = useMemo(() => {
-    if (!spec) return null;
-    return buildBarsFetchArgv(spec);
-  }, [spec]);
-
   const create = useMutation({
-    mutationFn: async () => {
-      if (!argv) throw new Error("bars fetch is not available for this scenario");
-      return createCliJob({ argv });
-    },
-    onSuccess: (job) => {
-      setJobId(job.job_id);
-    },
+    mutationFn: (request: BarsFetchSpec) => createCliJob({ argv: buildBarsFetchArgv(request) }),
   });
-
+  const jobId = create.data?.job_id;
   const job = useQuery({
     queryKey: ["cli-job", jobId],
     queryFn: () => getCliJob(jobId ?? ""),
@@ -60,10 +50,10 @@ export function useBarsFetchJob(spec: BarsFetchSpec | null) {
   useEffect(() => {
     if (!jobId || !terminal || invalidatedJobIds.current.has(jobId)) return;
     invalidatedJobIds.current.add(jobId);
-    for (const queryKey of spec?.invalidateQueryKeys ?? []) {
+    for (const queryKey of create.variables?.invalidateQueryKeys ?? []) {
       qc.invalidateQueries({ queryKey });
     }
-  }, [jobId, qc, spec?.invalidateQueryKeys, terminal]);
+  }, [jobId, qc, create.variables, terminal]);
 
   const outputText = output.data
     ? [output.data.stdout.trim(), output.data.stderr.trim()]
@@ -76,8 +66,8 @@ export function useBarsFetchJob(spec: BarsFetchSpec | null) {
       : job.data?.error_message ?? null;
 
   return {
-    start: () => create.mutate(),
-    canStart: !!argv && !create.isPending && !isRunning(job.data?.status),
+    start: () => { if (spec) create.mutate(spec); },
+    canStart: !!spec && !create.isPending && !isRunning(job.data?.status),
     isActive: create.isPending || isRunning(job.data?.status),
     statusText: statusLabel(job.data?.status, create.isPending),
     outputText,
@@ -100,6 +90,7 @@ function buildBarsFetchArgv(
     spec.from,
     "--to",
     spec.to,
+    ...(spec.data_source ? ["--source", spec.data_source] : []),
   ];
 }
 

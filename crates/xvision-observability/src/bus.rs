@@ -1,7 +1,6 @@
 //! `RunEventBus` — bounded ring-buffer bus + multi-subscriber fan-out.
 //!
-//! Producers (the `xvision-agent-client` IPC handler in Phase B; tests
-//! today) call `publish(event)`. A single consumer task drains the bus
+//! Producers call `publish(event)`. A single consumer task drains the bus
 //! and fans each event out to every registered subscriber.
 //!
 //! ## Overflow semantics

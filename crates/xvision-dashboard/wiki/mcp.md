@@ -102,8 +102,7 @@ subcommand of `xvn` — it is started as a standalone process by the MCP host.
 
 ### Registration in an MCP host
 
-Add the server to your MCP host's `mcpServers` list (e.g. the `xvision-agentd`
-Cline sidecar, or Claude Code's `claude_desktop_config.json` — see below):
+Register the server in the MCP host configuration. For example:
 
 ```json
 {

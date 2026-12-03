@@ -286,6 +286,7 @@ pub async fn run_batch(ctx: &ApiContext, req: BatchRunRequest) -> Result<BatchRe
             run_req,
             req.broker.clone(),
             req.dispatch.clone(),
+            None,
             req.findings_model.clone(),
             req.tools.clone(),
         )

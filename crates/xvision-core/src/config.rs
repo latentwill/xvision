@@ -161,26 +161,21 @@ fn validate_api_key_env(value: &str, _ctx: &()) -> garde::Result {
 
 /// Which agent runtime drives LLM-backed slots.
 ///
-/// As of WU-6 (Task 1.6 — trader LlmDispatch retirement), **Cline is the
-/// ONLY runtime**. The `LlmDispatch` enum variant has been removed; the
-/// trader unconditionally routes through the `xvision-agentd` sidecar.
-/// The `LlmDispatch` *trait* (`crate::agent::llm::LlmDispatch`) is kept
-/// for the optimizer mutator/judge, CLI eval, and provider dispatch.
+/// Legacy runtime spellings all select the in-process Rust executor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentRuntime {
     #[default]
-    Cline,
+    #[serde(alias = "cline", alias = "rust-genai", alias = "llm-dispatch")]
+    Native,
 }
 
 impl std::str::FromStr for AgentRuntime {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "cline" => Ok(Self::Cline),
-            other => Err(format!(
-                "unknown agent runtime: {other} (only \"cline\" is valid; LlmDispatch was retired in WU-6)"
-            )),
+            "native" | "cline" | "rust-genai" | "llm-dispatch" => Ok(Self::Native),
+            other => Err(format!("unknown agent runtime: {other}")),
         }
     }
 }
@@ -189,9 +184,7 @@ impl std::str::FromStr for AgentRuntime {
 pub struct RuntimeConfig {
     #[garde(skip)]
     pub runtime: Runtime,
-    /// Agent runtime selector. Always `Cline` since WU-6 retired LlmDispatch.
-    /// `#[serde(default)]` so existing configs (including those that carried
-    /// `agent_runtime = "cline"` explicitly) keep loading without error.
+    /// Missing and legacy selectors resolve to the native runtime.
     #[serde(default)]
     #[garde(skip)]
     pub agent_runtime: AgentRuntime,
@@ -1347,48 +1340,23 @@ rate_limit_rpm = 600
         }
     }
 
-    // --- agent runtime selector (Cline runtime unification, Stage 1) --------
-
     #[test]
-    fn agent_runtime_defaults_to_llm_dispatch_until_flipped() {
-        // Name kept stable for the contract's audit trail.
-        // WU-6 removed LlmDispatch entirely; Cline is the only variant.
-        assert_eq!(AgentRuntime::default(), AgentRuntime::Cline);
-    }
-
-    /// The shipped seed config (`config/default.toml`, copied into the deploy
-    /// image and seeded to `$XVN_HOME/config/default.toml` by the entrypoint)
-    /// must carry an explicit `agent_runtime = "cline"` line. Since WU-6
-    /// retired LlmDispatch, the only valid value is "cline" — this test
-    /// confirms the file parses without error and resolves to Cline.
-    #[test]
-    fn shipped_default_config_sets_agent_runtime_cline_explicitly() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/default.toml");
-        let raw = std::fs::read_to_string(&path).expect("read workspace config/default.toml");
-        assert!(
-            raw.lines()
-                .map(str::trim_start)
-                .any(|l| l.starts_with("agent_runtime") && l.contains('=')),
-            "config/default.toml must contain an explicit `agent_runtime = ...` line \
-             (the eval resolver only honors Cline when the field is explicit or \
-             XVN_AGENTD_BIN is set)"
-        );
-        let cfg = load_runtime(&path).expect("workspace config/default.toml must parse");
+    fn agent_runtime_defaults_to_native_and_accepts_legacy_configs() {
+        assert_eq!(AgentRuntime::default(), AgentRuntime::Native);
+        for name in ["native", "cline", "rust-genai", "llm-dispatch"] {
+            assert_eq!(name.parse::<AgentRuntime>().unwrap(), AgentRuntime::Native);
+            assert_eq!(
+                serde_json::from_value::<AgentRuntime>(serde_json::json!(name)).unwrap(),
+                AgentRuntime::Native
+            );
+        }
+        assert!("bogus".parse::<AgentRuntime>().is_err());
         assert_eq!(
-            cfg.agent_runtime,
-            AgentRuntime::Cline,
-            "the shipped seed config must explicitly select the Cline runtime"
+            serde_json::to_string(&AgentRuntime::Native).unwrap(),
+            r#""native""#
         );
-    }
-
-    #[test]
-    fn agent_runtime_parses_from_str() {
-        use std::str::FromStr;
-        assert_eq!(AgentRuntime::from_str("cline").unwrap(), AgentRuntime::Cline);
-        // LlmDispatch was retired in WU-6; the parser must now reject it.
-        assert!(AgentRuntime::from_str("llm-dispatch").is_err());
-        assert!(AgentRuntime::from_str("llm_dispatch").is_err());
-        assert!(AgentRuntime::from_str("bogus").is_err());
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/default.toml");
+        assert_eq!(load_runtime(&path).unwrap().agent_runtime, AgentRuntime::Native);
     }
 
     // --- providers (Plan #7 Phase 1) ----------------------------------------

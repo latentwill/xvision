@@ -158,7 +158,7 @@ async fn flywheel_routes_cover_status_autooptimizer_and_memory_demo_optimize() {
     let mut slot = Agent::single_slot_default("unused", "target", "mock", "mock")
         .slots
         .remove(0);
-    slot.system_prompt = "base prompt".into();
+    slot.system_prompt = "You are a systematic portfolio trader evaluating trend, volatility, liquidity, and multi-timeframe momentum alignment before risking capital. Always size positions conservatively, respect daily drawdown kill limits, avoid chasing overextended breakouts, and require clear invalidation levels.".into();
     let agent = agents::create(
         &state.api_context(),
         CreateAgentRequest {

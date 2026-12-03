@@ -27,7 +27,7 @@ use crate::exit::{CliError, CliResult, XvnExit};
 /// §2-D review nit #1: recordings are persisted to the `ApiContext` DB
 /// (`$XVN_HOME/xvn.db`, which owns migration 040) and blobs land under
 /// `$XVN_HOME/agent_runs/blobs` (see `api::eval` recording wiring +
-/// `cline_recording::open_store`). The earlier CLI default pointed at a raw,
+/// `trajectory_recording::open_store`). The earlier CLI default pointed at a raw,
 /// un-migrated `$XVN_HOME/data/store.db` + `$XVN_HOME/data/blobs`, so it could
 /// never read a real recording. We now route through `ApiContext::open`, which
 /// applies every embedded migration (including 040, `migrate_trajectory_frames`)

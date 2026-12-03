@@ -13,7 +13,7 @@ import {
   getScenario,
   scenarioKeys,
 } from "@/api/scenarios";
-import { getScenarioChart, scenarioChartKeys } from "@/api/chart";
+import { getScenarioChart, historicalBarsSource, scenarioChartKeys } from "@/api/chart";
 import { listRuns } from "@/api/eval";
 import { listStrategies, strategyKeys } from "@/api/strategies";
 import { useAlpacaAssets } from "@/api/assets";
@@ -921,6 +921,7 @@ function buildBarsFetchSpec(s: Scenario, granularity?: string, asset?: string) {
   return {
     asset: selectedAsset,
     granularity: selectedGranularity,
+    data_source: historicalBarsSource(s.data_source),
     from: fmtDate(s.time_window.start),
     to: fmtDate(s.time_window.end),
     invalidateQueryKeys,

@@ -6,13 +6,13 @@
 //! eval record path persists recordings into the `ApiContext` DB
 //! (`$XVN_HOME/xvn.db`, which owns migration 040) with blobs under
 //! `$XVN_HOME/agent_runs/blobs` (see `api::eval` recording wiring +
-//! `cline_recording::open_store`). So the CLI could never read a real
+//! `trajectory_recording::open_store`). So the CLI could never read a real
 //! recording.
 //!
 //! This test reproduces the production record-path DB target exactly:
 //!   1. `ApiContext::open($XVN_HOME)` migrates `$XVN_HOME/xvn.db` (incl. 040).
 //!   2. A recording is minted + a frame appended via the production
-//!      `cline_recording` helpers against `ctx.db` + `$XVN_HOME/agent_runs/blobs`
+//!      `trajectory_recording` helpers against `ctx.db` + `$XVN_HOME/agent_runs/blobs`
 //!      — the EXACT pool + blob root `api::eval::spawn_cline_ctx` uses.
 //!   3. The CLI's `trajectory::open_store` (with `XVN_HOME` set, no `--db`
 //!      override) opens the store and reads the recording back — proving the
@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 
-use xvision_engine::agent::cline_recording;
+use xvision_engine::agent::trajectory_recording;
 use xvision_engine::api::{Actor, ApiContext};
 use xvision_observability::trajectory::frame::TrajectoryFrame;
 
@@ -46,12 +46,12 @@ async fn cli_open_store_reads_recording_written_to_migrated_xvn_db() {
     //   blob_root = $XVN_HOME/agent_runs/blobs
     let blob_root = ctx.xvn_home.join("agent_runs").join("blobs");
     let store = Arc::new(
-        cline_recording::open_store(ctx.db.clone(), blob_root)
+        trajectory_recording::open_store(ctx.db.clone(), blob_root)
             .await
             .expect("open trajectory store over the migrated xvn.db"),
     );
-    let key = cline_recording::build_key("cli-read-run-1", SLOT_ROLE, "anthropic", "claude-sonnet-4-6");
-    let rid = cline_recording::begin(&store, &key)
+    let key = trajectory_recording::build_key("cli-read-run-1", SLOT_ROLE, "anthropic", "claude-sonnet-4-6");
+    let rid = trajectory_recording::begin(&store, &key)
         .await
         .expect("begin recording");
 

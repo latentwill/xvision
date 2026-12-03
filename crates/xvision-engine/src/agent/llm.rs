@@ -583,7 +583,7 @@ impl ResponseSchema {
         })
     }
 
-    fn prompt_contract(&self) -> String {
+    pub(super) fn prompt_contract(&self) -> String {
         format!(
             "\n\nYou must respond with exactly one JSON object matching this JSON Schema. \
              Do not include markdown, prose, or extra keys.\nSchema `{}`:\n{}",
@@ -594,6 +594,10 @@ impl ResponseSchema {
 
 #[async_trait]
 pub trait LlmDispatch: Send + Sync {
+    /// Synthetic optimizer controls generate decisions without a provider.
+    fn bypasses_native_for_synthetic_baseline(&self) -> bool {
+        false
+    }
     async fn complete(&self, req: LlmRequest) -> anyhow::Result<LlmResponse>;
 }
 
@@ -1036,7 +1040,7 @@ fn has_stable_prefix(req: &LlmRequest) -> bool {
 /// `req.cache_control` field acts as an explicit override (callers
 /// that already decided to emit the hint set it directly); when None,
 /// the dispatcher evaluates the contract's env + stable-prefix trigger.
-fn resolve_cache_control(req: &LlmRequest) -> Option<CacheControlMode> {
+pub(super) fn resolve_cache_control(req: &LlmRequest) -> Option<CacheControlMode> {
     if let Some(mode) = req.cache_control {
         return Some(mode);
     }
@@ -1516,7 +1520,7 @@ pub fn openai_compat_request_body(req: &LlmRequest) -> serde_json::Value {
     body
 }
 
-fn sanitize_openai_tool_schema(schema: &serde_json::Value) -> serde_json::Value {
+pub(super) fn sanitize_openai_tool_schema(schema: &serde_json::Value) -> serde_json::Value {
     let Some(obj) = schema.as_object() else {
         return schema.clone();
     };

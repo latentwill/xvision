@@ -32,6 +32,7 @@ fn make_input(
         child_n_trades: 0,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     }
 }
 
@@ -49,6 +50,7 @@ fn holdout_threshold_is_independent_from_day_threshold() {
         child_n_trades: 0,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     };
 
     assert!(matches!(evaluate(&input), GateVerdict::Pass));
@@ -84,6 +86,7 @@ fn holdout_failure_message_uses_holdout_threshold() {
         child_n_trades: 0,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     };
 
     let GateVerdict::Fail { reason } = evaluate(&input) else {
@@ -122,6 +125,7 @@ fn total_return_objective_gates_on_return_not_sharpe() {
         child_n_trades: 0,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     };
     assert!(matches!(evaluate(&input), GateVerdict::Pass));
 }
@@ -144,6 +148,7 @@ fn max_drawdown_objective_rewards_reducing_drawdown() {
         child_n_trades: 0,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     };
     assert!(matches!(evaluate(&input), GateVerdict::Pass));
 }
@@ -164,6 +169,7 @@ fn total_return_objective_requires_both_windows() {
         child_n_trades: 0,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     };
     assert!(matches!(evaluate(&input), GateVerdict::Fail { .. }));
 }
@@ -329,6 +335,7 @@ fn make_input_with_trades(
         child_n_trades: child_trades,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     }
 }
 
@@ -410,6 +417,7 @@ fn combined_trade_and_drawdown_failure() {
         child_n_trades: 0,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     };
     let GateVerdict::Fail { reason } = evaluate(&input) else {
         panic!("expected combined failure");
@@ -463,6 +471,7 @@ fn rr_input(
         child_n_trades: 10,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: min_ratio,
+        low_trade_rescue: false,
     }
 }
 
@@ -549,6 +558,7 @@ fn combined_realized_and_drawdown_failure() {
         child_n_trades: 10,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.25,
+        low_trade_rescue: false,
     };
     let GateVerdict::Fail { reason } = evaluate(&input) else {
         panic!("expected combined failure");

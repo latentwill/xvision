@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 #
-# Cargo disk guard — keep the shared cargo target dir from filling the disk.
-#
-# This workspace shares ONE cargo target dir across many agents/worktrees, and
-# cargo never garbage-collects old artifacts, so target/debug/deps grows
-# unbounded until the volume is full (and unrelated builds start failing with
-# "No space left on device"). This guard checks free space and, when low, frees
-# it in escalating tiers — cheapest/safest first.
+# Check the filesystem containing this checkout's Cargo outputs.
 #
 # Modes:
 #   (default)   check; if free < threshold, tiered clean; report.
@@ -21,26 +15,21 @@ set -euo pipefail
 MIN_GB="${XVISION_DISK_MIN_GB:-12}"
 MODE="${1:-clean}"
 
-# Resolve the target dir cheaply (no `cargo metadata` — keep the --warn path fast
-# enough for a pre-commit hook): explicit env → this repo's known external volume
-# → <repo>/target.
-target_dir="${CARGO_TARGET_DIR:-}"
-if [ -z "$target_dir" ] && [ -d /Volumes/XvisionCargoTarget/target ]; then
-  target_dir="/Volumes/XvisionCargoTarget/target"
-fi
+# Probe the checkout target even before the first build creates it.
+target_dir="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-}}"
 if [ -z "$target_dir" ]; then
   target_dir="$(git rev-parse --show-toplevel 2>/dev/null || echo .)/target"
 fi
 
-# df the dir (or its nearest existing ancestor). macOS `df -g` => 1 GiB blocks.
+# Check the nearest existing parent without creating the target directory.
 probe="$target_dir"
 while [ ! -d "$probe" ] && [ "$probe" != "/" ]; do probe="$(dirname "$probe")"; done
-free_gb() { df -g "$probe" 2>/dev/null | awk 'NR==2 {print $4+0}'; }
+free_gb() { df -Pk "$probe" | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print int($4 / 1048576)}'; }
 
-have="$(free_gb)"
-if [ -z "$have" ]; then
+if ! have="$(free_gb)" || [ -z "$have" ]; then
   echo "cargo-disk-guard: could not read free space for $probe" >&2
-  exit 0   # never block a build because the guard itself failed
+  [ "$MODE" = "--warn" ] && exit 0
+  exit 1
 fi
 
 if [ "$have" -ge "$MIN_GB" ]; then

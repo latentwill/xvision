@@ -308,12 +308,6 @@ pub async fn list_agent_runs(
     Ok(Json(ListAgentRunsResponse { runs, total }))
 }
 
-// TODO(qa-dashboard-auth-hardening): when the dashboard auth surface
-// lands, the gate it introduces for `/api/agent-runs/**` should
-// cover these three handlers. They currently follow the same
-// pattern as `eval_runs::get` / `eval_runs::export` (no per-route
-// gate, behind the existing dashboard auth surface).
-
 /// Blob store rooted at the dashboard's `xvn_home`. Used so the export
 /// document is self-contained — model/tool payloads inline from the
 /// content-addressed store rather than needing follow-up `/blobs/:ref`

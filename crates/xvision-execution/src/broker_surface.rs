@@ -77,6 +77,7 @@ pub enum BrokerKind {
     AlpacaLive,
     OrderlyLive,
     BybitPaper,
+    Aster,
     /// Virtuals **Degen Arena** — Hyperliquid perps signed natively by a
     /// trade-only HL agent wallet (see [`crate::virtuals`]). Distinct from
     /// `byreal` (which also reaches Hyperliquid but via an npm subprocess that
@@ -211,6 +212,24 @@ pub struct BrokerErrorDetail {
 /// `agent-error-feedback-self-healing` contract calls out is covered.
 pub fn classify_broker_error_message(msg: &str) -> BrokerErrorClass {
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("aster hedge mode")
+        || lower.contains("(-4061)")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '='))
+            .any(|field| field == "code=-4061")
+    {
+        return BrokerErrorClass::UnsupportedAsset;
+    }
+    // Match whole signed exchange codes, not substrings of IDs or timestamps.
+    for token in lower.split(|c: char| !c.is_ascii_digit() && c != '-') {
+        match token {
+            "-2019" => return BrokerErrorClass::InsufficientFunds,
+            "-4164" | "-1013" => return BrokerErrorClass::MinOrderSize,
+            "-1003" => return BrokerErrorClass::RateLimited,
+            "-1021" | "-1022" | "-2015" | "-5050" => return BrokerErrorClass::AuthFailed,
+            _ => {}
+        }
+    }
     if lower.contains("insufficient buying power")
         || lower.contains("insufficient balance")
         || lower.contains("insufficient_funds")
@@ -220,7 +239,10 @@ pub fn classify_broker_error_message(msg: &str) -> BrokerErrorClass {
         || lower.contains("insufficient margin")
     {
         BrokerErrorClass::InsufficientFunds
-    } else if lower.contains("rate limit") || lower.contains("rate_limited") {
+    } else if ["rate limit", "rate_limited", "http 429", "status 429", "429 too many", "http 418", "status 418"]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
         BrokerErrorClass::RateLimited
     } else if lower.contains("position already")
         || lower.contains("already open")
@@ -307,6 +329,29 @@ pub fn extract_requested_available(msg: &str) -> (Option<f64>, Option<f64>) {
 #[cfg(test)]
 mod broker_error_classifier_tests {
     use super::*;
+
+    #[test]
+    fn aster_codes_and_http_statuses() {
+        use BrokerErrorClass::*;
+        for (message, expected) in [
+            ("aster http 400 code=-2019: margin", InsufficientFunds),
+            ("code=-4164", MinOrderSize), ("code=-1013", MinOrderSize),
+            ("HTTP 429", RateLimited), ("status 429", RateLimited),
+            ("429 Too Many Requests", RateLimited), ("HTTP 418", RateLimited),
+            ("status 418", RateLimited), ("code=-1003", RateLimited),
+            ("code=-1021", AuthFailed), ("code=-1022", AuthFailed),
+            ("code=-2015", AuthFailed), ("code=-5050", AuthFailed),
+            ("code=-20190", Unknown),
+            ("aster Hedge Mode", UnsupportedAsset),
+            ("aster http 400 code=-4061: position side mismatch", UnsupportedAsset),
+            ("position side mismatch (-4061)", UnsupportedAsset),
+            ("code=-40610", Unknown),
+            ("other broker order_id=-4061", Unknown),
+        ] {
+            assert_eq!(classify_broker_error_message(message), expected, "{message}");
+        }
+        assert_eq!(serde_json::to_string(&BrokerKind::Aster).unwrap(), "\"aster\"");
+    }
 
     #[test]
     fn insufficient_funds_variants() {

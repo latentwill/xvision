@@ -17,12 +17,12 @@
 //! `canonical_role(&str)` (trim + ASCII lowercase) so the bugs above
 //! cannot recur.
 
-use std::path::PathBuf;
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::Arc;
-use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::MockDispatch;
 use xvision_engine::agent::pipeline::{run_pipeline, PipelineInputs, ResolvedAgentSlot};
 use xvision_engine::strategies::agent_ref::canonical_role;
@@ -92,46 +92,32 @@ fn resolved_agent_slot(role: &str) -> ResolvedAgentSlot {
         nano: None,
     }
 }
-async fn spawn_mock_cline() -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let socket = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        br#"{"decisionJson":"{\"action\":\"hold\",\"conviction\":0.5,\"justification\":\"role normalization\"}"}"#,
-    )
-    .expect("write mock sidecar config");
-    let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js");
-    let client = AgentClient::spawn(&bin, &socket)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: ProviderEntry {
+fn native_fixture_ctx() -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(native_fixture::HOLD),
+            None,
+        )),
+        ..NativeDispatchCtx::new(
+            ProviderEntry {
                 name: "anthropic".into(),
                 kind: ProviderKind::Anthropic,
                 base_url: String::new(),
                 api_key_env: "K".into(),
                 enabled_models: vec!["claude-sonnet-4-6".into()],
             },
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 /// QA #5 — attached `Trader` / `TRADER` / ` trader ` must populate
 /// `PipelineOutputs.trader`, not silently drop the result.
 #[tokio::test]
 async fn pipeline_output_assigned_for_role_variants() {
-    let (cline, _sidecar) = spawn_mock_cline().await;
+    let cline = native_fixture_ctx();
     for variant in [" trader ", "Trader", "TRADER", "trader"] {
         let strategy = fixture_strategy_with_agents(
             vec![AgentRef {
@@ -176,8 +162,8 @@ async fn pipeline_output_assigned_for_role_variants() {
             filter_ctx: None,
             trace_attrs: None,
             recorder: None,
-            runtime: AgentRuntime::Cline,
-            cline: Some(cline.clone()),
+            runtime: AgentRuntime::Native,
+            native: Some(cline.clone()),
             model_call_span_id: None,
         })
         .await

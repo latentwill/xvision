@@ -37,6 +37,9 @@ pub fn to_markdown_with_resolved_prompts(strategy: &Strategy, resolved: &HashMap
     out.push_str(&render_json_section("Manifest", &strategy.manifest));
     out.push_str(&render_agents_section_with_prompts(&strategy.agents, resolved));
     out.push_str(&render_json_section("Risk config", &strategy.risk));
+    if let Some(ref mc) = strategy.mechanistic_config {
+        out.push_str(&render_json_section("Mechanistic config", mc));
+    }
     // Render the filter so the experiment writer sees its current values in the
     // main program view (not only via the separate filter-paths list). This
     // closes the markdown rendering gap that caused stale_filter_baseline

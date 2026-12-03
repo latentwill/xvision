@@ -99,7 +99,7 @@ path = "driving-xvn-as-an-agent.md"
 
 [[page]]
 slug = "agentd"
-title = "Agent daemon"
+title = "Agent runtime"
 section = "Agent"
 last_reviewed = "2026-08-23"
 path = "agentd.md"

@@ -1,8 +1,7 @@
 //! Versioned trajectory frame schema (items 1 + 4 schema).
 //!
-//! `TrajectoryFrame` is the Rust mirror of the TypeScript `AgentModelEvent`
-//! union from `xvision-agentd`, extended with the request frame, tool-result
-//! frame, retry/cancel decisions, and the finish marker.
+//! A frame records a model request, stream event, tool result or control
+//! decision so the native executor can replay a recorded turn.
 //!
 //! ## Versioning
 //!

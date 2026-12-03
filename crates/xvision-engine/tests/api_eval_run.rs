@@ -6,6 +6,9 @@
 
 #![allow(deprecated)] // canonical_scenarios() — see Task 8 (M2) deprecation note.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::Arc;
 
 use xvision_data::fixtures::ensure_test_fixture;
@@ -112,7 +115,6 @@ async fn seed_trader_agent(ctx: &ApiContext, label: &str) -> String {
     // These tests inject deterministic sidecar fixtures. Keep the saved
     // provider launchable so validation reaches the scenario/executor path.
     write_mock_provider_config(&ctx.xvn_home);
-    std::env::set_var("XVN_AGENTD_BIN", mock_agentd_bin());
     use xvision_engine::agents::InputsPolicy;
     let store = AgentStore::new(ctx.db.clone());
     store
@@ -124,7 +126,7 @@ async fn seed_trader_agent(ctx: &ApiContext, label: &str) -> String {
                 name: "main".into(),
                 provider: "anthropic".into(),
                 model: "claude-sonnet-4.6".into(),
-                system_prompt: "Decide.".into(),
+                system_prompt: "Review the BTC/USD strategy context, scenario constraints, recent market evidence, and risk limits before returning a structured trading decision. Explain the reason for the selected action, the invalidation level, and how the position sizing stays inside the configured risk envelope.".into(),
                 skill_ids: vec![],
                 max_tokens: Some(4096),
                 max_wall_ms: None,
@@ -187,13 +189,6 @@ sqlite_url = "sqlite://x.db"
         ),
     )
     .unwrap();
-}
-
-fn mock_agentd_bin() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
 }
 
 fn write_mock_provider_config(xvn_home: &std::path::Path) {
@@ -283,6 +278,7 @@ async fn run_with_mock_deps(
         request,
         broker,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         Arc::new(ToolRegistry::default_with_builtins()),
     )
@@ -556,7 +552,7 @@ async fn run_rejects_live_mode_without_live_config() {
     match r {
         Err(ApiError::Validation(msg)) => {
             assert!(
-                msg.contains("mode=live requires live_config"),
+                msg.contains("mode=fwd requires live_config"),
                 "live-mode validation should require live_config, got {msg:?}",
             );
         }

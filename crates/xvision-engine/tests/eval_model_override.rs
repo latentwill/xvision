@@ -13,6 +13,9 @@
 
 #![allow(deprecated)] // canonical_scenarios()
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::Arc;
 
 use xvision_engine::agent::llm::MockDispatch;
@@ -119,15 +122,7 @@ sqlite_url = "sqlite://x.db"
     .unwrap();
 }
 
-fn mock_agentd_bin() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
-
 async fn seed_anthropic_agent(ctx: &ApiContext, label: &str) -> String {
-    std::env::set_var("XVN_AGENTD_BIN", mock_agentd_bin());
     use xvision_engine::agents::InputsPolicy;
     let store = AgentStore::new(ctx.db.clone());
     store
@@ -141,7 +136,7 @@ async fn seed_anthropic_agent(ctx: &ApiContext, label: &str) -> String {
                 // this for OpenRouter at launch time.
                 provider: "anthropic".into(),
                 model: "claude-sonnet-4.6".into(),
-                system_prompt: "Decide.".into(),
+                system_prompt: "Review the BTC/USD strategy context, scenario constraints, recent market evidence, and risk limits before returning a structured trading decision. Explain the reason for the selected action, the invalidation level, and how the position sizing stays inside the configured risk envelope.".into(),
                 skill_ids: vec![],
                 max_tokens: Some(4096),
                 max_wall_ms: None,
@@ -241,6 +236,7 @@ async fn provider_override_partial_provider_only_rejects_as_validation() {
         req,
         None,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         Arc::new(ToolRegistry::default_with_builtins()),
     )
@@ -287,6 +283,7 @@ async fn provider_override_unknown_provider_refuses_with_provider_unknown_reason
         req,
         None,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         Arc::new(ToolRegistry::default_with_builtins()),
     )
@@ -343,6 +340,7 @@ async fn provider_override_missing_key_refuses_with_key_missing_reason() {
         req,
         None,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         Arc::new(ToolRegistry::default_with_builtins()),
     )
@@ -394,6 +392,7 @@ async fn provider_override_disabled_model_refuses_with_model_disabled_reason() {
         req,
         None,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         Arc::new(ToolRegistry::default_with_builtins()),
     )
@@ -451,6 +450,7 @@ async fn provider_override_receipt_round_trips_via_load_provider_override() {
         req,
         None,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         Arc::new(ToolRegistry::default_with_builtins()),
     )
@@ -500,6 +500,7 @@ async fn no_provider_override_leaves_load_provider_override_none() {
         req,
         None,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         Arc::new(ToolRegistry::default_with_builtins()),
     )

@@ -48,11 +48,7 @@ async fn health_endpoint_reports_probes() {
     assert_eq!(probe_status("data_dir"), "ok");
     assert_eq!(probe_status("db"), "ok");
     assert_eq!(probe_status("strategies"), "ok");
-    let sidecar_expected = match std::env::var("XVN_AGENTD_BIN") {
-        Ok(path) if std::path::Path::new(&path).exists() => "ok",
-        _ => "degraded",
-    };
-    assert_eq!(probe_status("agent_sidecar"), sidecar_expected);
+    assert_eq!(probe_status("agent_runtime"), "ok");
     assert_eq!(probe_status("providers"), "degraded");
 
     // Every probe carries an explicit status — schema contract.
@@ -461,6 +457,94 @@ async fn settings_brokers_stores_and_clears_byreal_credentials() {
         .assert_status(axum::http::StatusCode::NO_CONTENT);
     let after: serde_json::Value = server.get("/api/settings/brokers").await.json();
     assert_eq!(after["byreal"]["stored"], false);
+}
+
+#[tokio::test]
+async fn aster_preview_uses_a_distinct_cache_from_alpaca() {
+    let (server, _tmp) = boot().await;
+    let path = "/api/scenarios/preview?asset=BTC&from=2025-10-01&to=2025-10-02&granularity=1h";
+    let alpaca = server.get(path).await;
+    alpaca.assert_status_ok();
+    let aster = server.get(&format!("{path}&data_source=aster")).await;
+    aster.assert_status_ok();
+    let aster_key = aster.json::<serde_json::Value>()["cache_key"].clone();
+    assert!(aster_key.is_string());
+    assert_ne!(aster_key, alpaca.json::<serde_json::Value>()["cache_key"]);
+
+    for quote in ["USDC", "USDT"] {
+        let path = |asset: &str| {
+            format!("/api/scenarios/preview?data_source=aster&asset={asset}&from=2025-10-01&to=2025-10-02&granularity=1h")
+        };
+        let compact = server.get(&path(&format!("BTC{quote}"))).await;
+        let slashed = server.get(&path(&format!("BTC%2F{quote}"))).await;
+        compact.assert_status_ok();
+        slashed.assert_status_ok();
+        let key = compact.json::<serde_json::Value>()["cache_key"].clone();
+        assert_ne!(key, aster_key);
+        assert_eq!(key, slashed.json::<serde_json::Value>()["cache_key"]);
+    }
+}
+
+#[tokio::test]
+async fn aster_credentials_are_redacted_and_invalid_replacement_preserves_them() {
+    let (server, _tmp) = boot().await;
+    let path = "/api/settings/brokers/aster";
+    let key = format!("0x{:064x}", 0x1234u32);
+    let mut payload = serde_json::json!({
+        "api_key": key,
+        "account_address": "0x1111111111111111111111111111111111111111",
+        "network": "testnet"
+    });
+    let set = server.post(path).json(&payload).await;
+    set.assert_status(StatusCode::CREATED);
+    let stored: serde_json::Value = set.json();
+    assert_eq!(stored["stored"], true);
+    assert_eq!(stored["stored_key_id_suffix"], "1234");
+    assert_eq!(stored["network"], "testnet");
+    assert_body_omits_secrets("aster create", &stored, &[&key]);
+
+    let invalid = "not-a-signer-key";
+    payload["api_key"] = invalid.into();
+    let rejected = server.post(path).json(&payload).await;
+    rejected.assert_status_bad_request();
+    let error: serde_json::Value = rejected.json();
+    assert_eq!(error["code"], "validation");
+    assert_body_omits_secrets("aster validation", &error, &[invalid]);
+
+    let report: serde_json::Value = server.get("/api/settings/brokers").await.json();
+    assert_eq!(report["aster"]["stored"], true);
+    assert_eq!(report["aster"]["configured"], true);
+    assert_eq!(report["aster"]["stored_key_id_suffix"], "1234");
+    assert_body_omits_secrets("aster list", &report, &[&key, invalid]);
+
+    let deleted = server.delete(path).await;
+    deleted.assert_status(StatusCode::NO_CONTENT);
+    assert!(deleted.as_bytes().is_empty());
+    let after: serde_json::Value = server.get("/api/settings/brokers").await.json();
+    assert_eq!(after["aster"]["stored"], false);
+    assert!(after["aster"]["stored_key_id_suffix"].is_null());
+}
+
+#[tokio::test]
+async fn aster_probe_reports_missing_credentials_without_contacting_the_venue() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _key = scoped_unset("ASTER_API_KEY");
+    let _account = scoped_unset("ASTER_ACCOUNT_ADDRESS");
+    let (server, _tmp) = boot().await;
+
+    let probe = server.post("/api/settings/brokers/aster/test").await;
+    probe.assert_status_ok();
+    let report: serde_json::Value = probe.json();
+    assert_eq!(report["ok"], false);
+    assert!(report["latency_ms"].is_u64());
+    assert!(report["equity"].is_null());
+    assert!(report["error"].as_str().unwrap().contains("Aster credentials not configured"));
+
+    let account = server.get("/api/live/venue-account?venue=aster").await;
+    account.assert_status_ok();
+    let snapshot: serde_json::Value = account.json();
+    assert_eq!(snapshot["connected"], false);
+    assert_eq!(snapshot["venue"], "aster");
 }
 
 #[tokio::test]

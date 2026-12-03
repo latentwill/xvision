@@ -52,6 +52,8 @@ struct CachedRunDetail {
 pub struct AppState {
     pub pool: SqlitePool,
     pub xvn_home: PathBuf,
+    /// Request contexts clone the same Aster fetcher, limiter and bars singleflight map.
+    api: Arc<ApiContext>,
     /// Cortex-memory recorder, shared across the surfaces that use memory
     /// (chat rail, optimizer cycles). Populated from the bootstrap
     /// `ApiContext`'s provisioned recorder whenever one is available — the
@@ -105,6 +107,9 @@ pub struct AppState {
     eval_run_cache_ttl: Duration,
     cli_command: PathBuf,
     cli_runner: Arc<CliJobRunner>,
+    /// Remote CLI full-bypass dev mode. Off unless `serve` turns it on via
+    /// `cli_jobs::allowlist::resolve_devmode` (loopback binds only).
+    cli_devmode: bool,
     /// Global safety pause-gate singleton. Bootstrapped at server startup from
     /// `safety_state` table (migration 030). Clone-cheap — inner `Arc<RwLock<>>`.
     safety_manager: SafetyManager,
@@ -123,6 +128,11 @@ pub struct AppState {
     /// `run_cycle`; `POST /cycles/:id/cancel` sets it so the cycle stops
     /// launching further candidates. Entries are removed when the cycle ends.
     autooptimizer_cancels: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    /// Registry of stop signals for in-flight autoresearch training subprocesses,
+    /// keyed by `run_id`. `start_run` registers a sender and passes the receiver
+    /// to `execute_training_run_with_stop`; `stop_run` sends `true` so the spawned
+    /// Python subprocess is killed immediately.
+    autoresearch_stops: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     /// P4: registry of cooperative pause flags for in-flight optimizer cycles,
     /// keyed by `cycle_id`. `start_cycle` registers a flag alongside the cancel
     /// flag; `POST /cycles/:id/pause` sets it so the cycle suspends at the next
@@ -216,6 +226,36 @@ impl AppState {
     pub fn autooptimizer_deregister_cancel(&self, cycle_id: &str) {
         if let Ok(mut map) = self.autooptimizer_cancels.lock() {
             map.remove(cycle_id);
+        }
+    }
+
+    /// Register a stop-signal watch channel for an in-flight autoresearch run.
+    pub fn register_autoresearch_stop(&self, run_id: &str) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        if let Ok(mut map) = self.autoresearch_stops.lock() {
+            map.insert(run_id.to_string(), tx);
+        }
+        rx
+    }
+
+    /// Signal an in-flight autoresearch run to terminate its child subprocess.
+    pub fn trigger_autoresearch_stop(&self, run_id: &str) -> bool {
+        match self.autoresearch_stops.lock() {
+            Ok(map) => map
+                .get(run_id)
+                .map(|tx| {
+                    let _ = tx.send(true);
+                    true
+                })
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    /// Remove an autoresearch run's stop handle once execution finishes.
+    pub fn deregister_autoresearch_stop(&self, run_id: &str) {
+        if let Ok(mut map) = self.autoresearch_stops.lock() {
+            map.remove(run_id);
         }
     }
 
@@ -361,10 +401,10 @@ impl AppState {
         xvn_home: PathBuf,
         eval_run_cache_ttl: Duration,
     ) -> anyhow::Result<Self> {
-        let bootstrap_ctx = ApiContext::open(
+        let mut bootstrap_ctx = ApiContext::open(
             &xvn_home,
             Actor::Cli {
-                user: "dashboard-bootstrap".into(),
+                user: "dashboard".into(),
             },
         )
         .await
@@ -379,7 +419,7 @@ impl AppState {
         // request by `chat_memory_enabled` / `optimizer_memory_enabled`
         // (config-backed, env-override). Holding the recorder here is
         // harmless when a surface is disabled.
-        let memory_recorder = bootstrap_ctx.memory_recorder.clone();
+        let memory_recorder = bootstrap_ctx.memory_recorder.take();
 
         // Startup snapshot of the persisted memory enablement config.
         // Missing/invalid file → defaults (Auto embedder + both surfaces ON).
@@ -457,6 +497,7 @@ impl AppState {
         let (autoresearch_stdout_tx, _) = tokio::sync::broadcast::channel(512);
 
         Ok(Self {
+            api: Arc::new(bootstrap_ctx),
             pool,
             xvn_home,
             memory_recorder,
@@ -471,10 +512,12 @@ impl AppState {
             eval_run_cache_ttl,
             cli_command,
             cli_runner,
+            cli_devmode: false,
             safety_manager,
             autooptimizer_tx,
             autoresearch_stdout_tx,
             autooptimizer_cancels: Arc::new(Mutex::new(HashMap::new())),
+            autoresearch_stops: Arc::new(Mutex::new(HashMap::new())),
             autooptimizer_pauses: Arc::new(Mutex::new(HashMap::new())),
             autooptimizer_heartbeats: Arc::new(Mutex::new(HashMap::new())),
             marketplace_snapshot: Default::default(),
@@ -573,14 +616,7 @@ impl AppState {
     /// presents itself as `Actor::Cli { user: "dashboard" }` for now —
     /// per-user identity arrives with the auth plan in v1.5.
     pub fn api_context(&self) -> ApiContext {
-        ApiContext::new(
-            self.pool.clone(),
-            Actor::Cli {
-                user: "dashboard".to_string(),
-            },
-            self.xvn_home.clone(),
-        )
-        .with_event_bus(self.event_bus.clone())
+        self.api.as_ref().clone().with_event_bus(self.event_bus.clone())
         // qa-eval-observability-wiring (2026-05-17): hand the
         // dashboard's singleton observability bus to every
         // engine-side eval run so spans + errors land in
@@ -669,6 +705,17 @@ impl AppState {
 
     pub fn cli_runner(&self) -> Arc<CliJobRunner> {
         self.cli_runner.clone()
+    }
+
+    pub fn cli_devmode(&self) -> bool {
+        self.cli_devmode
+    }
+
+    /// Set the remote CLI dev mode. `serve` passes the result of
+    /// `cli_jobs::allowlist::resolve_devmode`; tests may set it directly.
+    pub fn with_cli_devmode(mut self, enabled: bool) -> Self {
+        self.cli_devmode = enabled;
+        self
     }
 
     pub async fn recover_cli_jobs(&self) -> anyhow::Result<()> {
@@ -770,9 +817,11 @@ impl AppState {
         .context("create auth_audit session_token_hash index")?;
 
         // dashboard_auth: single-row table holding the operator-chosen
-        // dashboard password hash. When password_hash is NULL the dashboard
-        // is open (no auth required). When set, all mutating routes require
-        // the password via Bearer token or xvn_dashboard_password cookie.
+        // dashboard password hash (argon2id; legacy SHA-256 rows are
+        // upgraded on the next successful login). When password_hash is NULL
+        // the dashboard is open (no auth required). When set, gated routes
+        // need the signed login cookie or the password in a header — see
+        // crate::auth::require_auth.
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS dashboard_auth (
                 id            INTEGER PRIMARY KEY CHECK (id = 1),

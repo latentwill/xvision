@@ -15,18 +15,18 @@
 
 #![allow(deprecated)] // canonical_scenarios()
 
-use std::path::PathBuf;
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
-use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
 use xvision_core::market::Ohlcv;
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::observability::ObsEmitter;
 use xvision_engine::agent::pipeline::ResolvedAgentSlot;
@@ -42,7 +42,7 @@ use xvision_observability::{AgentRunRecorder, NoopRecorder, RunEvent, RunEventBu
 mod support;
 use support::api_eval_run_context as ctx_with_tables;
 
-const ORIGINAL_MISSING_CONVICTION: &str = r#"{"action":"hold","justification":"range chop"}"#;
+const MISSING_JUSTIFICATION: &str = r#"{"action":"hold","conviction":0.5}"#;
 
 struct ScriptedDispatch {
     responses: Vec<LlmResponse>,
@@ -68,47 +68,25 @@ impl LlmDispatch for ScriptedDispatch {
         Ok(self.responses[pick].clone())
     }
 }
-async fn spawn_mock_cline() -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let socket = dir.path().join("agentd.sock");
-    let cfg = serde_json::json!({
-        "decisionJsonByRole": {
-            "trader": [
-                ORIGINAL_MISSING_CONVICTION,
-                r#"{"justification":"still nothing useful"}"#
-            ]
-        }
-    });
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&cfg).unwrap(),
-    )
-    .expect("write mock sidecar config");
-    let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js");
-    let client = AgentClient::spawn(&bin, &socket)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: ProviderEntry {
+fn native_fixture_ctx() -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(MISSING_JUSTIFICATION),
+            None,
+        )),
+        ..NativeDispatchCtx::new(
+            ProviderEntry {
                 name: "anthropic".into(),
                 kind: ProviderKind::Anthropic,
                 base_url: String::new(),
                 api_key_env: "K".into(),
                 enabled_models: vec!["claude-sonnet-4-6".into()],
             },
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: RunMode::Backtest,
-        },
-        dir,
-    )
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 fn text_resp(body: &str) -> LlmResponse {
@@ -233,13 +211,12 @@ async fn backtest_emits_invalid_output_schema_short_circuit_when_recovery_exhaus
     ]));
     let emitter = ObsEmitter::new(bus.clone(), "run-invalid-schema-shortcircuit");
 
-    // Original: missing conviction. Patch: still does not supply it →
+    // Original: missing justification. Patch: still does not supply it →
     // merge-and-reparse fails again → schema-missing-field recovery is
     // EXHAUSTED and the executor surfaces the error (the wired
     // `emit_schema_short_circuit!` fires at that branch).
     let dispatch = ScriptedDispatch::new(vec![
-        text_resp(ORIGINAL_MISSING_CONVICTION),
-        text_resp(r#"{"justification":"still nothing useful"}"#),
+        text_resp(r#"{"conviction":0.4}"#),
     ]);
 
     let store = RunStore::new(ctx.db.clone());
@@ -251,10 +228,10 @@ async fn backtest_emits_invalid_output_schema_short_circuit_when_recovery_exhaus
     xvision_engine::eval::scenario_store::insert_scenario(&ctx, &scenario)
         .await
         .unwrap();
-    let (cline, _sidecar) = spawn_mock_cline().await;
+    let cline = native_fixture_ctx();
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),

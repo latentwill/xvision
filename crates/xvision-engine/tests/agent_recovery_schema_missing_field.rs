@@ -37,7 +37,9 @@
 
 #![allow(deprecated)] // canonical_scenarios()
 
-use std::path::PathBuf;
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -45,11 +47,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
-use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
 use xvision_core::market::Ohlcv;
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::observability::ObsEmitter;
 use xvision_engine::agent::pipeline::ResolvedAgentSlot;
@@ -64,10 +64,6 @@ use xvision_engine::tools::ToolRegistry;
 use xvision_execution::broker_surface::{BrokerSurface, MockBrokerSurface};
 use xvision_observability::{AgentRunRecorder, NoopRecorder, RunEvent, RunEventBus, SpanKind, SpanStatus};
 
-fn mock_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agentd.js")
-}
-
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
         name: "anthropic".into(),
@@ -78,29 +74,16 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock(decisions: &[&str]) -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let socket = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::json!({ "decisionJsonByRole": { "trader": decisions } }).to_string(),
-    )
-    .expect("write mock config");
-    let client = AgentClient::spawn(&mock_bin(), &socket)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx(decisions: &[&str]) -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(serde_json::json!(decisions), None)),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 // First-attempt body: missing `justification` (conviction now has a
 // production default, so omission of conviction is no longer recoverable).
@@ -349,11 +332,10 @@ async fn paper_executor_repairs_missing_conviction_on_single_patch_retry() {
     // does not parse as a full TraderOutput), so we add a clean clone for
     // subsequent ticks.
     let dispatch = ScriptedDispatch::new(vec![text_resp(PATCH_CONVICTION, StopReason::EndTurn)]);
-    let (cline, _sidecar_dir) = spawn_mock(&[
+    let cline = native_fixture_ctx(&[
         ORIGINAL_MISSING_CONVICTION,
         r#"{"action":"hold","conviction":0.5,"justification":"continued chop"}"#,
-    ])
-    .await;
+    ]);
 
     let pool = pool_with_migrations().await;
     let store = RunStore::new(pool);
@@ -364,7 +346,7 @@ async fn paper_executor_repairs_missing_conviction_on_single_patch_retry() {
     let scenario = short_scenario();
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),
@@ -487,11 +469,10 @@ async fn paper_executor_repairs_invalid_action_on_single_patch_retry() {
     let emitter = ObsEmitter::new(bus.clone(), "run-schema-patch-invalid-paper");
 
     let dispatch = ScriptedDispatch::new(vec![text_resp(PATCH_ACTION, StopReason::EndTurn)]);
-    let (cline, _sidecar_dir) = spawn_mock(&[
+    let cline = native_fixture_ctx(&[
         ORIGINAL_INVALID_ACTION,
         r#"{"action":"hold","conviction":0.5,"justification":"continued chop"}"#,
-    ])
-    .await;
+    ]);
 
     let pool = pool_with_migrations().await;
     let store = RunStore::new(pool);
@@ -502,7 +483,7 @@ async fn paper_executor_repairs_invalid_action_on_single_patch_retry() {
     let scenario = short_scenario();
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),
@@ -584,7 +565,7 @@ async fn paper_executor_surfaces_original_error_when_patch_is_malformed() {
     // restates an unrelated field). Merge-and-reparse fails with
     // MissingField again; the helper surfaces the ORIGINAL error.
     let dispatch = ScriptedDispatch::new(vec![text_resp(r#"{"action":"hold"}"#, StopReason::EndTurn)]);
-    let (cline, _sidecar_dir) = spawn_mock(&[ORIGINAL_MISSING_CONVICTION]).await;
+    let cline = native_fixture_ctx(&[ORIGINAL_MISSING_CONVICTION]);
 
     let pool = pool_with_migrations().await;
     let store = RunStore::new(pool);
@@ -595,7 +576,7 @@ async fn paper_executor_surfaces_original_error_when_patch_is_malformed() {
     let scenario = short_scenario();
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),
@@ -679,11 +660,10 @@ async fn backtest_executor_repairs_missing_field_on_single_patch_retry() {
     let emitter = ObsEmitter::new(bus.clone(), "run-schema-patch-missing-backtest");
 
     let dispatch = ScriptedDispatch::new(vec![text_resp(PATCH_CONVICTION, StopReason::EndTurn)]);
-    let (cline, _sidecar_dir) = spawn_mock(&[
+    let cline = native_fixture_ctx(&[
         ORIGINAL_MISSING_CONVICTION,
         r#"{"action":"hold","conviction":0.5,"justification":"continued chop"}"#,
-    ])
-    .await;
+    ]);
 
     let pool = pool_with_migrations().await;
     let store = RunStore::new(pool);
@@ -692,7 +672,7 @@ async fn backtest_executor_repairs_missing_field_on_single_patch_retry() {
     let scenario = short_scenario();
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),

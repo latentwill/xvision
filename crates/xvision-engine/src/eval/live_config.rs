@@ -43,6 +43,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use xvision_core::trading::AssetSymbol;
 use xvision_core::Capital;
 use xvision_data::alpaca::BarGranularity;
 use xvision_data::asset_whitelist::alpaca_crypto_asset;
@@ -177,7 +178,36 @@ pub struct LiveConfig {
     pub notes: Option<String>,
 }
 
+// Portfolio bookkeeping is keyed by base asset. Keep the venue pair separate:
+// BTCUSDC and BTC/USDT both belong to BTC, but are different contracts.
+pub(crate) fn aster_base(pair: &str) -> Result<AssetSymbol, <AssetSymbol as std::str::FromStr>::Err> {
+    let pair = pair.trim();
+    let base = ["USDC", "USDT"]
+        .iter()
+        .find_map(|quote| pair.strip_suffix(quote))
+        .filter(|base| !base.is_empty())
+        .map(|base| base.strip_suffix('/').unwrap_or(base))
+        .unwrap_or(pair);
+    base.parse()
+}
+
+pub(crate) fn aster_pair(asset: &AssetRef) -> &str {
+    let explicit = |s: &str| s.ends_with("USDC") || s.ends_with("USDT");
+    if explicit(&asset.symbol) && !explicit(&asset.venue_symbol) {
+        &asset.symbol
+    } else {
+        &asset.venue_symbol
+    }
+}
+
 impl LiveConfig {
+    pub(crate) fn aster_pair_for(&self, base: AssetSymbol) -> Option<&str> {
+        if self.broker_creds_ref != "aster" {
+            return None;
+        }
+        self.assets.iter().map(aster_pair).find(|pair| aster_base(pair).ok() == Some(base))
+    }
+
     /// Validate every v1 rule. See module docs for the rule table. Returns
     /// the first violation encountered; the caller surfaces the
     /// `field_path()` (JSON pointer) to the operator.
@@ -204,8 +234,31 @@ impl LiveConfig {
                 actual: self.assets.len(),
             });
         }
+        let native_data = matches!(
+            self.broker_creds_ref.as_str(),
+            "aster" | "hyperliquid" | "degen_arena" | "byreal_spot"
+        );
+        let mut aster_bases = std::collections::BTreeSet::new();
         for (i, asset) in self.assets.iter().enumerate() {
-            if alpaca_crypto_asset(&asset.symbol).is_none() {
+            if self.broker_creds_ref == "aster" {
+                let pair = aster_pair(asset);
+                let invalid = || E::InvalidAssetSymbol { index: i, symbol: pair.into() };
+                let base = aster_base(pair).map_err(|_| invalid())?;
+                if aster_base(&asset.symbol).ok() != Some(base) || !aster_bases.insert(base) {
+                    return Err(invalid());
+                }
+            } else if native_data {
+                if asset
+                    .symbol
+                    .parse::<xvision_core::trading::AssetSymbol>()
+                    .is_err()
+                {
+                    return Err(E::InvalidAssetSymbol {
+                        index: i,
+                        symbol: asset.symbol.clone(),
+                    });
+                }
+            } else if alpaca_crypto_asset(&asset.symbol).is_none() {
                 return Err(E::AssetNotWhitelisted {
                     index: i,
                     symbol: asset.symbol.clone(),
@@ -253,7 +306,7 @@ impl LiveConfig {
 
         // Real-money `Live` is allowed only for venues that settle real funds
         // (Byreal perps / Hyperliquid). Alpaca live scope is paper only.
-        const REAL_MONEY_CREDS: &[&str] = &["byreal", "degen_arena", "hyperliquid"];
+        const REAL_MONEY_CREDS: &[&str] = &["aster", "byreal", "degen_arena", "hyperliquid"];
         if self.venue_label == VenueLabel::Live && !REAL_MONEY_CREDS.contains(&self.broker_creds_ref.as_str())
         {
             return Err(E::VenueLabelLiveRejected);
@@ -302,6 +355,10 @@ pub enum LiveConfigValidationError {
         index: usize,
         symbol: String,
     },
+    InvalidAssetSymbol {
+        index: usize,
+        symbol: String,
+    },
     StopPolicyEmpty,
     StopPolicyLimitNotPositive {
         field: &'static str,
@@ -331,6 +388,7 @@ impl LiveConfigValidationError {
             Self::BrokerCredsEmpty => "E_LIVECONFIG_BROKER_CREDS_EMPTY",
             Self::AssetCount { .. } => "E_LIVECONFIG_ASSET_COUNT",
             Self::AssetNotWhitelisted { .. } => "E_LIVECONFIG_ASSET_NOT_WHITELISTED",
+            Self::InvalidAssetSymbol { .. } => "E_LIVECONFIG_INVALID_ASSET_SYMBOL",
             Self::StopPolicyEmpty => "E_LIVECONFIG_STOP_POLICY_EMPTY",
             Self::StopPolicyLimitNotPositive { .. } => "E_LIVECONFIG_STOP_POLICY_NOT_POSITIVE",
             Self::StopPolicyTimeLimitTooLong { .. } => "E_LIVECONFIG_TIME_LIMIT_TOO_LONG",
@@ -347,7 +405,9 @@ impl LiveConfigValidationError {
             Self::StrategyIdEmpty => "/strategy_id".to_string(),
             Self::BrokerCredsEmpty | Self::BrokerCredsUnreachable { .. } => "/broker_creds_ref".to_string(),
             Self::AssetCount { .. } => "/assets".to_string(),
-            Self::AssetNotWhitelisted { index, .. } => format!("/assets/{index}/symbol"),
+            Self::AssetNotWhitelisted { index, .. } | Self::InvalidAssetSymbol { index, .. } => {
+                format!("/assets/{index}/symbol")
+            }
             Self::StopPolicyEmpty => "/stop_policy".to_string(),
             Self::StopPolicyLimitNotPositive { field } => format!("/stop_policy/{field}"),
             Self::StopPolicyTimeLimitTooLong { .. } => "/stop_policy/time_limit_secs".to_string(),
@@ -369,6 +429,7 @@ impl std::fmt::Display for LiveConfigValidationError {
             Self::AssetNotWhitelisted { symbol, .. } => {
                 write!(f, "asset '{symbol}' is not on the Alpaca crypto whitelist")
             }
+            Self::InvalidAssetSymbol { symbol, .. } => write!(f, "invalid venue asset symbol: {symbol}"),
             Self::StopPolicyEmpty => f.write_str(
                 "stop_policy requires at least one of time_limit_secs / bar_limit / decision_limit",
             ),
@@ -381,7 +442,7 @@ impl std::fmt::Display for LiveConfigValidationError {
             ),
             Self::VenueLabelLiveRejected => f.write_str(
                 "venue_label = Live (real money) is only allowed for real-money perps \
-                 venues (broker_creds_ref one of: byreal, hyperliquid, degen_arena). \
+                 venues (broker_creds_ref one of: aster, byreal, hyperliquid, degen_arena). \
                  Alpaca is paper and Orderly is testnet — set venue_label = Paper / \
                  Testnet (or omit it) for those.",
             ),
@@ -445,6 +506,44 @@ mod tests {
             tags: vec![],
             notes: None,
         }
+    }
+
+    #[test]
+    fn native_perp_assets_do_not_need_an_alpaca_listing() {
+        let mut cfg = valid_config();
+        cfg.assets[0].symbol = "ASTER/USD".into();
+        cfg.assets[0].venue_symbol = cfg.assets[0].symbol.clone();
+        cfg.broker_creds_ref = "alpaca".into();
+        assert!(matches!(
+            cfg.validate(),
+            Err(LiveConfigValidationError::AssetNotWhitelisted { .. })
+        ));
+        cfg.venue_label = VenueLabel::Live;
+        for venue in ["aster", "hyperliquid"] {
+            cfg.broker_creds_ref = venue.into();
+            for asset in ["ASTER/USD", "BNB/USD", "HYPE/USD", "SUI/USD"] {
+                cfg.assets[0].symbol = asset.into();
+                cfg.assets[0].venue_symbol = asset.into();
+                cfg.validate().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn aster_routes_each_explicit_quote_without_collapsing_the_contract() {
+        let mut cfg = valid_config();
+        cfg.broker_creds_ref = "aster".into();
+        cfg.venue_label = VenueLabel::Live;
+        for pair in ["BTC/USDC", "BTCUSDC", "BTC/USDT", "BTCUSDT"] {
+            cfg.assets[0].symbol = pair.into();
+            cfg.assets[0].venue_symbol = pair.into();
+            cfg.validate().unwrap();
+            assert_eq!(cfg.aster_pair_for(AssetSymbol::Btc), Some(pair));
+        }
+        let mut second = cfg.assets[0].clone();
+        second.venue_symbol = "BTC/USDC".into();
+        cfg.assets.push(second);
+        assert!(cfg.validate().is_err(), "one portfolio leg cannot track two BTC contracts");
     }
 
     #[test]

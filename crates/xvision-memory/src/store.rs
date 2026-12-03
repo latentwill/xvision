@@ -305,6 +305,51 @@ async fn ensure_autooptimizer_runs_table(pool: &SqlitePool) -> anyhow::Result<()
     Ok(())
 }
 
+async fn ensure_legacy_memory_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    for (name, ddl) in [
+        (
+            "tier",
+            "ALTER TABLE memory_items ADD COLUMN tier TEXT NOT NULL DEFAULT 'observation'",
+        ),
+        ("run_id", "ALTER TABLE memory_items ADD COLUMN run_id TEXT"),
+        (
+            "scenario_id",
+            "ALTER TABLE memory_items ADD COLUMN scenario_id TEXT",
+        ),
+        (
+            "cycle_idx",
+            "ALTER TABLE memory_items ADD COLUMN cycle_idx INTEGER",
+        ),
+        (
+            "training_window_end",
+            "ALTER TABLE memory_items ADD COLUMN training_window_end TEXT",
+        ),
+    ] {
+        let exists = sqlx::query("SELECT 1 FROM pragma_table_info('memory_items') WHERE name = ?")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?
+            .is_some();
+        if !exists {
+            sqlx::query(ddl).execute(pool).await?;
+        }
+    }
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_tier_namespace ON memory_items(tier, namespace)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_training_window ON memory_items(training_window_end)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_memory_items_created ON memory_items(created_at)")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 impl MemoryStore {
     pub async fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -316,10 +361,24 @@ impl MemoryStore {
             .connect_with(opts)
             .await
             .context("memory: open sqlite pool")?;
-        sqlx::migrate!("./migrations")
-            .run(&pool)
-            .await
-            .context("memory: migrate")?;
+        if let Err(migrate_err) = sqlx::migrate!("./migrations").run(&pool).await {
+            let legacy_exists = sqlx::query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_items'",
+            )
+            .fetch_optional(&pool)
+            .await?
+            .is_some();
+            if legacy_exists {
+                eprintln!(
+                    "memory: sqlx migration mismatch on legacy memory.db ({migrate_err}); applying idempotent schema upgrade"
+                );
+                ensure_legacy_memory_schema(&pool)
+                    .await
+                    .context("memory: ensure legacy memory schema")?;
+            } else {
+                return Err(anyhow::Error::new(migrate_err)).context("memory: migrate");
+            }
+        }
         ensure_forgotten_at_column(&pool)
             .await
             .context("memory: ensure forgotten_at column")?;
@@ -640,6 +699,29 @@ impl MemoryStore {
         Ok(rows)
     }
 
+    /// Count all live (not forgotten) Observations across every namespace.
+    pub async fn count_all_live_observations(&self) -> anyhow::Result<i64> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM memory_items WHERE tier = 'observation' AND forgotten_at IS NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0))
+    }
+
+    /// Return the most recently created active/staged pattern text in `namespace`.
+    pub async fn latest_pattern_text(&self, namespace: &str) -> anyhow::Result<Option<String>> {
+        let text: Option<String> = sqlx::query_scalar(
+            "SELECT text FROM memory_items \
+             WHERE namespace = ? AND tier = 'pattern' AND forgotten_at IS NULL \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(namespace)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(text)
+    }
+
     /// Count rows tagged forgotten in a namespace. Used by the engine
     /// API to surface the "N restorable items" hint and by tests.
     pub async fn count_forgotten(&self, namespace: &str) -> anyhow::Result<u64> {
@@ -652,5 +734,63 @@ impl MemoryStore {
         .await?;
         let n: i64 = row.try_get("n")?;
         Ok(n.max(0) as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn open_upgrades_legacy_v1_memory_db_with_mismatched_migration_checksum() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("memory.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.unwrap();
+        // Recreate exact legacy schema observed in ~/.xvn/memory.db
+        sqlx::query(
+            "CREATE TABLE _sqlx_migrations (
+                version BIGINT PRIMARY KEY,
+                description TEXT NOT NULL,
+                installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                success BOOLEAN NOT NULL,
+                checksum BLOB NOT NULL,
+                execution_time BIGINT NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (1, 'init', 1, X'DEADBEEF', 10)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE memory_items (
+                id TEXT PRIMARY KEY,
+                namespace TEXT NOT NULL,
+                text TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                embedding_dim INTEGER NOT NULL,
+                embedder_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                source_run_id TEXT,
+                source_cycle_id TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = MemoryStore::open(&db_path)
+            .await
+            .expect("legacy memory.db must upgrade cleanly");
+        assert_eq!(store.count_live_observations("autooptimizer:mutations").await.unwrap(), 0);
     }
 }

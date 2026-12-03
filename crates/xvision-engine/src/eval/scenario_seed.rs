@@ -121,9 +121,10 @@ fn seed_btc(id: &str, name: &str, regime_tag: &str, start: DateTime<Utc>, end: D
         safety_limits: None,
     };
     s.bar_cache_policy.cache_key = format!(
-        "canonical-window:{}:{}:alpaca-historical-v1",
+        "canonical-window:{}:{}:{}",
         s.time_window.start.to_rfc3339(),
-        s.time_window.end.to_rfc3339()
+        s.time_window.end.to_rfc3339(),
+        s.data_source.historical_tag()
     );
     s
 }

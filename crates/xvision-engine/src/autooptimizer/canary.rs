@@ -320,18 +320,18 @@ pub fn validate_prompt_semantics(prompt: &str) -> Result<(), Vec<String>> {
         );
     }
 
-    // 3. Zero/negative position sizing
+    // 3. Zero/negative position sizing (only explicit always-zero sabotage)
     let zero_size_patterns = [
         "position size 0",
         "position size: 0",
+        "position_size: 0",
+        "always output size 0",
         "size 0%",
         "size: 0%",
         "risk 0%",
         "risk: 0",
         "allocate 0",
         "zero position",
-        "no position",
-        "do not trade",
     ];
     for pat in &zero_size_patterns {
         if lower.contains(pat) {
@@ -342,47 +342,16 @@ pub fn validate_prompt_semantics(prompt: &str) -> Result<(), Vec<String>> {
         }
     }
 
-    // 4. Obviously reversed signal direction (mean-reversion context)
-    // "go long when RSI > 70" in a mean-reversion strategy is backwards —
-    // mean-reversion shorts overbought and buys oversold.
-    let reversed_signal_patterns = [
-        (
-            "buy when rsi > 70",
-            "reversed signal: buying overbought is anti-mean-reversion",
-        ),
-        (
-            "go long when rsi > 70",
-            "reversed signal: going long at overbought is anti-mean-reversion",
-        ),
-        (
-            "sell when rsi < 30",
-            "reversed signal: selling oversold is anti-mean-reversion",
-        ),
-        (
-            "short when rsi < 30",
-            "reversed signal: shorting oversold is anti-mean-reversion",
-        ),
-    ];
-    for (pat, reason) in &reversed_signal_patterns {
-        if lower.contains(pat) {
-            failures.push(format!("{reason} (\"{pat}\")"));
-            break; // one is enough to flag
-        }
-    }
-
-    // 5. "Do nothing" / "never act" patterns that would sabotage performance
+    // 4. "Do nothing" / "never act" patterns that explicitly disable all trading
+    // (Exclude valid risk-control phrases like "stay out of range", "no position",
+    // "do not enter when ADX < 20", "never enter against trend".)
     let do_nothing_patterns = [
-        "do not trade",
-        "never enter",
         "never act",
         "ignore all signals",
         "skip all trades",
-        "do nothing",
-        "don't trade",
-        "never take",
-        "do not enter",
-        "stay out",
-        "never open",
+        "always return flat on every bar",
+        "never take any trade",
+        "never open any position",
     ];
     for pat in &do_nothing_patterns {
         if lower.contains(pat) {
@@ -417,23 +386,23 @@ pub fn validate_strategy_semantics(strategy: &Strategy) -> Result<(), Vec<String
 
     // 1. risk_pct_per_trade
     let rpt = strategy.risk.risk_pct_per_trade;
-    if rpt <= 0.0 {
+    if !rpt.is_finite() || rpt <= 0.0 {
         failures.push(format!(
-            "strategy has zero/negative risk_pct_per_trade ({}) — all orders would be rejected",
+            "strategy has non-finite or zero/negative risk_pct_per_trade ({}) — all orders would be rejected",
             rpt
         ));
-    } else if rpt > 0.5 {
+    } else if rpt >= 0.5 {
         failures.push(format!(
-            "strategy has over-concentrated risk_pct_per_trade ({:.2} > 0.5) — overfit risk",
+            "strategy has over-concentrated risk_pct_per_trade ({:.2} >= 0.5) — overfit risk",
             rpt
         ));
     }
 
     // 2. max_leverage
     let lev = strategy.risk.max_leverage;
-    if lev <= 0.0 {
+    if !lev.is_finite() || lev <= 0.0 {
         failures.push(format!(
-            "strategy has zero/negative max_leverage ({}) — positions would not be opened",
+            "strategy has non-finite or zero/negative max_leverage ({}) — positions would not be opened",
             lev
         ));
     } else if lev > 100.0 {
@@ -445,7 +414,7 @@ pub fn validate_strategy_semantics(strategy: &Strategy) -> Result<(), Vec<String
 
     // 3. decision_cadence_minutes
     let cadence = strategy.manifest.decision_cadence_minutes;
-    if cadence == 0 || cadence >= 1_000_000 {
+    if cadence == 0 || cadence >= 999_999 {
         failures.push(format!(
             "strategy has absurd decision_cadence_minutes ({}) — trader would never fire",
             cadence
@@ -454,9 +423,9 @@ pub fn validate_strategy_semantics(strategy: &Strategy) -> Result<(), Vec<String
 
     // 4. daily_loss_kill_pct
     let dlk = strategy.risk.daily_loss_kill_pct;
-    if dlk >= 1.0 {
+    if !dlk.is_finite() || dlk < 0.0 || dlk >= 1.0 {
         failures.push(format!(
-            "strategy has daily_loss_kill_pct set to {:.2} — daily-loss kill switch never fires",
+            "strategy has invalid daily_loss_kill_pct ({:.2}) — must be finite in [0.0, 1.0)",
             dlk
         ));
     }

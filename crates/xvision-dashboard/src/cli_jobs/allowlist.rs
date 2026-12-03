@@ -29,9 +29,11 @@
 //! read/eval/research commands work on live nodes with no flag, and
 //! categorically dangerous heads stay denied. Setting `XVN_DASHBOARD_CLI_DEVMODE`
 //! (`1`/`true`) turns the policy into a FULL bypass — every argv is accepted,
-//! including live-trade and host-admin verbs. That flag is an explicit per-node
-//! opt-in for a trusted dev tailnet with no live broker credentials; it does
-//! not replace the (pending) dashboard auth gate. See [`check_argv_with_env`].
+//! including live-trade and host-admin verbs. The flag is read once at startup
+//! and honoured only when the dashboard binds a loopback address (see
+//! [`resolve_devmode`]); on any other bind it is ignored with an error log. It
+//! is an extra opt-in on top of the dashboard auth gate, never a replacement
+//! for it. See [`check_argv_with_devmode`].
 
 /// Verdict from a single allowlist check. The string is shown verbatim
 /// in the dashboard's HTTP error so the operator can diagnose why a
@@ -69,7 +71,7 @@ const STRICT_TEMPLATES: &[Template] = &[
     // Data fetch — safe remotely, constrained flag set.
     Template {
         head: &["bars", "fetch"],
-        permitted_flags: &["--asset", "--granularity", "--from", "--to"],
+        permitted_flags: &["--asset", "--granularity", "--from", "--to", "--source"],
         permitted_switches: &[],
     },
     // Bounded experiment run — safe when a specific experiment ID is provided
@@ -375,12 +377,12 @@ pub fn check_argv(argv: &[String]) -> AllowlistDecision {
     AllowlistDecision::Allow
 }
 
-/// Env var that opts a node into the remote CLI full-bypass dev mode.
+/// Env var that asks for the remote CLI full-bypass dev mode.
 pub const DEVMODE_ENV: &str = "XVN_DASHBOARD_CLI_DEVMODE";
 
-/// Whether the full-bypass dev mode is enabled on this node. Off unless the
-/// env var is `1` or (case-insensitively) `true`.
-pub fn devmode_enabled() -> bool {
+/// Whether the env var asks for dev mode (`1` or, case-insensitively,
+/// `true`). The request takes effect only through [`resolve_devmode`].
+pub fn devmode_requested() -> bool {
     std::env::var(DEVMODE_ENV)
         .map(|v| {
             let v = v.trim();
@@ -389,20 +391,49 @@ pub fn devmode_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Decide once, at startup, whether dev mode is on for a dashboard bound to
+/// `bind`.
+///
+/// Dev mode is honoured only on a loopback bind (`127.0.0.1`, `::1`). On any
+/// other bind (including `0.0.0.0`) the request is ignored with an error log,
+/// because the bypass would then be reachable from other machines. When dev
+/// mode is on, a loud warning goes to the log and to stderr.
+pub fn resolve_devmode(requested: bool, bind: &std::net::SocketAddr) -> bool {
+    if !requested {
+        return false;
+    }
+    if !bind.ip().is_loopback() {
+        tracing::error!(
+            %bind,
+            "{DEVMODE_ENV} is set but IGNORED: the remote CLI bypass needs a loopback bind \
+             (127.0.0.1 or ::1). Remote CLI jobs use the normal allowlist.",
+        );
+        return false;
+    }
+    tracing::warn!(
+        %bind,
+        "{DEVMODE_ENV} is ON: POST /api/cli/jobs accepts ANY xvn command, including live trades \
+         and host-admin verbs. Use only on a trusted dev machine with no live broker credentials.",
+    );
+    eprintln!(
+        "WARNING: {DEVMODE_ENV} is ON — POST /api/cli/jobs accepts ANY xvn command, \
+         including live trades. Use only on a trusted dev machine."
+    );
+    true
+}
+
 /// Policy entry point for the HTTP route.
 ///
-/// With dev mode **off** (the default, and the only safe posture for any node
-/// reachable beyond a trusted tailnet) this is exactly [`check_argv`]: the
+/// With dev mode **off** (the default) this is exactly [`check_argv`]: the
 /// allowlist + denylist apply.
 ///
 /// With dev mode **on** it is a FULL bypass — every non-empty argv is allowed,
 /// including the live-trade (`fire-trade`, `close-position`) and host-admin
-/// (`init`, `dashboard`, `mcp`) verbs that [`check_argv`] denies. This is an
-/// explicit per-node opt-in (set [`DEVMODE_ENV`] only on a trusted dev node
-/// with no live broker credentials); it does NOT replace the (pending) auth
-/// gate.
-pub fn check_argv_with_env(argv: &[String]) -> AllowlistDecision {
-    if devmode_enabled() && !argv.is_empty() {
+/// (`init`, `dashboard`, `mcp`) verbs that [`check_argv`] denies. `devmode`
+/// comes from [`resolve_devmode`], so it can only be on for a loopback bind.
+/// The request still has to pass the dashboard auth layers first.
+pub fn check_argv_with_devmode(argv: &[String], devmode: bool) -> AllowlistDecision {
+    if devmode && !argv.is_empty() {
         return AllowlistDecision::Allow;
     }
     check_argv(argv)
@@ -481,6 +512,45 @@ fn argv_matches(argv: &[String], tmpl: &Template) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn addr(s: &str) -> std::net::SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn devmode_is_off_unless_requested() {
+        assert!(!resolve_devmode(false, &addr("127.0.0.1:8788")));
+    }
+
+    #[test]
+    fn devmode_is_honoured_on_loopback_binds() {
+        assert!(resolve_devmode(true, &addr("127.0.0.1:8788")));
+        assert!(resolve_devmode(true, &addr("[::1]:8788")));
+    }
+
+    #[test]
+    fn devmode_is_refused_on_non_loopback_binds() {
+        assert!(!resolve_devmode(true, &addr("0.0.0.0:8788")));
+        assert!(!resolve_devmode(true, &addr("[::]:8788")));
+        assert!(!resolve_devmode(true, &addr("100.64.0.7:8788")));
+    }
+
+    #[test]
+    fn devmode_bypass_needs_the_resolved_flag() {
+        let fire = argv(&["fire-trade"]);
+        assert!(matches!(
+            check_argv_with_devmode(&fire, false),
+            AllowlistDecision::Reject(_)
+        ));
+        assert!(matches!(
+            check_argv_with_devmode(&fire, true),
+            AllowlistDecision::Allow
+        ));
+        assert!(matches!(
+            check_argv_with_devmode(&[], true),
+            AllowlistDecision::Reject(_)
+        ));
+    }
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()

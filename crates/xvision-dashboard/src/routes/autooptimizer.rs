@@ -192,6 +192,29 @@ pub async fn start_session(
     .await
     .map_err(|e| DashboardError::Internal(e))?;
 
+    // If the strategy exists on disk, spawn the real background optimizer loop so
+    // the newly created session actually executes rather than sitting idle.
+    let strategy_store = xvision_engine::strategies::store::FilesystemStore::new(
+        xvision_engine::strategies::store::strategy_store_dir(&state.xvn_home),
+    );
+    if <xvision_engine::strategies::store::FilesystemStore as xvision_engine::strategies::store::StrategyStore>::load(&strategy_store, &body.strategy_id).await.is_ok() {
+        let mut launch_body: crate::routes::autooptimizer_cycle::StartCycleBody =
+            serde_json::from_str(&config_json).unwrap_or_default();
+        launch_body.strategy_id = Some(body.strategy_id.clone());
+        launch_body.budget_usd = launch_body.budget_usd.or(body.budget_usd);
+        launch_body.cycles = launch_body.cycles.or_else(|| match body.mode.as_str() {
+            "once" => Some(1),
+            _ => body.cycles_planned.and_then(|c| u64::try_from(c).ok()).or(Some(5)),
+        });
+        let _ = crate::routes::autooptimizer_cycle::spawn_existing_session_run(
+            state.clone(),
+            session_id.clone(),
+            launch_body,
+            true,
+        )
+        .await;
+    }
+
     Ok((StatusCode::ACCEPTED, Json(StartSessionResponse { session_id })))
 }
 
@@ -1112,19 +1135,21 @@ pub async fn get_flywheel(State(state): State<AppState>) -> Result<Json<Flywheel
 
     let pool = &state.pool;
 
-    // cohort_count: live observations in the memory store (memory_items table).
-    // The memory store uses the same SQLite pool as the engine DB when the
-    // dashboard runs in-process; we query the table directly via the main pool.
-    let cohort_count: i64 = if table_exists(pool, "memory_items").await? {
-        sqlx::query_scalar(
+    // cohort_count: read from the real MemoryStore (memory.db) first, falling
+    // back to the main pool when an in-process test seeded memory_items there.
+    let cohort_count: i64 = match xvision_engine::api::memory::open_default_store().await {
+        Ok(store) => store
+            .count_all_live_observations()
+            .await
+            .map_err(DashboardError::Internal)?,
+        Err(_) if table_exists(pool, "memory_items").await? => sqlx::query_scalar(
             "SELECT COUNT(*) FROM memory_items \
              WHERE tier = 'observation' AND forgotten_at IS NULL",
         )
         .fetch_one(pool)
         .await
-        .map_err(|e| DashboardError::Internal(e.into()))?
-    } else {
-        0
+        .map_err(|e| DashboardError::Internal(e.into()))?,
+        Err(_) => 0,
     };
 
     // compiled_pattern_count: rows in agent_slot_optimizations with a
@@ -1769,6 +1794,7 @@ mod tests {
                 parent_holdout_score: Some(0.8),
                 child_holdout_score: Some(1.0),
                 gate_epsilon: Some(0.05),
+                holdout_epsilon: Some(0.0),
                 delta_day: Some(0.3),
                 delta_holdout: Some(0.2),
                 drawdown_ratio: Some(1.1),

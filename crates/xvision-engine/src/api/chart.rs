@@ -435,6 +435,14 @@ async fn resolve_run_asset_for_chart(
     run: &Run,
     decisions: &[DecisionRow],
 ) -> ApiResult<AssetSymbol> {
+    if let Some(cfg) = run.live_config.as_ref().filter(|cfg| cfg.broker_creds_ref == "aster") {
+        use crate::eval::live_config::{aster_base, aster_pair};
+        if let Some(base) = decisions.iter().find_map(|d| aster_base(&d.asset).ok())
+            .or_else(|| cfg.assets.first().and_then(|a| aster_base(aster_pair(a)).ok()))
+        {
+            return Ok(base);
+        }
+    }
     if let Some(asset) = asset_from_decisions(decisions) {
         return Ok(asset);
     }
@@ -527,11 +535,13 @@ pub async fn build_run_payload_with(
         let asset_sym = resolve_run_asset_for_chart(ctx, &run, &decisions)
             .await
             .unwrap_or(xvision_core::trading::AssetSymbol::Btc);
+        let aster_config = run.live_config.as_ref().filter(|cfg| cfg.broker_creds_ref == "aster");
+        let stored_asset = aster_config.and_then(|cfg| cfg.aster_pair_for(asset_sym)).unwrap_or(asset_sym.as_short());
 
         // Primary: eval_run_bars table (073_eval_run_bars), scoped to the
         // chart asset so multi-asset live runs do not interleave candle series.
-        let bars_from_store = if include.bars {
-            match store.read_bars_for_asset(run_id, asset_sym.as_short()).await {
+        let bars_from_store = if include.needs_bars() {
+            match store.read_bars_for_asset(run_id, stored_asset).await {
                 Ok(bars) => bars,
                 Err(e) => {
                     tracing::warn!(
@@ -619,8 +629,9 @@ pub async fn build_run_payload_with(
             });
         }
 
-        // Fallback: legacy decision-timestamp → cached bars path.
-        if !decisions.is_empty() {
+        // Aster may be testnet. Only this run's recorded candles identify
+        // its contract and network; never fill their absence with spot data.
+        if !decisions.is_empty() && aster_config.is_none() {
             let granularity = resolve_strategy_granularity_for_chart(ctx, &run.agent_id)
                 .await
                 .unwrap_or(xvision_data::alpaca::BarGranularity::Hour1);
@@ -791,7 +802,7 @@ pub async fn build_run_payload_with(
         granularity,
         scenario.time_window.start,
         scenario.time_window.end,
-        "alpaca-historical-v1",
+        scenario.data_source.historical_tag(),
     );
 
     // 3. Load bars from the cache (cache-miss triggers an Alpaca fetch).
@@ -803,7 +814,7 @@ pub async fn build_run_payload_with(
             granularity,
             start: scenario.time_window.start,
             end: scenario.time_window.end,
-            data_source_tag: "alpaca-historical-v1".into(),
+            data_source_tag: scenario.data_source.historical_tag().into(),
         },
     )
     .await?;
@@ -1241,14 +1252,16 @@ pub async fn build_scenario_payload_with_granularity(
             .map_err(ApiError::Validation)?,
         _ => xvision_core::trading::AssetSymbol::Btc,
     };
-    if !xvision_data::asset_whitelist::is_alpaca_crypto_supported(preview_asset.as_str()) {
+    if !scenario.data_source.is_aster()
+        && !xvision_data::asset_whitelist::is_alpaca_crypto_supported(preview_asset.as_str())
+    {
         return Err(ApiError::Validation(format!(
             "asset '{}' not in alpaca crypto whitelist",
             preview_asset.as_str()
         )));
     }
-    let asset_pair = xvision_data::asset_whitelist::to_alpaca_pair(preview_asset.as_str());
-    let data_source_tag = "alpaca-historical-v1";
+    let asset_pair = preview_asset.as_alpaca_pair();
+    let data_source_tag = scenario.data_source.historical_tag();
     let cache_key = crate::eval::bars::compute_cache_key(
         &asset_pair,
         requested_granularity,
@@ -1744,7 +1757,7 @@ pub async fn build_compare_payload(ctx: &ApiContext, run_ids: &[String]) -> ApiR
             granularity,
             scenario.time_window.start,
             scenario.time_window.end,
-            "alpaca-historical-v1",
+            scenario.data_source.historical_tag(),
         );
 
         let bars = crate::eval::bars::load_bars(
@@ -1755,7 +1768,7 @@ pub async fn build_compare_payload(ctx: &ApiContext, run_ids: &[String]) -> ApiR
                 granularity,
                 start: scenario.time_window.start,
                 end: scenario.time_window.end,
-                data_source_tag: "alpaca-historical-v1".into(),
+                data_source_tag: scenario.data_source.historical_tag().into(),
             },
         )
         .await?;
@@ -1797,6 +1810,7 @@ pub struct PreviewQuery {
     pub to: String,
     pub granularity: String,
     pub baseline: Option<bool>,
+    pub data_source: Option<String>,
 }
 
 pub async fn build_scenario_preview(ctx: &ApiContext, q: PreviewQuery) -> ApiResult<ScenarioPreviewPayload> {
@@ -1822,15 +1836,25 @@ pub async fn build_scenario_preview(ctx: &ApiContext, q: PreviewQuery) -> ApiRes
         .parse::<xvision_data::alpaca::BarGranularity>()
         .map_err(ApiError::Validation)?;
 
-    // Asset whitelist.
-    if !xvision_data::asset_whitelist::is_alpaca_crypto_supported(&q.asset) {
-        return Err(ApiError::Validation(format!(
-            "asset '{}' not in alpaca crypto whitelist",
-            q.asset
-        )));
-    }
-    let pair = xvision_data::asset_whitelist::to_alpaca_pair(&q.asset);
-    let data_source_tag = "alpaca-historical-v1";
+    let (pair, data_source_tag) = match q.data_source.as_deref().unwrap_or("alpaca") {
+        "aster" => {
+            let base = crate::eval::live_config::aster_base(&q.asset)
+                .map_err(|e| ApiError::Validation(format!("invalid Aster asset: {e}")))?;
+            let pair = if q.asset.ends_with("USDC") || q.asset.ends_with("USDT") {
+                q.asset.clone()
+            } else {
+                base.as_alpaca_pair()
+            };
+            (pair, crate::eval::bars::ASTER_HISTORICAL_DATA_SOURCE_TAG)
+        }
+        "alpaca" => {
+            if !xvision_data::asset_whitelist::is_alpaca_crypto_supported(&q.asset) {
+                return Err(ApiError::Validation(format!("asset '{}' not in alpaca crypto whitelist", q.asset)));
+            }
+            (xvision_data::asset_whitelist::to_alpaca_pair(&q.asset), "alpaca-historical-v1")
+        }
+        source => return Err(ApiError::Validation(format!("unknown preview data_source '{source}'"))),
+    };
     let cache_key = crate::eval::bars::compute_cache_key(&pair, g, from, to, data_source_tag);
 
     // Cache status — query first, before load_bars triggers a fetch.

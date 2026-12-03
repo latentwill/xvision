@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 
 use xvision_core::config::AlpacaData;
 use xvision_data::alpaca::AlpacaBarsFetcher;
+use xvision_data::aster_bars::AsterBarsFetcher;
 
 pub mod agents;
 pub mod assets;
@@ -239,7 +240,7 @@ const MIGRATION_039_RUN_TRAJECTORY_MODE: &str = include_str!("../../migrations/0
 /// `trajectory_recordings` + `trajectory_frames` tables. Applied via
 /// `migrate_trajectory_frames` (guarded on the recordings table existing)
 /// so re-opening an already-migrated home is a no-op. Moved here from the
-/// ad-hoc `cline_recording::ensure_tables` idempotent-apply (§6): every
+/// ad-hoc `trajectory_recording::ensure_tables` idempotent-apply (§6): every
 /// `ApiContext::open` now provisions the trajectory store schema, and the
 /// store itself opens against the already-migrated pool.
 const MIGRATION_040_TRAJECTORY_FRAMES: &str = include_str!("../../migrations/040_trajectory_frames.sql");
@@ -312,8 +313,7 @@ const MIGRATION_045_OPTIMIZATION_STORE: &str = include_str!("../../migrations/04
 const MIGRATION_046_HOLDOUT: &str = include_str!("../../migrations/046_holdout.sql");
 /// QA30 follow-on: `agent_slots.max_wall_ms` — per-slot wall-clock
 /// budget the operator can pin from the agent form. Sentinel `0` means
-/// "use the runtime default" (which is `u32::MAX` per
-/// `execute_cline::DEFAULT_MAX_WALL_MS` — i.e. no enforcement).
+/// "use the runtime default" (no wall-clock deadline).
 /// Applied via `migrate_agent_slot_max_wall_ms` (guarded on column
 /// probe for idempotence).
 const MIGRATION_047_AGENT_SLOT_MAX_WALL_MS: &str =
@@ -334,6 +334,7 @@ pub struct ApiContext {
     /// `with_alpaca_fetcher`. Production paths should rebuild this from
     /// stored credentials before any code path that touches `load_bars`.
     pub(crate) alpaca: Arc<AlpacaBarsFetcher>,
+    aster_bars: Arc<AsterBarsFetcher>,
     /// Singleflight map: concurrent `load_bars` calls for the same
     /// `cache_key` serialize on the per-key mutex so only one upstream
     /// fetch happens.
@@ -613,6 +614,7 @@ impl ApiContext {
                 String::new(),
                 AlpacaData::DEFAULT_RATE_LIMIT_RPM,
             )),
+            aster_bars: Arc::new(AsterBarsFetcher::mainnet()),
             bars_singleflight: Arc::new(Mutex::new(HashMap::new())),
             event_bus: Arc::new(chart::RunEventBus::new()),
             obs_event_bus: None,
@@ -672,6 +674,15 @@ impl ApiContext {
     pub fn with_alpaca_fetcher(mut self, alpaca: Arc<AlpacaBarsFetcher>) -> Self {
         self.alpaca = alpaca;
         self
+    }
+
+    pub fn with_aster_bars_fetcher(mut self, aster_bars: Arc<AsterBarsFetcher>) -> Self {
+        self.aster_bars = aster_bars;
+        self
+    }
+
+    pub(crate) fn aster_bars_fetcher(&self) -> &AsterBarsFetcher {
+        &self.aster_bars
     }
 
     /// Builder override for the live-stream event bus. `AppState` calls
@@ -2152,7 +2163,7 @@ async fn migrate_run_trajectory_mode(pool: &SqlitePool) -> ApiResult<()> {
 /// (the SQLite driver executes the whole script).
 ///
 /// Before §2-D/§6 this schema was applied ad-hoc + idempotently inside
-/// `cline_recording::open_store::ensure_tables`. Folding it into the main
+/// `trajectory_recording::open_store::ensure_tables`. Folding it into the main
 /// migrator means every `ApiContext::open` (and every test harness that
 /// builds a `RunStore` / opens a pool through `open`) has the trajectory
 /// tables, and the trajectory store opens against the already-migrated DB

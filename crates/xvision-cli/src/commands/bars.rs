@@ -1,7 +1,7 @@
-//! `xvn bars` — manage the local Alpaca historical bars cache.
+//! `xvn bars` — manage the local historical bars cache.
 //!
 //! Operations:
-//! - `fetch`: warm the cache by fetching a window from Alpaca and storing
+//! - `fetch`: warm the cache by fetching a window from the selected source and storing
 //!   it locally. Returns the `cache_key` so downstream callers can reuse
 //!   the deterministic identifier.
 //! - `ls`: list cached entries (key, asset, granularity, window, count).
@@ -29,13 +29,55 @@ use xvision_data::alpaca::BarGranularity;
 use xvision_engine::api::settings::brokers;
 use xvision_engine::api::{Actor, ApiContext};
 use xvision_engine::eval::bars::{self, check_bar_coverage, compute_cache_key, BarCacheArgs, CoverageReport};
+use xvision_engine::eval::scenario::{AdjustmentMode, DataSource};
 
 use crate::exit::{CliError, CliResult};
 
-/// Canonical bar `data_source` tag for non-warmup historical loads. Mirrors the
-/// constant the eval executor uses (`api::eval::load_bars_for_scenario`) so the
-/// coverage view here matches what an eval run will actually read.
-const HISTORICAL_DATA_SOURCE_TAG: &str = "alpaca-historical-v1";
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BarSource {
+    #[default]
+    Alpaca,
+    Aster,
+}
+
+impl BarSource {
+    pub(super) fn data_source(self) -> DataSource {
+        match self {
+            Self::Alpaca => DataSource::AlpacaHistorical {
+                feed: None,
+                adjustment: AdjustmentMode::Raw,
+            },
+            Self::Aster => DataSource::AsterHistorical,
+        }
+    }
+
+    fn cache_pair(self, asset: &str) -> Result<String> {
+        if self == Self::Alpaca {
+            return AssetSymbol::from_str(asset)
+                .map(|symbol| symbol.as_alpaca_pair())
+                .map_err(anyhow::Error::msg);
+        }
+
+        let symbol = xvision_data::aster_bars::aster_symbol_for(asset)?;
+        let raw = asset.trim();
+        let (base, quote) = raw.split_once(['/', '-']).unwrap_or((raw, "USD"));
+        if raw.eq_ignore_ascii_case(&symbol) || ["USDT", "USDC"].iter().any(|q| quote.eq_ignore_ascii_case(q)) {
+            return Ok(symbol);
+        }
+        // Bare tickers and USD pairs share the scenario key. Other explicit
+        // quotes retain a separator so the fetcher can recover the quote.
+        Ok(format!("{}/{}", base.to_ascii_uppercase(), quote.to_ascii_uppercase()))
+    }
+}
+
+/// Keep cache-repair commands on the scenario's feed, not the default spot feed.
+pub(super) fn fetch_source_flag(source: &DataSource) -> &'static str {
+    if matches!(source, DataSource::AsterHistorical) {
+        " --source aster"
+    } else {
+        ""
+    }
+}
 
 #[derive(Args, Debug)]
 pub struct BarsCmd {
@@ -48,7 +90,7 @@ pub struct BarsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum BarsOp {
-    /// Fetch bars from Alpaca and cache locally.
+    /// Fetch historical bars from Alpaca or Aster and cache locally.
     Fetch(FetchArgs),
     /// List cached entries.
     #[command(visible_alias = "list")]
@@ -77,6 +119,9 @@ pub struct LsArgs {
 
 #[derive(Args, Debug)]
 pub struct FetchArgs {
+    /// Historical bar source. Aster perpetuals use public market data.
+    #[arg(long, value_enum, default_value_t = BarSource::Alpaca)]
+    pub source: BarSource,
     /// Asset ticker (BTC, ETH, …).
     #[arg(long)]
     pub asset: String,
@@ -86,8 +131,7 @@ pub struct FetchArgs {
     /// Window end date (UTC, midnight).
     #[arg(long)]
     pub to: NaiveDate,
-    /// Bar granularity. Supports Alpaca bars:
-    /// 1-59m, 1-23h, 1d, 1w, 1/2/3/4/6/12mo.
+    /// Bar granularity, e.g. 1m, 5m, or 1h. Supported intervals depend on the source.
     #[arg(long, default_value = "1h")]
     pub granularity: String,
 }
@@ -132,7 +176,7 @@ async fn open_ctx(override_path: Option<PathBuf>) -> Result<(ApiContext, u32)> {
 }
 
 async fn run_fetch(ctx: &ApiContext, a: FetchArgs, rpm: u32) -> CliResult<()> {
-    let asset = AssetSymbol::from_str(&a.asset).map_err(|e| CliError::usage(anyhow::anyhow!("{e}")))?;
+    let asset_pair = a.source.cache_pair(&a.asset).map_err(CliError::usage)?;
     let granularity =
         BarGranularity::from_str(&a.granularity).map_err(|e| CliError::usage(anyhow::anyhow!("{e}")))?;
     let start = a
@@ -149,8 +193,7 @@ async fn run_fetch(ctx: &ApiContext, a: FetchArgs, rpm: u32) -> CliResult<()> {
             "--to must be strictly after --from"
         )));
     }
-    let asset_pair = asset.as_alpaca_pair();
-    let data_source_tag = HISTORICAL_DATA_SOURCE_TAG;
+    let data_source_tag = a.source.data_source().historical_tag();
     let cache_key = compute_cache_key(&asset_pair, granularity, start, end, data_source_tag);
 
     // U16: preflight the cache before touching any credentials. In the common
@@ -160,23 +203,16 @@ async fn run_fetch(ctx: &ApiContext, a: FetchArgs, rpm: u32) -> CliResult<()> {
         .await
         .map_err(|e| CliError::upstream(anyhow::anyhow!("{e}")))?;
 
-    // U16(c): when a fetch is genuinely needed, resolve Alpaca credentials from
-    // the app's broker store (NOT ENV) via `build_credentialed_fetcher`, and
-    // attach the resulting fetcher to the context so `load_bars`' miss path uses
-    // it. A truly-missing credential fails fast here with a dashboard-pointing
-    // message rather than hanging. The 30s fetch timeout lives inside the
-    // fetcher's HTTP client (agent C / `xvision-data`).
+    // Only Alpaca cache misses require private credentials.
     let ctx_owned;
-    let fetch_ctx: &ApiContext = if coverage.fully_covered {
-        // Cache hit for the whole window — `load_bars` will never call upstream,
-        // so leave the default fetcher in place and never resolve creds.
-        ctx
-    } else {
+    let fetch_ctx = if a.source == BarSource::Alpaca && !coverage.fully_covered {
         let fetcher = brokers::build_credentialed_fetcher(&ctx.xvn_home, rpm)
             .await
             .map_err(|e| CliError::upstream(anyhow::anyhow!("{e}")))?;
         ctx_owned = ctx.clone().with_alpaca_fetcher(Arc::new(fetcher));
         &ctx_owned
+    } else {
+        ctx
     };
 
     let args = BarCacheArgs {
@@ -190,7 +226,7 @@ async fn run_fetch(ctx: &ApiContext, a: FetchArgs, rpm: u32) -> CliResult<()> {
     let out = bars::load_bars(fetch_ctx, &args)
         .await
         .map_err(|e| CliError::upstream(anyhow::anyhow!("{e}")))?;
-    println!("Fetched {} bars (cache_key={cache_key})", out.len());
+    println!("Fetched {} bars (source={data_source_tag}, cache_key={cache_key})", out.len());
     Ok(())
 }
 
@@ -200,11 +236,10 @@ async fn run_ls(ctx: &ApiContext, args: LsArgs) -> CliResult<()> {
         println!("(no cached bar windows)");
         return Ok(());
     }
-    // Per-entry lines (unchanged surface).
     for r in &rows {
         println!(
-            "{}  {}  {}  {}..{}  {} bars",
-            r.cache_key, r.asset, r.granularity, r.window_start, r.window_end, r.bar_count
+            "{}  {}  {}  {}..{}  {} bars  data_source={}",
+            r.cache_key, r.asset, r.granularity, r.window_start, r.window_end, r.bar_count, r.data_source
         );
     }
 
@@ -367,12 +402,16 @@ async fn list_bars_cache(ctx: &ApiContext) -> CliResult<Vec<BarsCacheRow>> {
 }
 
 fn filter_bars_cache_rows(rows: Vec<BarsCacheRow>, args: &LsArgs) -> Vec<BarsCacheRow> {
+    let asset_filter = args.asset.as_deref().map(|raw| {
+        let pair = BarSource::Aster.cache_pair(raw).or_else(|_| BarSource::Alpaca.cache_pair(raw));
+        (raw, pair.ok())
+    });
     rows.into_iter()
         .filter(|row| {
-            args.asset
-                .as_deref()
-                .map(|asset| asset_filter_matches(&row.asset, asset))
-                .unwrap_or(true)
+            asset_filter.as_ref().is_none_or(|(raw, pair)| {
+                row.asset.eq_ignore_ascii_case(raw)
+                    || pair.as_deref().is_some_and(|p| row.asset.eq_ignore_ascii_case(p))
+            })
         })
         .filter(|row| {
             args.granularity
@@ -381,15 +420,6 @@ fn filter_bars_cache_rows(rows: Vec<BarsCacheRow>, args: &LsArgs) -> Vec<BarsCac
                 .unwrap_or(true)
         })
         .collect()
-}
-
-fn asset_filter_matches(row_asset: &str, filter: &str) -> bool {
-    if row_asset.eq_ignore_ascii_case(filter) {
-        return true;
-    }
-    AssetSymbol::from_str(filter)
-        .map(|asset| row_asset.eq_ignore_ascii_case(&asset.as_alpaca_pair()))
-        .unwrap_or(false)
 }
 
 fn granularity_filter_matches(row_granularity: &str, filter: &str) -> bool {
@@ -425,6 +455,34 @@ async fn gc_bars_cache(ctx: &ApiContext, cutoff: DateTime<Utc>) -> CliResult<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bars_fetch_aster_accepts_native_assets_and_uses_the_perp_cache() {
+        use clap::Parser;
+
+        for (raw, pair) in [
+            ("BTC", "BTC/USD"), ("BTC/USD", "BTC/USD"), ("ASTER", "ASTER/USD"),
+            ("BTC/USDT", "BTCUSDT"), ("BTCUSDT", "BTCUSDT"),
+            ("BTC/USDC", "BTCUSDC"), ("BTCUSDC", "BTCUSDC"),
+            ("BNB", "BNB/USD"), ("HYPE", "HYPE/USD"), ("SUI", "SUI/USD"),
+        ] {
+            let cli = crate::Cli::try_parse_from([
+                "xvn", "bars", "fetch", "--source", "aster", "--asset", raw,
+                "--from", "2025-10-01", "--to", "2025-10-02",
+            ]).unwrap();
+            let crate::Command::Bars(BarsCmd { op: BarsOp::Fetch(args), .. }) = cli.command else {
+                panic!("expected bars fetch");
+            };
+            assert_eq!(args.source.data_source().historical_tag(), "aster-historical-v1");
+            assert_eq!(args.source.cache_pair(&args.asset).unwrap(), pair);
+            let other = if pair == "BTC/USD" { "BTCUSDC" } else { "BTC/USD" };
+            let rows = [pair, other].map(|p| row(p, "1Hour", "", "", p));
+            let filtered = filter_bars_cache_rows(rows.into(), &LsArgs {
+                asset: Some(raw.into()), ..Default::default()
+            });
+            assert_eq!(filtered.iter().map(|r| r.asset.as_str()).collect::<Vec<_>>(), [pair]);
+        }
+    }
 
     #[test]
     fn compute_cache_key_is_deterministic() {
@@ -475,7 +533,7 @@ mod tests {
             window_start: start.into(),
             window_end: end.into(),
             bar_count: 1,
-            data_source: HISTORICAL_DATA_SOURCE_TAG.into(),
+            data_source: BarSource::Alpaca.data_source().historical_tag().into(),
         }
     }
 

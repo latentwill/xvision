@@ -31,9 +31,7 @@
 //! # Trace / span ID propagation
 //!
 //! `SpanStartedEvent` carries optional `otel_trace_id` / `otel_span_id`
-//! columns. With this feature on, the emitting end (the
-//! `xvision-agent-client` IPC handler in Phase B) is expected to populate
-//! them from the currently-active tracing span via
+//! columns. With this feature on, producers populate them from the active span via
 //! [`OtelIds::from_current`]. The recorder will then write them into the
 //! `spans.otel_trace_id` / `spans.otel_span_id` columns so SQLite rows
 //! can be joined to a Jaeger trace by ID, satisfying the acceptance
@@ -185,7 +183,7 @@ pub mod attr {
     pub const DROPPED_COUNT: &str = "xvision.bus.dropped";
 }
 
-/// Helper for the producer side (Phase B `xvision-agent-client`): pull
+/// Helper for event producers: pull
 /// the trace_id / span_id of the currently-active tracing span so the
 /// producer can stamp them onto `SpanStartedEvent.otel_trace_id` /
 /// `otel_span_id`. The recorder then writes them to the

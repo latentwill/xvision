@@ -5,25 +5,21 @@
 //! sees it under `filter_signals[<role>]`, and an edge predicate `Eq`
 //! on the payload gates Trader invocation correctly.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::pipeline::{run_pipeline, PipelineInputs, ResolvedAgentSlot};
 use xvision_engine::agents::Capability;
 use xvision_engine::strategies::agent_ref::{AgentRef, EdgePredicate};
 use xvision_engine::strategies::manifest::{PublicManifest, RegimeFit};
-fn mock_agentd_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
 
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
@@ -35,33 +31,19 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock_cline(trader_json: &str, record_path: &Path) -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&serde_json::json!({
-            "decisionJsonByRole": {"trader": trader_json},
-            "recordStepsPath": record_path,
-        }))
-        .unwrap(),
-    )
-    .expect("write mock agentd cfg");
-    let client = AgentClient::spawn(&mock_agentd_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx(trader_json: &str, record_path: &Path) -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(trader_json),
+            Some(record_path.to_path_buf()),
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 use xvision_engine::strategies::risk::RiskPreset;
@@ -218,11 +200,10 @@ async fn filter_signal_flows_into_trader_briefing() {
     let slots = vec![resolved("regime_filter"), resolved("trader")];
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         r#"{"action":"long_open","conviction":0.6,"justification":"r"}"#,
         &record_path,
-    )
-    .await;
+    );
     let dispatch = Arc::new(RoleAwareDispatch::new(
         r#"{"name":"regime_filter","payload":{"regime":"trend"},"granularity":"bar"}"#,
         r#"{"action":"long_open","conviction":0.6,"justification":"r"}"#,
@@ -247,8 +228,8 @@ async fn filter_signal_flows_into_trader_briefing() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -308,11 +289,10 @@ async fn malformed_filter_output_does_not_panic_and_emits_null_signal() {
     let slots = vec![resolved("regime_filter"), resolved("trader")];
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         r#"{"action":"hold","conviction":0.1,"justification":"r"}"#,
         &record_path,
-    )
-    .await;
+    );
 
     let dispatch = Arc::new(RoleAwareDispatch::new(
         "this is not json",
@@ -338,8 +318,8 @@ async fn malformed_filter_output_does_not_panic_and_emits_null_signal() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -388,11 +368,10 @@ async fn graph_predicate_true_invokes_trader() {
     let slots = vec![resolved("regime_filter"), resolved("trader")];
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         r#"{"action":"long_open","conviction":0.6,"justification":"r"}"#,
         &record_path,
-    )
-    .await;
+    );
     let dispatch = Arc::new(RoleAwareDispatch::new(
         r#"{"name":"regime_filter","payload":{"regime":"trend"},"granularity":"bar"}"#,
         r#"{"action":"long_open","conviction":0.6,"justification":"r"}"#,
@@ -416,8 +395,8 @@ async fn graph_predicate_true_invokes_trader() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -462,11 +441,10 @@ async fn graph_predicate_false_skips_trader() {
         }],
     );
     let slots = vec![resolved("regime_filter"), resolved("trader")];
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         r#"{"action":"long_open","conviction":0.6,"justification":"r"}"#,
         &TempDir::new().expect("record dir").path().join("steps.jsonl"),
-    )
-    .await;
+    );
     let dispatch = Arc::new(RoleAwareDispatch::new(
         r#"{"name":"regime_filter","payload":{"regime":"range"},"granularity":"bar"}"#,
         r#"{"action":"long_open","conviction":0.6,"justification":"r"}"#,
@@ -490,8 +468,8 @@ async fn graph_predicate_false_skips_trader() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -569,7 +547,7 @@ async fn filter_provider_error_aborts_pipeline() {
         trace_attrs: None,
         recorder: None,
         runtime: Default::default(),
-        cline: None,
+        native: None,
         model_call_span_id: None,
     })
     .await

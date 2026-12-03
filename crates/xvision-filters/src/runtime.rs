@@ -786,6 +786,7 @@ mod tests {
             rhs: Operand::Indicator(IndicatorRef {
                 name: IndicatorName::Open,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             }),
         })]);
@@ -859,6 +860,7 @@ mod tests {
             rhs: Operand::Indicator(IndicatorRef {
                 name: IndicatorName::Open,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             }),
         })]);

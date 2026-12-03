@@ -169,7 +169,7 @@ export function getBrokers(): Promise<BrokersReport> {
     .then((report) => {
       trace.debug("settings.broker.load.ok", {
         duration_ms: durationSince(started),
-        broker_count: 3,
+        broker_count: Object.keys(report).length,
       });
       return report;
     })
@@ -182,7 +182,7 @@ export function getBrokers(): Promise<BrokersReport> {
     });
 }
 
-// ─── Brokers (Alpaca, Byreal, Hyperliquid, Orderly, Degen Arena) CRUD ──────
+// ─── Broker credentials ────────────────────────────────────────────────────
 //
 // Each editable broker has a stored-credential store under
 // `$XVN_HOME/secrets/brokers.toml` (stored creds win over env at runtime).
@@ -385,6 +385,45 @@ export function clearHyperliquidCredentials(): Promise<void> {
   return apiFetch<void>("/api/settings/brokers/hyperliquid", {
     method: "DELETE",
   });
+}
+
+// These Aster wire types are not exported by ts-rs.
+type SetAsterRequest = {
+  api_key: string;
+  account_address: string;
+  network: string;
+  base_url?: string | null;
+};
+
+type AsterStored = {
+  stored: boolean;
+  stored_key_id_suffix: string | null;
+  network: string | null;
+  base_url: string | null;
+};
+
+interface BrokerTestReport {
+  ok: boolean;
+  latency_ms: number;
+  equity: number | null;
+  error: string | null;
+}
+
+const ASTER_BROKER_PATH = "/api/settings/brokers/aster";
+
+export function setAsterCredentials(body: SetAsterRequest): Promise<AsterStored> {
+  return apiFetch<AsterStored>(ASTER_BROKER_PATH, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function clearAsterCredentials(): Promise<void> {
+  return apiFetch<void>(ASTER_BROKER_PATH, { method: "DELETE" });
+}
+
+export function testAsterConnection(): Promise<BrokerTestReport> {
+  return apiFetch<BrokerTestReport>(`${ASTER_BROKER_PATH}/test`, { method: "POST" });
 }
 
 // Orderly Network stored creds (API key / secret / account id, optional base

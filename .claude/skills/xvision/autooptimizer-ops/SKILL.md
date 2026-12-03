@@ -37,21 +37,27 @@ activate a passing run, or retire a Pattern.
 > notice and delegate to `xvn optimize`. Use `xvn optimize` directly in new scripts.
 
 ```bash
-# Run the full optimizer cycle against a strategy
-xvn optimize run --strategy <strategy_id> --cycles 3 --json
+# Run the multi-cycle strategy autooptimizer (default 5 cycles, compounding lineage)
+xvn optimize run --strategy <strategy_id> --cycles 5 --experiments-per-cycle 3 --json
 
-# Or run one launch with fine-grained control
-xvn optimize run --strategy <strategy_id> \
-  --budget 100 --provider openrouter --model kimi-k2 \
-  --objective sharpe --experiments-per-cycle 5 \
-  --json
+# Inspect a persisted cycle or log lineage
+xvn optimize inspect <cycle_id> --json
+xvn optimize log --strategy <strategy_id>
+xvn optimize diff <experiment_hash> --json
 
-# Inspect a persisted optimization run
-xvn optimize inspect <run_id> --json
+# Promote a passing candidate into the strategy catalog
+xvn optimize accept <experiment_hash> --json
+
+# Stage B: Export leak-free chronological wakeups -> compile in Python dspy/ -> apply to holdout
+xvn optimize export-wakeups --strategy <strategy_id> --out ./cohort --json
+uv run --project dspy python -m xvision_dspy.compile \
+  --cohort-dir ./cohort --out ./artifact.json \
+  --model openrouter/deepseek/deepseek-chat --api-key-env OPENROUTER_API_KEY --optimizer gepa
+xvn optimize apply-dspy --strategy <strategy_id> --artifact ./artifact.json --accept --json
 ```
 
-The gate, activate, and retire operations are now managed via the dashboard
-Optimizer panel. Use `xvn optimize inspect <run_id>` to fetch run state for audit.
+Promote passing Stage-A candidates via `xvn optimize accept` or the dashboard Optimizer
+panel (`POST /api/autooptimizer/accept`), and inspect any cycle via `xvn optimize inspect <cycle_id>`.
 
 ## Invariants
 

@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::observability::{normalize_route_lane_label, ObsEmitter};
 use xvision_engine::agent::pipeline::{run_pipeline, PipelineInputs, ResolvedAgentSlot};
@@ -149,13 +151,6 @@ fn route_definition() -> RouteDefinition {
     }
 }
 
-fn mock_agentd_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
-
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
         name: "anthropic".into(),
@@ -166,33 +161,19 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock_cline(decision_json: &str, record_steps_path: &Path) -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&serde_json::json!({
-            "decisionJson": decision_json,
-            "recordStepsPath": record_steps_path,
-        }))
-        .unwrap(),
-    )
-    .expect("write mock agentd cfg");
-    let client = AgentClient::spawn(&mock_agentd_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx(decision_json: &str, record_steps_path: &Path) -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(decision_json),
+            Some(record_steps_path.to_path_buf()),
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 async fn collect_events(bus: &RunEventBus, recorder: &NoopRecorder) -> Vec<RunEvent> {
@@ -233,11 +214,10 @@ async fn routed_pipeline_emits_compact_route_decision_and_skip_events() {
         .collect::<Vec<_>>();
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         r#"{"target_role":"trend_trader","reason":"trend regime"}"#,
         &record_path,
-    )
-    .await;
+    );
     let recorder = Arc::new(NoopRecorder::new());
     let bus = Arc::new(RunEventBus::new(vec![
         recorder.clone() as Arc<dyn AgentRunRecorder>
@@ -266,8 +246,8 @@ async fn routed_pipeline_emits_compact_route_decision_and_skip_events() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await

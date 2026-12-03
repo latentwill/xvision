@@ -33,6 +33,9 @@
 
 #![allow(deprecated)] // canonical_scenarios() — see Task 8 (M2) deprecation note.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -42,10 +45,9 @@ use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
 use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
 use xvision_core::market::Ohlcv;
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::observability::ObsEmitter;
 use xvision_engine::agent::pipeline::ResolvedAgentSlot;
@@ -60,10 +62,6 @@ use xvision_engine::tools::ToolRegistry;
 use xvision_execution::broker_surface::{BrokerSurface, MockBrokerSurface};
 use xvision_observability::{AgentRunRecorder, NoopRecorder, RunEvent, RunEventBus, SpanKind, SpanStatus};
 
-fn mock_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agentd.js")
-}
-
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
         name: "anthropic".into(),
@@ -74,35 +72,21 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock(decisions: &[&str]) -> (ClineDispatchCtx, TempDir, PathBuf) {
-    let dir = TempDir::new().expect("tempdir");
-    let socket = dir.path().join("agentd.sock");
-    let steps = dir.path().join("steps.jsonl");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::json!({
-            "decisionJsonByRole": { "trader": decisions },
-            "recordStepsPath": steps,
-        })
-        .to_string(),
-    )
-    .expect("write mock config");
-    let client = AgentClient::spawn(&mock_bin(), &socket)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: RunMode::Backtest,
-        },
-        dir,
-        steps,
-    )
+fn native_fixture_ctx(decisions: &[&str]) -> (NativeDispatchCtx, TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let steps = dir.path().join("requests.jsonl");
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(decisions),
+            Some(steps.to_path_buf()),
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    (ctx, dir, steps)
 }
 
 fn step_prompts(path: &Path) -> Vec<String> {
@@ -114,6 +98,8 @@ fn step_prompts(path: &Path) -> Vec<String> {
         .collect()
 }
 
+// The native runtime accepts a structured decision, but the trader parser must reject a non-string action.
+const INVALID_TRADER_JSON: &str = r#"{"action":[],"conviction":0.1,"justification":"bad action type"}"#;
 const VALID_TRADER_JSON: &str = r#"{"action":"hold","conviction":0.1,"justification":"repaired output"}"#;
 
 /// Dispatch that returns a canned sequence of `LlmResponse`s and records
@@ -346,7 +332,7 @@ async fn paper_executor_repairs_invalid_json_on_single_retry() {
     // clean JSON. Any further calls reuse the clean JSON so subsequent
     // bars don't re-trigger the repair path.
     let dispatch = ScriptedDispatch::new(vec![text_resp(VALID_TRADER_JSON, StopReason::EndTurn)]);
-    let (cline, _sidecar_dir, steps) = spawn_mock(&["null", VALID_TRADER_JSON]).await;
+    let (cline, _sidecar_dir, steps) = native_fixture_ctx(&[INVALID_TRADER_JSON, VALID_TRADER_JSON]);
 
     let pool = pool_with_migrations().await;
     let store = RunStore::new(pool);
@@ -356,7 +342,7 @@ async fn paper_executor_repairs_invalid_json_on_single_retry() {
     let scenario = short_scenario();
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),
@@ -463,7 +449,7 @@ async fn paper_executor_surfaces_original_error_after_two_consecutive_truncation
         "{\"action\":\"hold\",\"convict",
         StopReason::MaxTokens,
     )]);
-    let (cline, _sidecar_dir, steps) = spawn_mock(&["null"]).await;
+    let (cline, _sidecar_dir, steps) = native_fixture_ctx(&[INVALID_TRADER_JSON]);
     let pool = pool_with_migrations().await;
     let store = RunStore::new(pool);
     let mock = Arc::new(MockBrokerSurface::new(100_000.0));
@@ -472,7 +458,7 @@ async fn paper_executor_surfaces_original_error_after_two_consecutive_truncation
     let scenario = short_scenario();
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),
@@ -567,7 +553,7 @@ async fn repair_turn_strips_tools_so_model_cannot_emit_tool_use() {
     let emitter = ObsEmitter::new(bus.clone(), "run-repair-strips-tools");
 
     let dispatch = ScriptedDispatch::new(vec![text_resp(VALID_TRADER_JSON, StopReason::EndTurn)]);
-    let (cline, _sidecar_dir, _steps) = spawn_mock(&["null", VALID_TRADER_JSON]).await;
+    let (cline, _sidecar_dir, _steps) = native_fixture_ctx(&[INVALID_TRADER_JSON, VALID_TRADER_JSON]);
 
     let pool = pool_with_migrations().await;
     let store = RunStore::new(pool);
@@ -577,7 +563,7 @@ async fn repair_turn_strips_tools_so_model_cannot_emit_tool_use() {
     let scenario = short_scenario();
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),
@@ -628,10 +614,10 @@ async fn backtest_executor_repairs_invalid_json_on_single_retry() {
     let store = RunStore::new(pool);
     let strategy = minimal_strategy();
     let scenario = short_scenario();
-    let (cline, _sidecar_dir, steps) = spawn_mock(&["null", VALID_TRADER_JSON]).await;
+    let (cline, _sidecar_dir, steps) = native_fixture_ctx(&[INVALID_TRADER_JSON, VALID_TRADER_JSON]);
     let executor = Executor::with_bars(short_bars(&scenario))
         .with_observability(emitter)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
         scenario.id.clone(),

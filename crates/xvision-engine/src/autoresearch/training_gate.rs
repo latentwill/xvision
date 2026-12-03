@@ -43,8 +43,11 @@ pub fn require_training_enabled() -> Result<()> {
         // Explicit override: force-disable.
         Some("0") | Some("false") => {
             bail!(
-                "XVN_ENABLE_LOCAL_TRAINING=0 — local training is explicitly \
-                 disabled on this host. Set to '1' to enable."
+                "XVN_ENABLE_LOCAL_TRAINING=0 — local PyTorch GPT-2 (nanochat) training is \
+                 legacy/experimental and explicitly disabled on this host. Use \
+                 `xvn optimize run` (Stage A) and `dspy/` (Stage B) instead — no local \
+                 GPU required. Set XVN_ENABLE_LOCAL_TRAINING=1 only if you intentionally \
+                 need legacy nanochat training."
             )
         }
         // Auto-detect hardware.
@@ -65,29 +68,29 @@ pub fn require_training_enabled() -> Result<()> {
         }
         (GpuStatus::Unavailable { reason }, false) => {
             bail!(
-                "local training is unavailable on this host. \
-                 GPU: {reason}. \
-                 Python runner: `uv` not found on PATH. \
-                 Install `uv` (https://docs.astral.sh/uv/) and ensure a \
-                 CUDA GPU with ≥ 4 GB VRAM or an Apple Silicon Mac with \
-                 ≥ 8 GB unified memory is available. \
-                 Set XVN_ENABLE_LOCAL_TRAINING=1 to bypass this check."
+                "local PyTorch GPT-2 (nanochat) training is legacy/experimental and \
+                 unavailable on this host (GPU: {reason}; `uv` not found on PATH). \
+                 For strategy evolution and DSPy wakeup compilation without a local GPU, \
+                 use `xvn optimize run` and `dspy/` instead. Install `uv` + a CUDA GPU \
+                 (>= 4 GB VRAM) or Apple Silicon (>= 8 GB), or set \
+                 XVN_ENABLE_LOCAL_TRAINING=1 to bypass this check."
             )
         }
         (GpuStatus::Available { .. }, false) => {
             bail!(
-                "local training requires `uv` (Python runner), which was not \
-                 found on PATH. Install it: https://docs.astral.sh/uv/ \
+                "local PyTorch GPT-2 (nanochat) training is legacy/experimental and \
+                 requires `uv` on PATH (install: https://docs.astral.sh/uv/). \
+                 For strategy evolution without local training, use `xvn optimize run`. \
                  Set XVN_ENABLE_LOCAL_TRAINING=1 to bypass this check."
             )
         }
         (GpuStatus::Unavailable { reason }, true) => {
             bail!(
-                "local training requires a CUDA GPU with ≥ 4 GB VRAM or an \
-                 Apple Silicon Mac with ≥ 8 GB unified memory, but \
-                 {reason}. Set XVN_ENABLE_LOCAL_TRAINING=1 to bypass \
-                 this check (training will fall back to CPU, which may be \
-                 extremely slow)."
+                "local PyTorch GPT-2 (nanochat) training is legacy/experimental and \
+                 requires a CUDA GPU (>= 4 GB VRAM) or Apple Silicon (>= 8 GB unified \
+                 memory), but {reason}. Use `xvn optimize run` and `dspy/` instead (no \
+                 local GPU required), or set XVN_ENABLE_LOCAL_TRAINING=1 to force CPU \
+                 fallback."
             )
         }
     }

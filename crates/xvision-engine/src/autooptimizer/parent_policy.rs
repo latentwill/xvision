@@ -3,6 +3,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 
+use super::content_hash::ContentHash;
 use super::lineage::{LineageNode, LineageStore};
 use super::mutator_ladder::read_node_delta_sharpe;
 
@@ -28,10 +29,34 @@ pub async fn select_parents(
     m: usize,
     rng_seed: u64,
 ) -> Result<Vec<LineageNode>> {
+    select_parents_for_root(policy, lineage, None, m, rng_seed).await
+}
+
+/// Returns up to `m` active leaf nodes from `lineage`, optionally scoped to
+/// the lineage subtree rooted at `root_hash`.
+pub async fn select_parents_for_root(
+    policy: &ParentPolicy,
+    lineage: &LineageStore,
+    root_hash: Option<&ContentHash>,
+    m: usize,
+    rng_seed: u64,
+) -> Result<Vec<LineageNode>> {
     if m == 0 {
         return Ok(vec![]);
     }
-    let leaves = lineage.active_leaves().await?;
+    let mut leaves = match root_hash {
+        Some(root) => lineage.active_leaves_for_root(root).await?,
+        None => lineage.active_leaves().await?,
+    };
+    if leaves.is_empty() {
+        if let Some(root) = root_hash {
+            if let Some(root_node) = lineage.get(root).await? {
+                if root_node.status == super::lineage::LineageStatus::Active {
+                    leaves.push(root_node);
+                }
+            }
+        }
+    }
     if leaves.is_empty() {
         return Ok(vec![]);
     }
@@ -48,18 +73,42 @@ pub async fn select_parents(
     })
 }
 
-/// Score a node using its stored `delta_sharpe` from `mutator_attribution`.
-/// Falls back to `diversity_score` then the hash-proxy for nodes without a
-/// recorded outcome (e.g. root nodes seeded before attribution existed).
-///
-/// This is async because it reads from SQLite; call once per sort invocation
-/// (not inside the comparator).
-async fn fetch_node_score(node: &LineageNode, _field: &ScoreField, pool: &sqlx::SqlitePool) -> f64 {
+/// Score a node using recorded gate scores (`autooptimizer_gate_records`) when
+/// available, then `mutator_attribution.delta_sharpe`, then `diversity_score`,
+/// and finally `hash_proxy_score` for un-evaluated root nodes.
+async fn fetch_node_score(node: &LineageNode, field: &ScoreField, pool: &sqlx::SqlitePool) -> f64 {
+    let gate_row = sqlx::query_as::<_, (Option<f64>, Option<f64>, Option<f64>, Option<f64>)>(
+        "SELECT child_day_score, child_holdout_score, delta_day, delta_holdout \
+         FROM autooptimizer_gate_records WHERE bundle_hash = ?",
+    )
+    .bind(node.bundle_hash.to_hex())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((child_day, child_holdout, delta_day, delta_holdout)) = gate_row {
+        let combined = match field {
+            ScoreField::NetReturn | ScoreField::ProfitFactor => {
+                match (child_day, child_holdout) {
+                    (Some(d), Some(h)) if d.is_finite() && h.is_finite() => Some(0.5 * d + 0.5 * h),
+                    (Some(d), _) if d.is_finite() => Some(d),
+                    (_, Some(h)) if h.is_finite() => Some(h),
+                    _ => delta_day.or(delta_holdout),
+                }
+            }
+            ScoreField::Sharpe => match (child_day, child_holdout) {
+                (Some(d), Some(h)) if d.is_finite() && h.is_finite() => Some(0.5 * d + 0.5 * h),
+                _ => delta_day.or(delta_holdout),
+            },
+        };
+        if let Some(score) = combined.filter(|s| s.is_finite()) {
+            return score;
+        }
+    }
+
     match read_node_delta_sharpe(pool, &node.bundle_hash).await {
-        Ok(Some(ds)) => ds,
-        // No attribution row (root nodes, pre-attribution candidates): fall back
-        // to diversity_score then the hash-proxy so insertion order doesn't
-        // silently dominate.
+        Ok(Some(ds)) if ds.is_finite() => ds,
         _ => node.diversity_score.unwrap_or_else(|| hash_proxy_score(node)),
     }
 }
@@ -190,7 +239,7 @@ mod tests {
         let lineage = LineageStore::new(pool.clone());
 
         let root = make_node(0xAA, None);
-        let child = make_node(0xBB, Some(root.bundle_hash));
+        let _child = make_node(0xBB, Some(root.bundle_hash));
 
         // Insert both as active leaves. With both active and child having a parent,
         // `active_leaves` returns them both (active with no active children).

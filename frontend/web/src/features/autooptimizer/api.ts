@@ -859,12 +859,14 @@ export function useOriginDiff(hash: string | null | undefined) {
   });
 }
 
-export async function promoteStrategy(hash: string): Promise<{ strategy_id: string }> {
+export async function acceptStrategy(hash: string): Promise<{ strategy_id: string }> {
   return apiFetch<{ strategy_id: string }>(
-    `/api/optimizer/strategy/${encodeURIComponent(hash)}/promote`,
+    `/api/optimizer/strategy/${encodeURIComponent(hash)}/accept`,
     { method: "POST" },
   );
 }
+
+export const promoteStrategy = acceptStrategy;
 
 // ─── useCycleEvents + useRiver (optimizer redesign — Task 3) ─────────────────
 

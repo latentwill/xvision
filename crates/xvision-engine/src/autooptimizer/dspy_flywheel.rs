@@ -11,11 +11,7 @@ use crate::autooptimizer::dspy_bridge::DspyBridge;
 use crate::autooptimizer::judge::Finding;
 use crate::autooptimizer::pattern_snapshot::{PatternSnapshot, PatternSnapshotStore};
 
-const EMBEDDER_ID: &str = "autooptimizer-static-v1";
-
-fn static_embedding() -> Vec<f32> {
-    vec![1.0f32]
-}
+const EMBEDDER_ID: &str = "autooptimizer-text-only";
 
 fn finding_to_observation(finding: &Finding, namespace: &str, cycle_id: &str) -> MemoryItem {
     let now = Utc::now();
@@ -24,7 +20,7 @@ fn finding_to_observation(finding: &Finding, namespace: &str, cycle_id: &str) ->
         namespace: namespace.to_string(),
         tier: Tier::Observation,
         text: format!("[{}] {}", finding.code, finding.summary),
-        embedding: static_embedding(),
+        embedding: Vec::new(),
         created_at: now,
         run_id: Some(cycle_id.to_string()),
         scenario_id: Some("autooptimizer".to_string()),
@@ -53,23 +49,13 @@ pub async fn write_cycle_findings(
 }
 
 pub async fn query_dsr_prefix(store: &MemoryStore, namespace: &str) -> anyhow::Result<Option<String>> {
-    let matches = store.query(namespace, &static_embedding(), 1, None).await?;
-    Ok(matches.into_iter().next().map(|m| m.text))
+    store.latest_pattern_text(namespace).await
 }
 
 /// Protected engine parameter patterns that the DSPy optimizer MUST NOT mutate.
-/// These are risk-config values, not strategy logic. The optimizer should only
-/// tune decision logic, conviction thresholds, signal interpretation, and
-/// action selection heuristics.
-///
-/// Each entry is a (pattern, description) pair. When the compiled instruction
-/// contains a mutation to one of these values, we strip the mutation and keep
-/// the original.
+/// Matches `mutator::PROTECTED_ENGINE_PARAMS`.
 const PROTECTED_PARAM_PATTERNS: &[(&str, &str)] = &[
     ("max_leverage", "position leverage"),
-    ("risk_pct_per_trade", "risk per trade pct"),
-    ("stop_loss_atr_multiple", "stop-loss ATR multiple"),
-    ("take_profit_atr_multiple", "take-profit ATR multiple"),
     ("daily_loss_kill_pct", "daily loss kill pct"),
 ];
 
@@ -111,7 +97,7 @@ async fn persist_compiled_pattern(
         namespace: namespace.to_string(),
         tier: Tier::Pattern,
         text: instruction.to_string(),
-        embedding: static_embedding(),
+        embedding: Vec::new(),
         created_at: now,
         run_id: None,
         scenario_id: None,

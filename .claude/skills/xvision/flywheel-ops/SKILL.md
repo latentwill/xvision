@@ -16,7 +16,7 @@ example pools, or gathering weekly/release evidence across the full cycle.
 
 ## When NOT to use
 
-- Distilling Patterns or running the autoresearch gate → use `xvision-autoresearch-ops`
+- Distilling Patterns or running the autooptimizer gate → use `xvision-autooptimizer-ops`
 - Listing/inspecting Observations or Patterns or running leakage probes → use `xvision-memory-ops`
 - Triggering a live trade → no skill applies
 

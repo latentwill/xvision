@@ -12,6 +12,7 @@ const DEFAULT_DRAFT: ScenarioFormDraft = {
   from: "",
   to: "",
   granularity: "1h",
+  data_source: "alpaca",
 };
 
 export function ScenariosNewRoute() {
@@ -50,6 +51,7 @@ export function ScenariosNewRoute() {
           from={draft.from}
           to={draft.to}
           granularity={draft.granularity}
+          data_source={draft.data_source}
           includeBaseline
         />
       </div>

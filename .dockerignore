@@ -22,10 +22,6 @@ crates/xvision-dashboard/static
 !crates/xvision-dashboard/static/js
 coverage
 
-# Sidecar dependency/build outputs
-xvision-agentd/node_modules
-xvision-agentd/dist
-xvision-agentd/*.tsbuildinfo
 **/coverage
 
 # Runtime data (never ship as part of the image), except packaged probe assets.
@@ -47,6 +43,7 @@ models
 
 # Git worktrees — large and never needed in the image
 .worktrees
+**/.worktrees
 
 # Editor / OS noise
 .vscode
@@ -54,9 +51,13 @@ models
 .DS_Store
 *.swp
 
-# Notebooks, probes, ad-hoc scratch
+# Notebooks, probes, ad-hoc scratch, local logs and research notes
 notebooks
 probes/m0-orderly/target
+logs
+scratch
+research
+**/*.log
 
 # Existing docs we don't need inside the image
 docs
@@ -66,10 +67,9 @@ docs
 !docs/strategies
 !docs/strategies/**
 
-# Local env files
-.env
-.env.local
-.env.*.local
+# Local env files (any directory). Templates are not needed in the image.
+**/.env
+**/.env.*
 
 # Dockerfiles themselves (copied explicitly when needed). Note: do NOT
 # exclude `docker/` — the runtime stage of `Dockerfile` does

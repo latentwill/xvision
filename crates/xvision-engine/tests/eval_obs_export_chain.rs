@@ -22,13 +22,15 @@
 //!     is to lock the SQLite-persistence + `build_export` half that the
 //!     pre-existing `NoopRecorder` tests never covered, so a future
 //!     regression in the recorder/export path is caught.
-//!   * `cline_slot_success_emits_model_call_finished_row` — FAILS before the
+//!   * `native_slot_success_emits_model_call_finished_row` — FAILS before the
 //!     GAP-2 fix (the Cline success path emitted no `ModelCallFinished`, so
 //!     zero `model_calls` rows land).
 
 #![allow(deprecated)] // canonical_scenarios() — same pattern as eval_outcome_observability.rs
 
-use std::path::PathBuf;
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::Arc;
 
 use chrono::{Duration, TimeZone, Utc};
@@ -36,10 +38,8 @@ use serde_json::json;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
-use xvision_agent_client::AgentClient;
-use xvision_core::config::{ProviderEntry, ProviderKind};
 use xvision_core::market::Ohlcv;
-use xvision_engine::agent::execute_cline::{execute_slot_cline, ClineSlotInput, TrajectoryMode};
+use xvision_engine::agent::execute::{execute_slot_native, NativeSlotInput, TrajectoryMode};
 use xvision_engine::agent::llm::{LlmDispatch, ResponseSchema};
 use xvision_engine::agent::observability::{fresh_span_id, ObsEmitter, ObsRetentionPolicy};
 use xvision_engine::eval::executor::{Executor, RunExecutor};
@@ -393,29 +393,8 @@ async fn wait_for_status(pool: &SqlitePool, run_id: &str, expected: &str) -> Opt
 // The Cline trader success path emits `ModelCallFinished`, so a
 // `model_calls` row lands with the sidecar's reported token usage.
 
-fn mock_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
-
-async fn spawn_mock(cfg: serde_json::Value) -> (AgentClient, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&cfg).unwrap(),
-    )
-    .expect("write cfg");
-    let client = AgentClient::spawn(&mock_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar (is `node` on PATH?)");
-    (client, dir)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cline_slot_success_emits_model_call_finished_row() {
+async fn native_slot_success_emits_model_call_finished_row() {
     // SQLite over the obs schema (migrations 002 + 013 + 018), the same
     // pool the recorder writes to and `build_export` reads.
     let store = fresh_store().await;
@@ -443,14 +422,6 @@ async fn cline_slot_success_emits_model_call_finished_row() {
     )
     .await;
 
-    // Drive one trader slot through the mock sidecar — it returns
-    // usage {input_tokens: 11, output_tokens: 7}.
-    let (client, _dir) = spawn_mock(json!({
-        "decisionJson": r#"{"action":"long_open","conviction":0.8,"justification":"mock"}"#
-    }))
-    .await;
-    let client = Arc::new(client);
-
     let slot = LLMSlot {
         role: "trader".into(),
         attested_with: "anthropic.claude-sonnet-4-6".into(),
@@ -458,44 +429,49 @@ async fn cline_slot_success_emits_model_call_finished_row() {
         provider: Some("anthropic".into()),
         model: Some("claude-sonnet-4-6".into()),
     };
-    let entry = ProviderEntry {
-        name: "anthropic".into(),
-        kind: ProviderKind::Anthropic,
-        base_url: String::new(),
-        api_key_env: "K".into(),
-        enabled_models: vec!["claude-sonnet-4-6".into()],
-    };
 
-    let input = ClineSlotInput {
+    let input = NativeSlotInput {
         slot: &slot,
-        provider_entry: &entry,
-        api_key: Some("test-key".into()),
+        stream_dispatch: native_fixture::stream(
+            json!(r#"{"action":"long_open","conviction":0.8,"justification":"mock"}"#),
+            None,
+        ),
+        tools: Arc::new(ToolRegistry::default_with_builtins()),
+        tool_executor: None,
+        temperature: None,
+        max_input_tokens: None,
+        trace_name: None,
+        trace_attrs: None,
+        memory: None,
+        memory_mode: Default::default(),
+        agent_id: String::new(),
+        scenario_start: None,
+        source_window_start: None,
+        source_window_end: None,
+        scenario_id: String::new(),
+        cycle_idx: 0,
+        catalog: None,
+        delta_briefing: false,
+        prev_briefing: None,
+        decision_context: None,
         system_prompt: "Decide whether to trade.".into(),
         upstream_inputs: json!({"market_data": {"bar_history": [{"c": 100.0}]}}),
-        response_schema: ResponseSchema::trader_output(),
+        response_schema: Some(ResponseSchema::trader_output()),
         allowed_tools: vec!["indicators.rsi".into()],
         max_tokens: Some(4096),
         max_wall_ms: None,
         run_id: run_id.clone(),
-        cline_client: client.clone(),
-        trajectory_mode: TrajectoryMode::Record,
-        record_slot_role: None,
+        trajectory_mode: TrajectoryMode::Live,
         obs: Some(obs.clone()),
         model_call_span_id: Some(model_call_span_id.clone()),
         reasoning_effort: None,
     };
 
-    let resp = execute_slot_cline(input)
+    let resp = execute_slot_native(input)
         .await
         .expect("cline slot must produce an LlmResponse");
     assert_eq!(resp.input_tokens, 11);
     assert_eq!(resp.output_tokens, 7);
-
-    // Shut the mock sidecar down now we have the response, so its node IPC
-    // reader task stops competing with the bus consumer for the test
-    // runtime's worker threads (otherwise the consumer can be starved and
-    // the drain below times out).
-    Arc::try_unwrap(client).ok().unwrap().shutdown().await.unwrap();
 
     obs.emit_span_finished_ok(&model_call_span_id).await;
     obs.emit_run_finished(RunStatus::Completed, None).await;
@@ -557,9 +533,9 @@ fn policy_for(mode: RetentionMode) -> ObsRetentionPolicy {
 
 /// Drive one trader slot through the mock sidecar with `obs` wired (already
 /// carrying retention + blob store), returning the `model_call` span id the
-/// emit keys on. Mirrors `cline_slot_success_emits_model_call_finished_row`'s
+/// emit keys on. Mirrors `native_slot_success_emits_model_call_finished_row`'s
 /// setup so both tests share the real execute_slot_cline path.
-async fn drive_cline_slot(run_id: &str, obs: &ObsEmitter) -> String {
+async fn drive_native_slot(run_id: &str, obs: &ObsEmitter) -> String {
     let model_call_span_id = fresh_span_id();
     obs.emit_run_started("cline payload row", "full_debug").await;
     obs.emit_model_call_started(
@@ -573,12 +549,6 @@ async fn drive_cline_slot(run_id: &str, obs: &ObsEmitter) -> String {
     )
     .await;
 
-    let (client, _dir) = spawn_mock(json!({
-        "decisionJson": r#"{"action":"long_open","conviction":0.8,"justification":"mock"}"#
-    }))
-    .await;
-    let client = Arc::new(client);
-
     let slot = LLMSlot {
         role: "trader".into(),
         attested_with: "anthropic.claude-sonnet-4-6".into(),
@@ -586,40 +556,47 @@ async fn drive_cline_slot(run_id: &str, obs: &ObsEmitter) -> String {
         provider: Some("anthropic".into()),
         model: Some("claude-sonnet-4-6".into()),
     };
-    let entry = ProviderEntry {
-        name: "anthropic".into(),
-        kind: ProviderKind::Anthropic,
-        base_url: String::new(),
-        api_key_env: "K".into(),
-        enabled_models: vec!["claude-sonnet-4-6".into()],
-    };
 
-    let input = ClineSlotInput {
+    let input = NativeSlotInput {
         slot: &slot,
-        provider_entry: &entry,
-        api_key: Some("test-key".into()),
+        stream_dispatch: native_fixture::stream(
+            json!(r#"{"action":"long_open","conviction":0.8,"justification":"mock"}"#),
+            None,
+        ),
+        tools: Arc::new(ToolRegistry::default_with_builtins()),
+        tool_executor: None,
+        temperature: None,
+        max_input_tokens: None,
+        trace_name: None,
+        trace_attrs: None,
+        memory: None,
+        memory_mode: Default::default(),
+        agent_id: String::new(),
+        scenario_start: None,
+        source_window_start: None,
+        source_window_end: None,
+        scenario_id: String::new(),
+        cycle_idx: 0,
+        catalog: None,
+        delta_briefing: false,
+        prev_briefing: None,
+        decision_context: None,
         system_prompt: "Decide whether to trade.".into(),
         upstream_inputs: json!({"market_data": {"bar_history": [{"c": 100.0}]}}),
-        response_schema: ResponseSchema::trader_output(),
+        response_schema: Some(ResponseSchema::trader_output()),
         allowed_tools: vec!["indicators.rsi".into()],
         max_tokens: Some(4096),
         max_wall_ms: None,
         run_id: run_id.to_string(),
-        cline_client: client.clone(),
-        trajectory_mode: TrajectoryMode::Record,
-        record_slot_role: None,
+        trajectory_mode: TrajectoryMode::Live,
         obs: Some(obs.clone()),
         model_call_span_id: Some(model_call_span_id.clone()),
         reasoning_effort: None,
     };
 
-    execute_slot_cline(input)
+    execute_slot_native(input)
         .await
         .expect("cline slot must produce an LlmResponse");
-
-    // Shut the mock sidecar down so its IPC reader stops competing for the
-    // runtime's worker threads (otherwise the bus drain below can starve).
-    Arc::try_unwrap(client).ok().unwrap().shutdown().await.unwrap();
 
     obs.emit_span_finished_ok(&model_call_span_id).await;
     obs.emit_run_finished(RunStatus::Completed, None).await;
@@ -627,7 +604,7 @@ async fn drive_cline_slot(run_id: &str, obs: &ObsEmitter) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cline_slot_full_debug_records_prompt_and_response_payloads() {
+async fn native_slot_full_debug_records_prompt_and_response_payloads() {
     let store = fresh_store().await;
     let pool = store.pool().clone();
     let blob_dir = TempDir::new().expect("blob tempdir");
@@ -640,7 +617,7 @@ async fn cline_slot_full_debug_records_prompt_and_response_payloads() {
         .with_retention(policy_for(RetentionMode::FullDebug))
         .with_blob_store(blob.clone());
 
-    let span_id = drive_cline_slot(&run_id, &obs).await;
+    let span_id = drive_native_slot(&run_id, &obs).await;
 
     bus.quiesce().await;
     wait_for_count(&pool, "SELECT COUNT(*) FROM model_calls", 1).await;
@@ -705,7 +682,7 @@ async fn cline_slot_full_debug_records_prompt_and_response_payloads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cline_slot_hash_only_records_no_payload_refs() {
+async fn native_slot_hash_only_records_no_payload_refs() {
     let store = fresh_store().await;
     let pool = store.pool().clone();
     let blob_dir = TempDir::new().expect("blob tempdir");
@@ -718,7 +695,7 @@ async fn cline_slot_hash_only_records_no_payload_refs() {
         .with_retention(policy_for(RetentionMode::HashOnly))
         .with_blob_store(blob.clone());
 
-    let span_id = drive_cline_slot(&run_id, &obs).await;
+    let span_id = drive_native_slot(&run_id, &obs).await;
 
     bus.quiesce().await;
     wait_for_count(&pool, "SELECT COUNT(*) FROM model_calls", 1).await;

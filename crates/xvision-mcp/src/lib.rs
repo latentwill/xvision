@@ -1,10 +1,8 @@
 //! xvn-mcp — Model Context Protocol server exposing the `xvision-data`
 //! indicator surface as agent-callable tools.
 //!
-//! Registered as Cline agent tools via the `xvision-agentd` sidecar so any
-//! Cline-driven agent stage (trader, risk, …) can recompute
-//! indicators at parameter sets the snapshot doesn't pre-bake (e.g.
-//! RSI(7) when the snapshot only carries RSI(14)).
+//! MCP clients can recompute indicators at parameters not included in a
+//! snapshot (e.g. RSI(7) when the snapshot only carries RSI(14)).
 //!
 //! Stateless by design: every tool takes the price/HLC series as a
 //! parameter. No on-disk data root, no API keys, no determinism risk —

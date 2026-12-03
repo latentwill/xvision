@@ -24,15 +24,15 @@
 //!     `tool.validate_input` + `tool.validate_output` span pair carrying
 //!     `tool_name = "indicator_panel"`.
 
-use std::path::PathBuf;
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::json;
-use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::observability::ObsEmitter;
 use xvision_engine::agent::pipeline::{run_pipeline, PipelineInputs, ResolvedAgentSlot};
@@ -43,11 +43,9 @@ use xvision_engine::strategies::slot::LLMSlot;
 use xvision_engine::strategies::{AgentRef, PipelineDef, Strategy};
 use xvision_engine::tools::{Tool, ToolName, ToolRegistry};
 use xvision_filters::ActivationMode;
-use xvision_observability::{AgentRunRecorder, NoopRecorder, RunEvent, RunEventBus, SpanKind};
-
-fn mock_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_agentd.js")
-}
+use xvision_observability::{
+    AgentRunRecorder, NoopRecorder, RunEvent, RunEventBus, SideEffectLevel, SpanKind, ToolDescriptor,
+};
 
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
@@ -59,32 +57,19 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock() -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let socket = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::json!({
-            "decisionJson": r#"{"action":"hold","conviction":0.4,"justification":"cline"}"#
-        })
-        .to_string(),
-    )
-    .expect("write mock config");
-    let client = AgentClient::spawn(&mock_bin(), &socket)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx() -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(native_fixture::HOLD),
+            None,
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 // ---------------------------------------------------------------------------
@@ -107,15 +92,15 @@ impl Tool for MockIndicatorPanel {
     fn description(&self) -> &'static str {
         "mock indicator panel (test fixture)"
     }
-    fn descriptor(&self) -> xvision_agent_client::protocol::ToolDescriptor {
-        xvision_agent_client::protocol::ToolDescriptor {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
             name: self.name().as_str().to_string(),
             version: "1".to_string(),
             description: self.description().to_string(),
             input_schema: json!({ "type": "object" }),
             output_schema: json!({ "type": "object" }),
             timeout_ms: 1_000,
-            side_effect_level: xvision_agent_client::protocol::SideEffectLevel::ReadOnly,
+            side_effect_level: SideEffectLevel::ReadOnly,
             requires_approval: false,
         }
     }
@@ -284,7 +269,7 @@ async fn agent_loop_dispatch_advertises_indicator_panel_tool_when_strategy_requi
     let dispatch = Arc::new(ToolUseThenEndTurn::new());
     let (registry, _invocations) = registry_with_mock();
 
-    let (cline, _sidecar_dir) = spawn_mock().await;
+    let cline = native_fixture_ctx();
     let inputs = PipelineInputs {
         strategy: &strategy,
         agent_slots: &[resolved],
@@ -303,8 +288,8 @@ async fn agent_loop_dispatch_advertises_indicator_panel_tool_when_strategy_requi
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     };
 
@@ -339,7 +324,7 @@ async fn agent_loop_routes_tool_use_to_indicator_panel_and_feeds_result_back() {
     let dispatch = Arc::new(ToolUseThenEndTurn::new());
     let (registry, invocations) = registry_with_mock();
 
-    let (cline, _sidecar_dir) = spawn_mock().await;
+    let cline = native_fixture_ctx();
     let inputs = PipelineInputs {
         strategy: &strategy,
         agent_slots: &[resolved],
@@ -358,8 +343,8 @@ async fn agent_loop_routes_tool_use_to_indicator_panel_and_feeds_result_back() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     };
 
@@ -396,7 +381,7 @@ async fn agent_loop_rejects_unadvertised_indicator_panel_tool_use() {
     let dispatch = Arc::new(ToolUseThenEndTurn::new());
     let (registry, invocations) = registry_with_mock();
 
-    let (cline, _sidecar_dir) = spawn_mock().await;
+    let cline = native_fixture_ctx();
     let inputs = PipelineInputs {
         strategy: &strategy,
         agent_slots: &[resolved],
@@ -415,8 +400,8 @@ async fn agent_loop_rejects_unadvertised_indicator_panel_tool_use() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     };
 
@@ -461,7 +446,7 @@ async fn indicator_panel_invocation_emits_validate_spans_for_trace_dock() {
     let dispatch = Arc::new(ToolUseThenEndTurn::new());
     let (registry, _invocations) = registry_with_mock();
 
-    let (cline, _sidecar_dir) = spawn_mock().await;
+    let cline = native_fixture_ctx();
     let inputs = PipelineInputs {
         strategy: &strategy,
         agent_slots: &[resolved],
@@ -478,8 +463,8 @@ async fn indicator_panel_invocation_emits_validate_spans_for_trace_dock() {
         cycle_idx: 0,
         provider_catalogs: std::collections::HashMap::new(),
         filter_ctx: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         trace_attrs: None,
         recorder: None,
         model_call_span_id: None,

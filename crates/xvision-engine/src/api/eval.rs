@@ -29,6 +29,9 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::dispatch_capability::NativeDispatchCtx;
+use crate::agent::execute::NativeToolExecutor;
+use crate::agent::genai_dispatch::StreamLlmDispatch;
 use crate::agent::llm::{AnthropicDispatch, LlmDispatch, MockDispatch, OpenaiCompatDispatch};
 use crate::agent::mechanistic_dispatch::MechanisticDispatch;
 use crate::agent::pipeline::ResolvedAgentSlot;
@@ -62,7 +65,6 @@ use crate::eval::store::{ListFilter, RunStore};
 use crate::safety::{AuthContext, VenueLabel};
 use crate::tools::ToolRegistry;
 use sha2::{Digest, Sha256};
-use xvision_agent_client::{AgentClient, ToolDispatch, ToolDispatchError};
 use xvision_core::config::{self, AgentRuntime, ProviderEntry, ProviderKind};
 use xvision_core::market::Ohlcv;
 use xvision_data::alpaca_live::{AlpacaLiveClient, AlpacaLiveCredentials};
@@ -70,110 +72,7 @@ use xvision_data::alpaca_live_poll::{production_fetcher, AlpacaLivePoll};
 use xvision_execution::broker_surface::{AlpacaPaperSurface, BrokerSurface, OrderlyLiveSurface};
 use xvision_execution::{ByrealLiveSurface, DegenArenaSurface, HyperliquidSurface};
 use xvision_filters::{FilterEventV1, FilterSummary};
-
-// ---------------------------------------------------------------------------
-// U13: agentd process registry for eval cancel
-// ---------------------------------------------------------------------------
-//
-// `eval cancel` marks the run cancelled in the DB but, before this, did nothing
-// about the `xvision-agentd` sidecar that an in-flight Cline run spawned. The
-// sidecar kept running (holding Ollama GPU memory / CPU), so the NEXT eval run
-// started against a zombie and appeared hung.
-//
-// We track each Cline run's agentd handle at spawn time in a process-global
-// registry keyed by `run_id`, and `cancel` signals it. The handle captures the
-// OS pid (when the sidecar supervisor exposes it) and the socket path. Cancel
-// DEGRADES GRACEFULLY: if the run isn't registered (older run, llm-dispatch
-// path, or a sidecar whose pid we couldn't capture), cancel still succeeds and
-// returns a [`CancelOutcome`] telling the caller whether the process was
-// actually signaled, so the CLI can warn the operator to restart the container.
-
-/// A registered agentd sidecar belonging to an in-flight eval run.
-#[derive(Debug, Clone)]
-pub struct AgentdHandle {
-    /// OS process id of the spawned `xvision-agentd` sidecar, when the
-    /// supervisor exposed it at spawn time. `None` when unknown — cancel then
-    /// degrades to "not signaled" rather than killing an unrelated pid.
-    pub pid: Option<u32>,
-    /// The sidecar's main UDS socket path, for diagnostics / a future
-    /// socket-based shutdown handshake.
-    pub socket_path: std::path::PathBuf,
-}
-
-type AgentdRegistry = std::sync::Mutex<std::collections::HashMap<String, AgentdHandle>>;
-
-fn agentd_registry() -> &'static AgentdRegistry {
-    static REG: std::sync::OnceLock<AgentdRegistry> = std::sync::OnceLock::new();
-    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// Register an agentd sidecar handle for a run. Called at spawn time. Replaces
-/// any prior handle for the same `run_id` (a run only has one live sidecar).
-pub fn register_agentd(run_id: &str, handle: AgentdHandle) {
-    if let Ok(mut reg) = agentd_registry().lock() {
-        reg.insert(run_id.to_string(), handle);
-    }
-}
-
-/// Remove a run's agentd handle (called on normal completion so the registry
-/// doesn't grow unbounded). Best-effort.
-pub fn deregister_agentd(run_id: &str) {
-    if let Ok(mut reg) = agentd_registry().lock() {
-        reg.remove(run_id);
-    }
-}
-
-/// Outcome of attempting to terminate a run's agentd sidecar during cancel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CancelOutcome {
-    /// The sidecar process was signaled (SIGTERM sent to a known pid).
-    Signaled,
-    /// No sidecar was registered for this run (llm-dispatch path, older run,
-    /// or already deregistered). Nothing to signal — cancel still succeeds.
-    NoProcess,
-    /// A handle was registered but carried no usable pid, so we could not
-    /// signal it. The CLI should warn the operator that the agent process may
-    /// still be running.
-    Unknown,
-}
-
-/// Attempt to SIGTERM the agentd sidecar registered for `run_id`. Returns a
-/// [`CancelOutcome`] describing what happened; NEVER errors, so a cancel is
-/// never blocked by sidecar bookkeeping. The handle is removed from the
-/// registry regardless of outcome (a cancelled run won't reuse it).
-pub fn signal_agentd_for_run(run_id: &str) -> CancelOutcome {
-    let handle = match agentd_registry().lock() {
-        Ok(mut reg) => reg.remove(run_id),
-        Err(_) => None,
-    };
-    let Some(handle) = handle else {
-        return CancelOutcome::NoProcess;
-    };
-    match handle.pid {
-        Some(pid) => {
-            send_sigterm(pid);
-            CancelOutcome::Signaled
-        }
-        None => CancelOutcome::Unknown,
-    }
-}
-
-/// Send SIGTERM to a pid on Unix via the `kill(1)` utility (no extra crate
-/// dependency). No-op on non-Unix (the sidecar is Unix-targeted in v1).
-/// Best-effort: a dead/reaped pid just makes `kill` exit non-zero, which we
-/// ignore. Spawns and detaches so cancel is never blocked on the subprocess.
-#[cfg(unix)]
-fn send_sigterm(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-#[cfg(not(unix))]
-fn send_sigterm(_pid: u32) {}
+use xvision_observability::trajectory::key::RecordingId;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -621,31 +520,8 @@ pub async fn lookup_agent_for_eval_run(
 }
 
 pub async fn cancel(ctx: &ApiContext, run_id: &str) -> ApiResult<Run> {
-    cancel_with_outcome(ctx, run_id).await.map(|(run, _)| run)
-}
-
-/// Like [`cancel`], but also returns the [`CancelOutcome`] for the run's agentd
-/// sidecar so callers (e.g. the CLI) can tell the operator whether the agent
-/// process was actually signaled or may still be running. Never errors on the
-/// signal itself — the outcome is advisory.
-pub async fn cancel_with_outcome(ctx: &ApiContext, run_id: &str) -> ApiResult<(Run, CancelOutcome)> {
     let started = Instant::now();
     let store = RunStore::new(ctx.db.clone());
-    // U13: terminate the run's agentd sidecar (if any) so it stops competing for
-    // the Ollama backend. Degrades gracefully — never blocks the cancel.
-    let agentd_outcome = signal_agentd_for_run(run_id);
-    match agentd_outcome {
-        CancelOutcome::Signaled => {
-            tracing::info!(run_id, "sent SIGTERM to agentd sidecar on cancel");
-        }
-        CancelOutcome::Unknown => {
-            tracing::warn!(
-                run_id,
-                "run cancelled but agentd pid unknown; the agent process may still be running"
-            );
-        }
-        CancelOutcome::NoProcess => {}
-    }
     let result = async {
         let cancelled = store
             .cancel_active(run_id, "cancelled by user")
@@ -686,7 +562,7 @@ pub async fn cancel_with_outcome(ctx: &ApiContext, run_id: &str) -> ApiResult<(R
         started.elapsed().as_millis() as i64,
     )
     .await;
-    result.map(|run| (run, agentd_outcome))
+    result
 }
 
 /// A1 per-run pause: set the run's `paused` flag to `true`.
@@ -892,7 +768,11 @@ pub async fn resume_disconnected_run(ctx: &ApiContext, run_id: &str) -> ApiResul
 
     let mut book = crate::eval::executor::book::PortfolioBook::new(cfg.capital.initial);
     for p in &expected_positions {
-        let sym = <xvision_core::trading::AssetSymbol as std::str::FromStr>::from_str(&p.asset)
+        let sym = if cfg.broker_creds_ref == "aster" {
+            crate::eval::live_config::aster_base(&p.asset)
+        } else {
+            p.asset.parse()
+        }
             .map_err(|e| ApiError::Validation(format!("restore position '{}': {e}", p.asset)))?;
         book.set_position(sym, p.size, p.entry_price.unwrap_or(0.0));
     }
@@ -927,27 +807,21 @@ pub async fn resume_disconnected_run(ctx: &ApiContext, run_id: &str) -> ApiResul
             .with_blob_store(blob_store)
     });
 
-    let (agent_runtime, _reason) = resolve_agent_runtime(ctx).await;
-    let cline_ctx = {
+    let agent_runtime = AgentRuntime::Native;
+    let native_ctx = {
         let provider_name = select_eval_provider(ctx, &strategy, &agent_slots).await?;
         let cfg_path = runtime_config_path(ctx);
-        let entry = crate::api::settings::providers::resolve_provider(
-            ctx,
-            &cfg_path,
-            &provider_name,
-            None,
-        )
-        .await
-        .map_err(|u| {
-            ApiError::Validation(format!(
-                "agent_runtime = cline: provider `{}` is not launchable (reason={}): {}",
-                u.provider,
-                u.reason.as_str(),
-                u.hint
-            ))
-        })?;
-        let (cctx, _no_recording) =
-            spawn_cline_ctx(ctx, entry, tools.clone(), None, None, RunMode::Forward).await?;
+        let entry = crate::api::settings::providers::resolve_provider(ctx, &cfg_path, &provider_name, None)
+            .await
+            .map_err(|u| {
+                ApiError::Validation(format!(
+                    "native runtime: provider `{}` is not launchable (reason={}): {}",
+                    u.provider,
+                    u.reason.as_str(),
+                    u.hint
+                ))
+            })?;
+        let cctx = build_native_ctx(ctx, entry, tools.clone(), None, None, RunMode::Forward).await?;
         Some(cctx)
     };
 
@@ -959,7 +833,7 @@ pub async fn resume_disconnected_run(ctx: &ApiContext, run_id: &str) -> ApiResul
         provider_catalogs,
         None,
         agent_runtime,
-        cline_ctx,
+        native_ctx,
         Some(restore),
     )
     .await?;
@@ -1709,7 +1583,7 @@ pub async fn run(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run> {
         build_eval_dispatch(ctx, &strategy, &agent_slots, req.provider_override.as_ref()).await?;
     let sig_cfg = resolve_signal_tool_config(ctx);
     let tools_arc = Arc::new(build_tool_registry(ctx, &sig_cfg));
-    let run = run_with_deps(ctx, req, broker, dispatch_arc, findings_model, tools_arc).await?;
+    let run = run_with_deps(ctx, req, broker, dispatch_arc, None, findings_model, tools_arc).await?;
     let store = RunStore::new(ctx.db.clone());
     write_preflight_supervisor_notes(&store, &run.id, &provider_names, skip_preflight).await;
     // The override receipt is written inside `run_inner` (called via
@@ -1782,15 +1656,27 @@ fn scenario_from_live_config(cfg: &LiveConfig) -> Scenario {
 
         timezone: "UTC".into(),
         calendar: CalendarRef::Continuous24x7,
-        data_source: DataSource::AlpacaHistorical {
-            feed: Some("crypto".into()),
-            adjustment: AdjustmentMode::Raw,
+        data_source: if cfg.broker_creds_ref == "aster" {
+            DataSource::AsterHistorical
+        } else {
+            DataSource::AlpacaHistorical {
+                feed: Some("crypto".into()),
+                adjustment: AdjustmentMode::Raw,
+            }
         },
         venue: VenueSettings {
-            venue: Venue::Alpaca,
-            fees: Fees {
-                maker_bps: 0,
-                taker_bps: 0,
+            venue: if cfg.broker_creds_ref == "aster" {
+                Venue::Aster
+            } else {
+                Venue::Alpaca
+            },
+            fees: if cfg.broker_creds_ref == "aster" {
+                Venue::Aster.default_fees()
+            } else {
+                Fees {
+                    maker_bps: 0,
+                    taker_bps: 0,
+                }
             },
             slippage: SlippageModel::None,
             latency: LatencyModel {
@@ -1808,7 +1694,7 @@ fn scenario_from_live_config(cfg: &LiveConfig) -> Scenario {
         replay_mode: ReplayMode::Realtime,
         capital: cfg.capital.clone(),
         bar_cache_policy: BarCachePolicy {
-            cache_key: "live-alpaca".into(),
+            cache_key: if cfg.broker_creds_ref == "aster" { "live-aster" } else { "live-alpaca" }.into(),
             refresh_policy: RefreshPolicy::NeverRefresh,
             data_fetched_at: None,
         },
@@ -1891,7 +1777,7 @@ async fn record_provider_override_note(
 }
 
 /// Stable role string for the `supervisor_notes` row that records which agent
-/// runtime a run resolved to and why (Cline sidecar vs legacy LlmDispatch).
+/// runtime used for the run.
 /// Round-trips into the eval export / `xvn eval results --json` alongside the
 /// `provider_override` receipt so a silent runtime fallback is auditable per
 /// run, not just in process logs.
@@ -1902,16 +1788,11 @@ pub const AGENT_RUNTIME_NOTE_ROLE: &str = "agent_runtime";
 /// logs but never aborts the run (the runtime already took effect at spawn).
 async fn record_agent_runtime_note(store: &RunStore, run_id: &str, runtime: AgentRuntime, reason: &str) {
     let payload = serde_json::json!({
-        "runtime": match runtime {
-            AgentRuntime::Cline => "cline",
-        },
+        "runtime": runtime,
         "reason": reason,
     });
-    let severity = match runtime {
-        AgentRuntime::Cline => "info",
-    };
     if let Err(e) = store
-        .record_supervisor_note(run_id, AGENT_RUNTIME_NOTE_ROLE, severity, &payload.to_string())
+        .record_supervisor_note(run_id, AGENT_RUNTIME_NOTE_ROLE, "info", &payload.to_string())
         .await
     {
         tracing::warn!(
@@ -2661,31 +2542,11 @@ async fn resolve_provider_api_key(xvn_home: &Path, entry: &ProviderEntry) -> Api
     Ok(Some(key))
 }
 
-/// Read the effective agent runtime for an eval run.
-///
-/// The flag default is `Cline` (Task 9 flip). But the Cline path can only
-/// physically run when the `xvision-agentd` sidecar binary is available, so
-/// Resolve the agent runtime (WU-6: always `Cline`).
-///
-/// Since WU-6 retired the `LlmDispatch` trader path, every run unconditionally
-/// uses the Cline sidecar. This function is kept for call-site compatibility
-/// and for logging the resolved runtime as a supervisor note. If the sidecar
-/// is not provisioned (`XVN_AGENTD_BIN` unset), `spawn_cline_ctx` will fail
-/// with a clear actionable error — never a silent downgrade.
-async fn resolve_agent_runtime(ctx: &ApiContext) -> (AgentRuntime, &'static str) {
-    let _ = ctx; // ctx retained for future per-workspace overrides
-    tracing::info!(target: "agent_runtime", "agent_runtime=cline (unconditional since WU-6)");
-    (
-        AgentRuntime::Cline,
-        "cline (unconditional — LlmDispatch retired in WU-6)",
-    )
-}
-
 /// Tool-response cache handle for signal tools. `replay = true` serves from
 /// cache and errors loudly on a miss (never a silent live re-fetch).
 /// `replay = false` → record path: forward to live tool, then write to cache.
 ///
-/// Both handles are built in `spawn_cline_ctx`: `RunTrajectoryMode::Record`
+/// Both handles are built in `build_native_ctx`: `RunTrajectoryMode::Record`
 /// mints a recording and caches fetched responses (replay: false);
 /// `RunTrajectoryMode::Replay` opens the referenced completed recording and
 /// serves its cached responses (replay: true).
@@ -2699,12 +2560,7 @@ struct ToolHttpCacheHandle {
     replay: bool,
 }
 
-/// Bridges sidecar tool callbacks to the engine's [`ToolRegistry`]. The
-/// Cline agent invokes registry-backed tools (indicators, ohlcv, …) over
-/// the callback socket; this adapter routes them to the same
-/// `tool_call::invoke` path the `LlmDispatch` executor uses, so both
-/// runtimes share one tool surface. `submit_decision` is NOT routed here —
-/// it is a built-in lifecycle tool captured locally by the sidecar.
+/// Run-scoped registry adapter enforcing asset, clock, cache and credit policy.
 struct ToolRegistryDispatch {
     tools: Arc<ToolRegistry>,
     current_asset: Arc<tokio::sync::RwLock<Option<String>>>,
@@ -2774,17 +2630,13 @@ fn callback_market_data_tool_asset_mismatch(
 }
 
 #[async_trait::async_trait]
-impl ToolDispatch for ToolRegistryDispatch {
-    async fn invoke(
-        &self,
-        name: &str,
-        input: serde_json::Value,
-    ) -> std::result::Result<serde_json::Value, ToolDispatchError> {
+impl NativeToolExecutor for ToolRegistryDispatch {
+    async fn invoke(&self, name: &str, input: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         let current_asset = self.current_asset.read().await.clone();
         if let Some(message) =
             callback_market_data_tool_asset_mismatch(name, &input, current_asset.as_deref())
         {
-            return Err(ToolDispatchError::Failed(message));
+            return Err(anyhow::Error::msg(message));
         }
 
         // Compute the policy once — used for the forward-only gate below and
@@ -2799,7 +2651,7 @@ impl ToolDispatch for ToolRegistryDispatch {
                 crate::eval::run::RunMode::Backtest => p.backtest,
             };
             if !allowed {
-                return Err(ToolDispatchError::Failed(format!(
+                return Err(anyhow::Error::msg(format!(
                     "{name} is forward-only; unavailable in backtest"
                 )));
             }
@@ -2854,11 +2706,11 @@ impl ToolDispatch for ToolRegistryDispatch {
                         .await
                     {
                         Ok(Some(v)) => Ok(v),
-                        Ok(None) => Err(ToolDispatchError::Failed(format!(
+                        Ok(None) => Err(anyhow::Error::msg(format!(
                             "replay: no cached response for {name} (hash {hash}) — \
                              recording incomplete"
                         ))),
-                        Err(e) => Err(ToolDispatchError::Failed(format!("replay store error: {e}"))),
+                        Err(e) => Err(anyhow::Error::msg(format!("replay store error: {e}"))),
                     };
                 }
                 // Record path: fetch live, then cache before returning.
@@ -2934,14 +2786,14 @@ impl ToolRegistryDispatch {
         &self,
         name: &str,
         input: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolDispatchError> {
+    ) -> anyhow::Result<serde_json::Value> {
         match crate::agent::tool_call::invoke(name, input, self.tools.clone()).await {
             Ok(s) => {
                 // Tool outputs are JSON-shaped strings; pass parsed JSON
                 // through when possible, else wrap the raw string.
                 Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)))
             }
-            Err(e) => Err(ToolDispatchError::Failed(format!("{e:#}"))),
+            Err(e) => Err(anyhow::Error::msg(format!("{e:#}"))),
         }
     }
 
@@ -2959,7 +2811,7 @@ impl ToolRegistryDispatch {
         &self,
         name: &str,
         input: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolDispatchError> {
+    ) -> anyhow::Result<serde_json::Value> {
         use crate::eval::run::RunMode;
         use crate::tools::signal_policy::{is_nansen_tool, nansen_as_of_date};
         if !is_nansen_tool(name) {
@@ -2976,7 +2828,7 @@ impl ToolRegistryDispatch {
         // Copy the Copy DateTime out of the read guard before consuming it.
         let anchor: Option<chrono::DateTime<chrono::Utc>> = { *self.as_of.read().await };
         let anchor = anchor.ok_or_else(|| {
-            ToolDispatchError::Failed(format!(
+            anyhow::Error::msg(format!(
                 "{name}: no simulated-clock anchor set for backtest (executor did not publish as_of)"
             ))
         })?;
@@ -2987,7 +2839,7 @@ impl ToolRegistryDispatch {
                 obj.insert("as_of_date".into(), serde_json::Value::String(date.to_string()));
             }
             None => {
-                return Err(ToolDispatchError::Failed(format!(
+                return Err(anyhow::Error::msg(format!(
                     "{name}: backtest input must be a JSON object to anchor as_of_date"
                 )));
             }
@@ -2996,54 +2848,22 @@ impl ToolRegistryDispatch {
     }
 }
 
-/// Stage 1 (Cline runtime unification, Task 6 eval wiring). When the
-/// runtime flag selects `Cline`, spawn the `xvision-agentd` sidecar and
-/// build the [`crate::agent::dispatch_capability::ClineDispatchCtx`] the
-/// executor threads into every slot dispatch.
-///
-/// The sidecar binary is resolved from `XVN_AGENTD_BIN`; a real Cline run
-/// with the env var unset is a hard, clearly-messaged error (NO silent
-/// fallback to LlmDispatch — the operator asked for Cline). The client is
-/// spawned with the observability event sink so live runs surface in the
-/// agent-runs UI; when no obs bus is configured a fresh bus is used so the
-/// spawn still succeeds.
-async fn spawn_cline_ctx(
+/// Build the native run context and its tool/trajectory policy before execution.
+async fn build_native_ctx(
     ctx: &ApiContext,
     entry: ProviderEntry,
     tools: Arc<ToolRegistry>,
     recording_request: Option<RecordingRequest>,
     replay: Option<(
         std::sync::Arc<xvision_observability::trajectory::store::TrajectoryStore>,
-        String,
+        RecordingId,
     )>,
     run_mode: crate::eval::run::RunMode,
-) -> ApiResult<(
-    crate::agent::dispatch_capability::ClineDispatchCtx,
-    Option<crate::agent::cline_recording::RunRecording>,
-)> {
-    use crate::agent::cline_recording as rec;
+) -> ApiResult<NativeDispatchCtx> {
+    use crate::agent::trajectory_recording as rec;
 
-    let bin = std::env::var("XVN_AGENTD_BIN").map_err(|_| {
-        ApiError::Validation(
-            "agent_runtime = cline but XVN_AGENTD_BIN is unset. Set it to the built \
-             xvision-agentd entrypoint (e.g. xvision-agentd/dist/index.js) or switch \
-             agent_runtime back to llm-dispatch."
-                .to_string(),
-        )
-    })?;
     let api_key = resolve_provider_api_key(&ctx.xvn_home, &entry).await?;
 
-    // §2-B/§2-D: when recording is requested (per-run `trajectory_mode =
-    // record`) AND we have a primary slot role to key it by, mint the
-    // recording BEFORE spawning the client
-    // so the event sink is bound to the store + recording id. The record
-    // path and the replay path build the same TrajectoryKey
-    // (`cline_recording::build_key`), so a recorded run replays from the
-    // persisted store with no test seeding.
-    // U13: capture the run id (when a recording is requested) before the
-    // request is consumed, so we can register the agentd sidecar against it for
-    // `eval cancel`.
-    let spawned_run_id: Option<String> = recording_request.as_ref().map(|r| r.run_id.clone());
     let recording = if let Some(req) = recording_request {
         let blob_root = ctx.xvn_home.join("agent_runs").join("blobs");
         let store = rec::open_store(ctx.db.clone(), blob_root)
@@ -3055,26 +2875,20 @@ async fn spawn_cline_ctx(
             .await
             .map_err(|e| ApiError::Internal(format!("begin trajectory recording: {e}")))?;
         tracing::info!(
-            target: "xvision_engine::cline_recording",
+            target: "xvision_engine::trajectory_recording",
             recording_id = %recording_id,
             slot_role = %req.slot_role,
             run_id = %req.run_id,
             "trajectory recording minted (record mode)"
         );
-        Some((store, recording_id, req.slot_role))
+        Some(rec::RunRecording {
+            store,
+            recording_id,
+            slot_role: req.slot_role,
+        })
     } else {
         None
     };
-
-    // Per-run socket paths under the xvn home so concurrent runs don't
-    // collide. The sidecar process is reaped on client drop.
-    let sock_dir = ctx.xvn_home.join("agent_runs").join("sockets");
-    std::fs::create_dir_all(&sock_dir)
-        .map_err(|e| ApiError::Internal(format!("create sidecar socket dir: {e}")))?;
-    let uniq = ulid::Ulid::new().to_string();
-    let main_sock = xvision_ipc::local_socket_path(&sock_dir, &format!("agentd-{uniq}.sock"));
-    let cb_sock = xvision_ipc::local_socket_path(&sock_dir, &format!("agentd-{uniq}.cb.sock"));
-    let ev_sock = xvision_ipc::local_socket_path(&sock_dir, &format!("agentd-{uniq}.ev.sock"));
 
     let tool_asset_guard = Arc::new(tokio::sync::RwLock::new(None));
     let as_of_guard: Arc<tokio::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>> =
@@ -3087,13 +2901,13 @@ async fn spawn_cline_ctx(
     let tool_cache = if let Some((store, rid)) = &replay {
         Some(ToolHttpCacheHandle {
             store: store.clone(),
-            recording_id: xvision_observability::trajectory::key::RecordingId(rid.clone()),
+            recording_id: rid.clone(),
             replay: true,
         })
     } else {
-        recording.as_ref().map(|(store, rid, _)| ToolHttpCacheHandle {
-            store: store.clone(),
-            recording_id: rid.clone(),
+        recording.as_ref().map(|rec| ToolHttpCacheHandle {
+            store: rec.store.clone(),
+            recording_id: rec.recording_id.clone(),
             replay: false,
         })
     };
@@ -3107,8 +2921,8 @@ async fn spawn_cline_ctx(
             sig.elfa_budget_arc(),
         )
     };
-    let dispatch: Arc<dyn ToolDispatch> = Arc::new(ToolRegistryDispatch {
-        tools: tools.clone(),
+    let dispatch = Arc::new(ToolRegistryDispatch {
+        tools,
         current_asset: tool_asset_guard.clone(),
         run_mode,
         as_of: as_of_guard.clone(),
@@ -3117,112 +2931,17 @@ async fn spawn_cline_ctx(
         nansen_budget: nansen_budget_arc,
         elfa_budget: elfa_budget_arc,
     });
-    let bus = ctx
-        .obs_event_bus
-        .clone()
-        .unwrap_or_else(|| Arc::new(xvision_observability::RunEventBus::new(Vec::new())));
-
-    // Bind the recording sink at spawn time (§2-B). `None` keeps the live
-    // path byte-identical to the pre-§2-B behaviour.
-    let sink_recording = recording
-        .as_ref()
-        .map(|(store, rid, _)| (store.clone(), rid.clone()));
-
-    // Bug 2: the sidecar can intermittently fail to start (timing race or
-    // cold Node start). Retry up to 3 times with a short delay — the gist
-    // repro says retry "usually succeeds on second attempt".
-    let mut client_result: Result<AgentClient, xvision_agent_client::AgentClientError> =
-        Err(xvision_agent_client::AgentClientError::TransportClosed);
-    for attempt in 1..=3u32 {
-        match AgentClient::spawn_with_event_sink(
-            std::path::Path::new(&bin),
-            &main_sock,
-            &cb_sock,
-            &ev_sock,
-            dispatch.clone(),
-            bus.clone(),
-            sink_recording.clone(),
-        )
-        .await
-        {
-            Ok(client) => {
-                client_result = Ok(client);
-                break;
-            }
-            Err(e) if attempt < 3 => {
-                tracing::warn!(
-                    target: "xvision_engine::cline",
-                    attempt,
-                    error = %e,
-                    "sidecar spawn failed, retrying (Bug 2)"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
-            Err(e) => client_result = Err(e),
-        }
-    }
-    let client = match client_result {
-        Ok(c) => c,
-        Err(e) => {
-            if let Some((store, recording_id, _)) = recording.as_ref() {
-                let _ = store.mark_corrupt(recording_id, rec::RECOVERY_RUN_FAILED).await;
-            }
-            return Err(ApiError::Internal(format!(
-                "failed to spawn xvision-agentd sidecar (XVN_AGENTD_BIN={bin}) after 3 attempts: {e}"
-            )));
-        }
-    };
-
-    // U13: register the agentd sidecar against the run so `eval cancel` can
-    // SIGTERM it. The run id is available when a recording was requested (the
-    // common Cline eval path; captured into `spawned_run_id` above before the
-    // request was consumed). The sidecar supervisor now snapshots the child pid
-    // at spawn time, so `cancel` can deliver a real SIGTERM
-    // (`CancelOutcome::Signaled`) instead of degrading to a warning.
-    if let Some(run_id) = spawned_run_id.as_deref() {
-        register_agentd(
-            run_id,
-            AgentdHandle {
-                pid: client.sidecar_pid(),
-                socket_path: main_sock.clone(),
-            },
-        );
-    }
-
-    client
-        .register_tools(crate::tools::sidecar_descriptors(&tools))
-        .await
-        .map_err(|e| ApiError::Internal(format!("register agentd tools: {e}")))?;
-
-    // Couple the dispatcher's `StartRunParams.slot_role` to the recording's
-    // key slot_role (footgun c): the dispatcher stamps `recording_slot_role`
-    // on frames, and `read_frames` filters on it.
-    let recording_slot_role = recording.as_ref().map(|(_, _, role)| role.clone());
-
-    let run_recording =
-        recording.map(
-            |(store, recording_id, slot_role)| crate::agent::cline_recording::RunRecording {
-                store,
-                recording_id,
-                slot_role,
-            },
-        );
-
-    Ok((
-        crate::agent::dispatch_capability::ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: entry,
-            api_key,
-            recording_slot_role,
-            tool_asset_guard: Some(tool_asset_guard),
-            as_of_guard: Some(as_of_guard),
-            run_mode,
-        },
-        run_recording,
-    ))
+    Ok(NativeDispatchCtx {
+        recording,
+        replay,
+        tool_executor: Some(dispatch),
+        tool_asset_guard: Some(tool_asset_guard),
+        as_of_guard: Some(as_of_guard),
+        ..NativeDispatchCtx::new(entry, api_key, run_mode)
+    })
 }
 
-/// Inputs for minting a per-run trajectory recording at `spawn_cline_ctx`
+/// Inputs for minting a per-run trajectory recording at `build_native_ctx`
 /// time (§2-B). Built only when recording is enabled and a primary recorded
 /// slot role is available.
 struct RecordingRequest {
@@ -3301,12 +3020,6 @@ async fn resolve_replay_recording(
     Ok(info.recording_id)
 }
 
-/// Read the spawned Cline client's latched frame-persist-failure flag
-/// (§2-B footgun d). `false` when not recording / no client.
-fn recording_persist_failed(client: &Option<Arc<AgentClient>>) -> bool {
-    client.as_ref().map(|c| c.recording_failed()).unwrap_or(false)
-}
-
 fn runtime_config_path(ctx: &ApiContext) -> std::path::PathBuf {
     xvision_core::config::runtime_config_path(&ctx.xvn_home)
 }
@@ -3317,7 +3030,7 @@ fn runtime_config_path(ctx: &ApiContext) -> std::path::PathBuf {
 /// missing `xvn.toml` never prevents a run from starting.
 ///
 /// Callers must invoke this ONCE per run and pass the result to both
-/// `build_tool_registry` and `spawn_cline_ctx` so `xvn.toml` is parsed
+/// `build_tool_registry` and `build_native_ctx` so `xvn.toml` is parsed
 /// only once per run (xvision-im2r.6).
 fn resolve_signal_tool_config(ctx: &ApiContext) -> crate::tools::signal_policy::SignalToolConfig {
     /// Minimal TOML-deserializable wrapper that only reads `data_tools`, so
@@ -3362,7 +3075,7 @@ fn resolve_signal_tool_config(ctx: &ApiContext) -> crate::tools::signal_policy::
 /// tool.
 ///
 /// The resolved `SignalToolConfig` is stored on the returned `ToolRegistry` so
-/// `spawn_cline_ctx` can read lag/budgets without re-parsing the config.
+/// `build_native_ctx` can read lag/budgets without re-parsing the config.
 fn build_tool_registry(
     ctx: &ApiContext,
     sig_cfg: &crate::tools::signal_policy::SignalToolConfig,
@@ -3398,7 +3111,7 @@ fn build_tool_registry(
     });
 
     registry.register_signal_tools(nansen_client, elfa_client);
-    // Store the resolved config on the registry so `spawn_cline_ctx` can read
+    // Store the resolved config on the registry so `build_native_ctx` can read
     // lag/budgets without re-parsing `xvn.toml` (xvision-im2r.6).
     registry.signal_cfg = Some(std::sync::Arc::new(sig_cfg.clone()));
 
@@ -3540,6 +3253,7 @@ pub async fn run_with_deps(
     req: EvalRunRequest,
     broker: Option<Arc<dyn BrokerSurface>>,
     dispatch: Arc<dyn LlmDispatch>,
+    stream_dispatch: Option<Arc<dyn StreamLlmDispatch>>,
     findings_model: String,
     tools: Arc<ToolRegistry>,
 ) -> ApiResult<Run> {
@@ -3548,7 +3262,7 @@ pub async fn run_with_deps(
     let target_clone = format!("{}@{}", req.agent_id, req.scenario_id);
     let args_json = serde_json::to_string(&req).ok();
 
-    let result = run_inner(ctx, req, broker, dispatch, findings_model, tools).await;
+    let result = run_inner(ctx, req, broker, dispatch, stream_dispatch, findings_model, tools).await;
 
     let (outcome, target) = match &result {
         Ok(run) => (Outcome::Ok, Some(run.id.clone())),
@@ -3572,6 +3286,7 @@ async fn run_inner(
     req: EvalRunRequest,
     broker: Option<Arc<dyn BrokerSurface>>,
     dispatch: Arc<dyn LlmDispatch>,
+    stream_dispatch: Option<Arc<dyn StreamLlmDispatch>>,
     findings_model: String,
     tools: Arc<ToolRegistry>,
 ) -> ApiResult<Run> {
@@ -3704,39 +3419,32 @@ async fn run_inner(
             .with_catalogs(obs_catalogs.clone())
     });
 
-    // WU-6: runtime is always Cline. Spawn the sidecar unconditionally.
-    // An unmapped provider or an unset XVN_AGENTD_BIN surfaces as a typed
-    // error here — never a silent fallback.
-    let (agent_runtime, agent_runtime_reason) = resolve_agent_runtime(ctx).await;
-    // `run_recording` is `Some` only when recording is enabled (per-run
-    // `trajectory_mode = record`) AND a Cline client was spawned with a
-    // recording sink. The eval finalizer below closes it out (complete /
-    // corrupt) after the run.
-    let (cline_ctx, run_recording) = {
+    let agent_runtime = AgentRuntime::Native;
+    let mut native_ctx = {
         let provider_name = select_eval_provider(ctx, &strategy, &agent_slots).await?;
         let cfg_path = runtime_config_path(ctx);
         let entry = crate::api::settings::providers::resolve_provider(ctx, &cfg_path, &provider_name, None)
             .await
             .map_err(|u| {
                 ApiError::Validation(format!(
-                    "agent_runtime = cline: provider `{}` is not launchable (reason={}): {}",
+                    "native runtime: provider `{}` is not launchable (reason={}): {}",
                     u.provider,
                     u.reason.as_str(),
                     u.hint
                 ))
             })?;
         // §5: replay trigger — validate the referenced recording up front so
-        // a bad id or a non-backtest mode fails before any sidecar spawn.
+        // a bad id or a non-backtest mode fails before execution.
         // A replay run must never silently fall back to live fetches.
         let replay = match (&req.trajectory_mode, req.mode) {
             (RunTrajectoryMode::Replay { recording_id }, crate::eval::run::RunMode::Backtest) => {
                 let blob_root = ctx.xvn_home.join("agent_runs").join("blobs");
-                let store = crate::agent::cline_recording::open_store(ctx.db.clone(), blob_root)
+                let store = crate::agent::trajectory_recording::open_store(ctx.db.clone(), blob_root)
                     .await
                     .map_err(|e| ApiError::Internal(format!("open trajectory store: {e}")))?;
                 let store = std::sync::Arc::new(store);
                 let id = resolve_replay_recording(&store, recording_id).await?;
-                Some((store, id))
+                Some((store, RecordingId(id)))
             }
             (RunTrajectoryMode::Replay { .. }, _) => {
                 return Err(ApiError::Validation(
@@ -3753,7 +3461,7 @@ async fn run_inner(
         // recorded slot (the trader). The recording is keyed by this slot's
         // role, which the dispatcher then stamps on every recorded frame
         // (footgun c coupling). `trajectory_mode != Record` ⇒ `None` ⇒ the
-        // spawn binds no sink and the live path is byte-identical to pre-§2-D.
+        // native runner uses live mode.
         let recording_request = if req.trajectory_mode.records() {
             primary_recorded_slot(&strategy, &agent_slots).map(|(slot_role, model)| RecordingRequest {
                 run_id: run.id.clone(),
@@ -3763,14 +3471,12 @@ async fn run_inner(
         } else {
             None
         };
-        let (cctx, rec) =
-            spawn_cline_ctx(ctx, entry, tools.clone(), recording_request, replay, req.mode).await?;
-        (Some(cctx), rec)
+        build_native_ctx(ctx, entry, tools.clone(), recording_request, replay, req.mode).await?
     };
-    // The recorder needs the spawned client's persist-failure flag at
-    // finalize time; clone the Arc so the finalizer can read it after the
-    // client has been threaded into the executor.
-    let recording_client = cline_ctx.as_ref().map(|c| c.client.clone());
+    native_ctx.stream_dispatch = stream_dispatch;
+    let run_recording = native_ctx.recording.clone();
+    let persist_failed = native_ctx.recording_persist_failed.clone();
+    let native_ctx = Some(native_ctx);
 
     // 3. Pick the executor for this run mode. For backtest mode, when the
     //    scenario came from the DB we try to source bars through the
@@ -3789,7 +3495,7 @@ async fn run_inner(
                 provider_catalogs.clone(),
                 req.limits.as_ref(),
                 agent_runtime,
-                cline_ctx,
+                native_ctx,
             )
             .await
         }
@@ -3804,7 +3510,7 @@ async fn run_inner(
                 provider_catalogs.clone(),
                 req.limits.as_ref(),
                 agent_runtime,
-                cline_ctx,
+                native_ctx,
                 None,
             )
             .await
@@ -3814,7 +3520,7 @@ async fn run_inner(
         Ok(executor) => executor,
         Err(e) => {
             if let Some(rec) = run_recording.as_ref() {
-                rec.finalize(false, recording_persist_failed(&recording_client))
+                rec.finalize(false, persist_failed.load(std::sync::atomic::Ordering::Acquire))
                     .await;
             }
             return Err(e);
@@ -3828,7 +3534,7 @@ async fn run_inner(
         .map_err(|e| ApiError::Internal(format!("create run: {e}")))
     {
         if let Some(rec) = run_recording.as_ref() {
-            rec.finalize(false, recording_persist_failed(&recording_client))
+            rec.finalize(false, persist_failed.load(std::sync::atomic::Ordering::Acquire))
                 .await;
         }
         return Err(e);
@@ -3848,7 +3554,7 @@ async fn run_inner(
         .await
     {
         if let Some(rec) = run_recording.as_ref() {
-            rec.finalize(false, recording_persist_failed(&recording_client))
+            rec.finalize(false, persist_failed.load(std::sync::atomic::Ordering::Acquire))
                 .await;
         }
         return Err(ApiError::Internal(format!("ensure agent_runs baseline: {e}")));
@@ -3859,7 +3565,7 @@ async fn run_inner(
     // a pre-built dispatch — also produce the receipt for `xvn eval
     // results --json` and the export.
     record_provider_override_note(&store, &run.id, req.provider_override.as_ref()).await;
-    record_agent_runtime_note(&store, &run.id, agent_runtime, agent_runtime_reason).await;
+    record_agent_runtime_note(&store, &run.id, agent_runtime, "in-process rust-genai").await;
     let started = match store
         .begin_running(&run.id)
         .await
@@ -3868,7 +3574,7 @@ async fn run_inner(
         Ok(started) => started,
         Err(e) => {
             if let Some(rec) = run_recording.as_ref() {
-                rec.finalize(false, recording_persist_failed(&recording_client))
+                rec.finalize(false, persist_failed.load(std::sync::atomic::Ordering::Acquire))
                     .await;
             }
             return Err(e);
@@ -3876,7 +3582,7 @@ async fn run_inner(
     };
     if !started {
         if let Some(rec) = run_recording.as_ref() {
-            rec.finalize(false, recording_persist_failed(&recording_client))
+            rec.finalize(false, persist_failed.load(std::sync::atomic::Ordering::Acquire))
                 .await;
         }
         let stopped = store
@@ -3924,11 +3630,14 @@ async fn run_inner(
         // the queue is full or the writer has shut down so we never
         // lose a finalize.
         let err_msg = e.to_string();
-        route_mark_failed(ctx, &store, &run.id, &err_msg).await;
+        let cancelled = store.is_cancelled(&run.id).await.unwrap_or(false);
+        if !cancelled {
+            route_mark_failed(ctx, &store, &run.id, &err_msg).await;
+        }
         // §2-B (footgun d): the run errored while a recording was open —
         // mark it corrupt so a partial trajectory is never replayed.
         if let Some(rec) = run_recording.as_ref() {
-            rec.finalize(false, recording_persist_failed(&recording_client))
+            rec.finalize(false, persist_failed.load(std::sync::atomic::Ordering::Acquire))
                 .await;
         }
         // Index the failed run so it shows up in ⌘K with its current status
@@ -3940,18 +3649,16 @@ async fn run_inner(
             }
         }
         if let Some(em) = obs_emitter.as_ref() {
-            em.emit_run_finished(xvision_observability::RunStatus::Failed, Some(err_msg.clone()))
+            let status = if cancelled { xvision_observability::RunStatus::Cancelled } else { xvision_observability::RunStatus::Failed };
+            em.emit_run_finished(status, Some(err_msg.clone()))
                 .await;
         }
         return Err(ApiError::Internal(format!("executor: {err_msg}")));
     }
 
-    // §2-B (footgun d): the run completed — mark the recording complete,
-    // OR corrupt if the frame persist path latched a failure mid-run (store
-    // fatal / dead consumer). `recording_persist_failed` reads the client's
-    // latched flag set by the event-sink persister.
+    // A failed frame write makes an otherwise successful recording corrupt.
     if let Some(rec) = run_recording.as_ref() {
-        rec.finalize(true, recording_persist_failed(&recording_client))
+        rec.finalize(true, persist_failed.load(std::sync::atomic::Ordering::Acquire))
             .await;
     }
 
@@ -4125,7 +3832,7 @@ async fn persist_determinism_receipt(
     ordered_timestamps.sort_unstable();
     let seed = match &scenario.data_source {
         DataSource::SyntheticWalk { seed, .. } => *seed,
-        DataSource::AlpacaHistorical { .. } => 0,
+        DataSource::AlpacaHistorical { .. } | DataSource::AsterHistorical => 0,
     };
     let manifest = receipt_manifest_for(
         bars_content_hash,
@@ -4204,7 +3911,7 @@ async fn persist_receipt_for_manifest(
 ) {
     if let Some(recording_id) = manifest.tool_cache_recording_id.as_deref() {
         let blob_root = ctx.xvn_home.join("agent_runs").join("blobs");
-        match crate::agent::cline_recording::open_store(ctx.db.clone(), blob_root).await {
+        match crate::agent::trajectory_recording::open_store(ctx.db.clone(), blob_root).await {
             Ok(store) => match store.get_recording(recording_id).await {
                 Ok(recording) => {
                     if let Some(original_run_id) = recording.simulation_id {
@@ -4474,7 +4181,7 @@ async fn load_bars_for_scenario(
         granularity,
         scenario.time_window.start,
         scenario.time_window.end,
-        "alpaca-historical-v1",
+        scenario.data_source.historical_tag(),
     );
     crate::eval::bars::load_bars(
         ctx,
@@ -4484,7 +4191,7 @@ async fn load_bars_for_scenario(
             granularity,
             start: scenario.time_window.start,
             end: scenario.time_window.end,
-            data_source_tag: "alpaca-historical-v1".into(),
+            data_source_tag: scenario.data_source.historical_tag().into(),
         },
     )
     .await
@@ -4508,13 +4215,15 @@ async fn load_warmup_for_scenario(
         granularity,
         scenario.time_window.start,
         scenario.warmup_bars,
+        scenario.data_source.warmup_tag(),
     )
     .await
     .map_err(|e| match e {
         ApiError::Validation(msg) => ApiError::Validation(format!(
-            "warmup-bars preflight failed for scenario '{}': {}. Pre-fetch the warmup window with `xvn bars fetch --asset {} --granularity {} --from <warmup_start> --to {}` before running.",
+            "warmup-bars preflight failed for scenario '{}': {}. Pre-fetch the warmup window with `xvn bars fetch{} --asset {} --granularity {} --from <warmup_start> --to {}` before running.",
             scenario.id,
             msg,
+            if scenario.data_source.is_aster() { " --source aster" } else { "" },
             asset,
             granularity.as_alpaca_str(),
             scenario.time_window.start.to_rfc3339(),
@@ -4579,7 +4288,7 @@ async fn load_market_data_context_for_scenario(
                 granularity,
                 scenario.time_window.start,
                 scenario.time_window.end,
-                "alpaca-historical-v1",
+                scenario.data_source.historical_tag(),
             );
             let bars = crate::eval::bars::load_bars(
                 ctx,
@@ -4589,7 +4298,7 @@ async fn load_market_data_context_for_scenario(
                     granularity,
                     start: scenario.time_window.start,
                     end: scenario.time_window.end,
-                    data_source_tag: "alpaca-historical-v1".into(),
+                    data_source_tag: scenario.data_source.historical_tag().into(),
                 },
             )
             .await?;
@@ -4639,7 +4348,7 @@ async fn build_backtest_executor(
     provider_catalogs: std::collections::HashMap<String, std::sync::Arc<xvision_core::providers::Catalog>>,
     limits: Option<&crate::eval::limits::EvalLimits>,
     agent_runtime: AgentRuntime,
-    cline: Option<crate::agent::dispatch_capability::ClineDispatchCtx>,
+    native: Option<NativeDispatchCtx>,
 ) -> ApiResult<Box<dyn RunExecutor>> {
     use crate::eval::executor::asset_set::active_assets;
     // Multi-asset (B7): resolve the active set. `subset` is `None` for full-universe
@@ -4700,7 +4409,7 @@ async fn build_backtest_executor(
                 .with_warmup(warmup_by_asset)
                 .with_event_bus(ctx.event_bus.clone())
                 .with_provider_catalogs(provider_catalogs)
-                .with_cline_runtime(agent_runtime, cline);
+                .with_native_runtime(agent_runtime, native);
             if let Some(subset) = assets_subset {
                 bt = bt.with_asset_subset(subset.to_vec());
             }
@@ -4727,7 +4436,7 @@ async fn build_backtest_executor(
     let mut bt = Executor::new()
         .with_event_bus(ctx.event_bus.clone())
         .with_provider_catalogs(provider_catalogs)
-        .with_cline_runtime(agent_runtime, cline);
+        .with_native_runtime(agent_runtime, native);
     // Task C3: thread the subset through for the legacy path too.
     if let Some(subset) = assets_subset {
         bt = bt.with_asset_subset(subset.to_vec());
@@ -4771,6 +4480,7 @@ enum LiveVenue {
     /// product framing. Uses HL-native bars (no Alpaca data needed).
     /// Testnet always permitted; mainnet requires `HL_ALLOW_MAINNET=1`.
     Hyperliquid,
+    Aster,
     /// Byreal Solana spot (curated SPL + xStocks) via `byreal-cli`. Long/Flat
     /// only (no shorting, no leverage); marks come from byreal-cli token price
     /// (poll-only, no Alpaca data). Mainnet gated by `venue_label`=Live + the
@@ -4789,7 +4499,7 @@ fn resolve_live_venue(
     // resolve here, so resolve_live_venue no longer inspects the byreal network.
     _byreal_network: Option<&str>,
     degen_network: Option<&str>,
-    hl_network: Option<&str>,
+    native_network: Option<&str>, // Active direct signer: Aster or Hyperliquid.
 ) -> ApiResult<LiveVenue> {
     match broker_creds_ref {
         "alpaca" => Ok(LiveVenue::AlpacaPaper),
@@ -4876,13 +4586,19 @@ fn resolve_live_venue(
             }
             Ok(LiveVenue::DegenArena)
         }
+        "aster" => match native_network.unwrap_or("mainnet") {
+            "testnet" => Ok(LiveVenue::Aster),
+            "mainnet" if std::env::var("ASTER_ALLOW_MAINNET").as_deref() == Ok("1") => Ok(LiveVenue::Aster),
+            "mainnet" => Err(ApiError::Validation("Aster mainnet requires ASTER_ALLOW_MAINNET=1; use ASTER_NETWORK=testnet for testnet".into())),
+            _ => Err(ApiError::Validation("ASTER_NETWORK must be mainnet or testnet".into())),
+        },
         "hyperliquid" => {
             // Gating policy for the plain native Hyperliquid venue:
             // - Testnet is always allowed (HL_NETWORK contains "testnet").
             // - Mainnet requires explicit opt-in via HL_ALLOW_MAINNET=1.
             // We name env vars but never interpolate their values into error
             // responses (cred-safety policy).
-            let is_testnet = hl_network
+            let is_testnet = native_network
                 .map(str::trim)
                 .map(|n| n.to_ascii_lowercase().contains("testnet"))
                 .unwrap_or(false);
@@ -4917,7 +4633,7 @@ fn resolve_live_venue(
              \"degen_arena\" (Degen Arena / Hyperliquid perps with Alpaca market data; \
              testnet requires DEGEN_HL_NETWORK=testnet, mainnet requires DEGEN_ALLOW_MAINNET=1), \
              and \"hyperliquid\" (native Hyperliquid perps; \
-             testnet requires HL_NETWORK=testnet, mainnet requires HL_ALLOW_MAINNET=1)."
+             testnet requires HL_NETWORK=testnet, mainnet requires HL_ALLOW_MAINNET=1), \"aster\" (Aster perps; mainnet requires ASTER_ALLOW_MAINNET=1)."
         ))),
     }
 }
@@ -4949,6 +4665,7 @@ fn check_venue_label_network(venue: LiveVenue, run: VenueLabel, broker: VenueLab
         LiveVenue::ByrealLive => "BYREAL_NETWORK",
         LiveVenue::ByrealSpot => "BYREAL_SPOT_NETWORK",
         LiveVenue::Hyperliquid => "HL_NETWORK",
+        LiveVenue::Aster => "ASTER_NETWORK",
         LiveVenue::DegenArena => "DEGEN_HL_NETWORK",
         LiveVenue::OrderlyMainnet => return Ok(()),
         LiveVenue::AlpacaPaper | LiveVenue::OrderlyTestnet => return Ok(()),
@@ -4989,7 +4706,7 @@ fn broker_label_for(
     // call, so they share this slot — the caller passes whichever applies).
     byreal_network: Option<&str>,
     degen_network: Option<&str>,
-    hl_network: Option<&str>,
+    native_network: Option<&str>,
 ) -> VenueLabel {
     // testnet substring (case-insensitive) ⇒ Testnet; otherwise ⇒ Live (fail safe).
     fn label_from_network(net: Option<&str>) -> VenueLabel {
@@ -5010,7 +4727,7 @@ fn broker_label_for(
         LiveVenue::ByrealLive => label_from_network(byreal_network),
         LiveVenue::ByrealSpot => label_from_network(byreal_network),
         LiveVenue::DegenArena => label_from_network(degen_network),
-        LiveVenue::Hyperliquid => label_from_network(hl_network),
+        LiveVenue::Hyperliquid | LiveVenue::Aster => label_from_network(native_network),
     }
 }
 
@@ -5022,7 +4739,7 @@ async fn build_live_executor(
     provider_catalogs: std::collections::HashMap<String, std::sync::Arc<xvision_core::providers::Catalog>>,
     limits: Option<&crate::eval::limits::EvalLimits>,
     agent_runtime: AgentRuntime,
-    cline_ctx: Option<crate::agent::dispatch_capability::ClineDispatchCtx>,
+    native_ctx: Option<NativeDispatchCtx>,
     restore: Option<LiveRestoreState>,
 ) -> ApiResult<Box<dyn RunExecutor>> {
     cfg.validate()
@@ -5043,12 +4760,23 @@ async fn build_live_executor(
     // stored creds carry the definitive network, not a possibly-unset HL_NETWORK env.
     let hl_creds = crate::api::settings::brokers::resolve_hyperliquid_credentials(&ctx.xvn_home).await?;
     let hl_network = hl_creds.as_ref().map(|c| c.network.clone());
+    let aster_creds = if cfg.broker_creds_ref == "aster" {
+        Some(broker_settings::resolve_aster_credentials(&ctx.xvn_home).await?.ok_or_else(|| {
+            ApiError::Validation("Aster credentials not configured: store a trade-only key in Settings or set ASTER_API_KEY and ASTER_ACCOUNT_ADDRESS".into())
+        })?)
+    } else {
+        None
+    };
+    let native_network = aster_creds
+        .as_ref()
+        .map(|c| c.network.as_str())
+        .or(hl_network.as_deref());
     let venue = resolve_live_venue(
         &cfg.broker_creds_ref,
         orderly_base_url.as_deref(),
         byreal_network.as_deref(),
         degen_network.as_deref(),
-        hl_network.as_deref(),
+        native_network,
     )?;
     if cfg.assets.is_empty() {
         return Err(ApiError::Validation(
@@ -5073,8 +4801,10 @@ async fn build_live_executor(
     // market-data bars from their own venue (HL-native candles / byreal-cli
     // token price), not Alpaca — so they need no Alpaca credentials. Every
     // other venue still uses the Alpaca bar stream.
-    let uses_alpaca_data =
-        venue != LiveVenue::DegenArena && venue != LiveVenue::Hyperliquid && venue != LiveVenue::ByrealSpot;
+    let uses_alpaca_data = !matches!(
+        venue,
+        LiveVenue::Aster | LiveVenue::DegenArena | LiveVenue::Hyperliquid | LiveVenue::ByrealSpot
+    );
     // Alpaca credentials supply the live bar stream for every venue EXCEPT
     // the HL-native venues (degen_arena, hyperliquid). This message is only
     // surfaced when `uses_alpaca_data` is true.
@@ -5101,6 +4831,7 @@ async fn build_live_executor(
              the orders (on Hyperliquid). Set Settings -> Brokers or APCA_API_KEY_ID/APCA_API_SECRET_KEY."
                 .to_string()
         }
+        LiveVenue::Aster => "Aster uses public venue-native bars.".to_string(),
         LiveVenue::DegenArena => {
             // Unreachable: Degen Arena uses HL-native candles (uses_alpaca_data
             // == false), so the Alpaca-creds requirement is skipped for it.
@@ -5230,6 +4961,20 @@ async fn build_live_executor(
                         .map_err(|e| ApiError::Validation(format!("build Degen Arena broker: {e}")))?,
                 )
             }
+            LiveVenue::Aster => {
+                let c = aster_creds
+                    .as_ref()
+                    .expect("Aster credentials resolved before gating");
+                Arc::new(
+                    xvision_execution::aster::AsterSurface::from_credentials(
+                        &c.api_key,
+                        &c.account_address,
+                        &c.network,
+                        c.base_url.as_deref(),
+                    )
+                    .map_err(|e| ApiError::Validation(format!("build Aster broker: {e}")))?,
+                )
+            }
             LiveVenue::Hyperliquid => {
                 let c = hl_creds.ok_or_else(|| {
                     ApiError::Validation(
@@ -5261,7 +5006,7 @@ async fn build_live_executor(
         venue,
         byreal_family_network,
         degen_network.as_deref(),
-        hl_network.as_deref(),
+        native_network,
     );
     // Defense-in-depth build-time check — for the network-derived real-money
     // venues (Byreal / Hyperliquid / Degen Arena) the run's venue_label must
@@ -5297,15 +5042,29 @@ async fn build_live_executor(
         xvision_core::trading::AssetSymbol,
         crate::eval::executor::LiveStream,
     )> = Vec::with_capacity(cfg.assets.len());
+    // Share one HTTP client and rate limiter across all Aster asset streams.
+    let aster_fetcher = aster_creds.as_ref().map(|c| {
+        use xvision_data::aster_bars::{production_aster_fetcher, ASTER_MAINNET_FAPI, ASTER_TESTNET_FAPI};
+        let default = if c.network == "testnet" {
+            ASTER_TESTNET_FAPI
+        } else {
+            ASTER_MAINNET_FAPI
+        };
+        production_aster_fetcher(c.base_url.as_deref().unwrap_or(default))
+    });
     for asset_ref in &cfg.assets {
-        let asset = asset_ref.venue_symbol.clone();
-        let asset_sym = <xvision_core::trading::AssetSymbol as std::str::FromStr>::from_str(&asset)
+        let (asset, asset_sym) = if venue == LiveVenue::Aster {
+            let pair = crate::eval::live_config::aster_pair(asset_ref);
+            (pair.to_owned(), crate::eval::live_config::aster_base(pair))
+        } else {
+            (asset_ref.venue_symbol.clone(), asset_ref.venue_symbol.parse())
+        };
+        let asset_sym = asset_sym
             .map_err(|e| ApiError::Validation(format!("live_config asset '{asset}': {e}")))?;
         let stream = if uses_alpaca_data {
             // Retry WebSocket subscription with exponential backoff.
             // Transient connect failures are expected here: Alpaca free
-            // tier allows 1 concurrent WS connection and a stale agentd
-            // or prior run may hold it (HTTP 406 "connection limit
+            // tier allows 1 concurrent WS connection and a prior run may hold it (HTTP 406 "connection limit
             // exceeded"), and other transient transport errors occur
             // during Alpaca incidents. Retry any error up to 3 times
             // with 5s / 10s backoff before failing the launch.
@@ -5328,7 +5087,7 @@ async fn build_live_executor(
                                 wait_secs = wait.as_secs(),
                                 error = %last_err,
                                 "Alpaca WS subscribe failed — retrying after backoff. \
-                                 For HTTP 406: kill stale xvision-agentd processes or \
+                                 For HTTP 406: close any other market-data subscriptions or \
                                  wait for the stale connection to time out."
                             );
                             tokio::time::sleep(wait).await;
@@ -5420,25 +5179,22 @@ async fn build_live_executor(
             };
             crate::eval::executor::LiveStream::new_poll_only(warmup, poll)
         } else {
-            // HL-native venues (degen_arena, hyperliquid): Hyperliquid-native candles
-            // via HlBarFetcher, poll-only (no Alpaca websocket). Warmup is fetched up
-            // front from the same source so decision history and live bars share one
-            // price basis. Both venues use the same HL bar API; the network is resolved
-            // from whichever credential is active.
-            let active_network = if venue == LiveVenue::Hyperliquid {
-                hl_network.as_deref()
+            // Poll and warm up from the same venue and network as the broker.
+            let fetcher = if let Some(fetcher) = &aster_fetcher {
+                fetcher.clone()
             } else {
-                degen_network.as_deref()
+                let network = if venue == LiveVenue::Hyperliquid {
+                    hl_network.as_deref()
+                } else {
+                    degen_network.as_deref()
+                };
+                let base = if network.is_some_and(|n| n.to_ascii_lowercase().contains("testnet")) {
+                    xvision_data::hl_bars::HL_TESTNET_INFO
+                } else {
+                    xvision_data::hl_bars::HL_MAINNET_INFO
+                };
+                xvision_data::hl_bars::production_hl_fetcher(base)
             };
-            let is_testnet = active_network
-                .map(|n| n.to_ascii_lowercase().contains("testnet"))
-                .unwrap_or(false);
-            let hl_base = if is_testnet {
-                xvision_data::hl_bars::HL_TESTNET_INFO
-            } else {
-                xvision_data::hl_bars::HL_MAINNET_INFO
-            };
-            let fetcher = xvision_data::hl_bars::production_hl_fetcher(hl_base);
             let warmup = if warmup_bars == 0 {
                 Vec::new()
             } else {
@@ -5448,7 +5204,7 @@ async fn build_live_executor(
                 let bars = fetcher
                     .fetch_window(&asset, granularity, start, end)
                     .await
-                    .map_err(|e| ApiError::Validation(format!("hl warmup for {asset}: {e}")))?;
+                    .map_err(|e| ApiError::Validation(format!("{venue:?} warmup for {asset}: {e}")))?;
                 let mut ohlcv = market_bars_to_ohlcv(bars);
                 if ohlcv.len() > warmup_bars as usize {
                     ohlcv = ohlcv.split_off(ohlcv.len() - warmup_bars as usize);
@@ -5458,14 +5214,14 @@ async fn build_live_executor(
                     tracing::warn!(
                         target: "xvision_engine::live_source",
                         asset, granularity = %granularity, requested = warmup_bars,
-                        "HL warmup: fetcher returned 0 bars. \
+                        "{venue:?} warmup: fetcher returned 0 bars. \
                          Agent starts cold — indicators have no history until live bars accumulate.",
                     );
                 } else if got < warmup_bars / 2 {
                     tracing::warn!(
                         target: "xvision_engine::live_source",
                         asset, granularity = %granularity, got, requested = warmup_bars,
-                        "HL warmup: only {got}/{warmup_bars} bars loaded",
+                        "{venue:?} warmup: only {got}/{warmup_bars} bars loaded",
                     );
                 }
                 ohlcv
@@ -5480,7 +5236,7 @@ async fn build_live_executor(
         .map_err(|e| ApiError::Validation(format!("build Live executor: {e}")))?
         .with_event_bus(ctx.event_bus.clone())
         .with_provider_catalogs(provider_catalogs)
-        .with_cline_runtime(agent_runtime, cline_ctx);
+        .with_native_runtime(agent_runtime, native_ctx);
     if let Some(recorder) = ctx.memory_recorder.clone() {
         live = live.with_memory_recorder(recorder);
     }
@@ -5612,7 +5368,7 @@ async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run
     let (dispatch, findings_model) =
         build_eval_dispatch(ctx, &strategy, &agent_slots, req.provider_override.as_ref()).await?;
     // Resolve signal-tool config once; pass to both build_tool_registry and
-    // spawn_cline_ctx (via the registry) so xvn.toml is parsed only once per
+    // build_native_ctx (via the registry) so xvn.toml is parsed only once per
     // run start (xvision-im2r.6).
     let sig_cfg = resolve_signal_tool_config(ctx);
     let tools = Arc::new(build_tool_registry(ctx, &sig_cfg));
@@ -5655,30 +5411,22 @@ async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run
             .with_catalogs(obs_catalogs.clone())
     });
 
-    // Stage 1 (Cline runtime unification, Task 6): same resolution as
-    // `run_inner`. When `Cline` is selected, spawn the sidecar + ctx.
-    // §2-B note: this async/background entry point does NOT mint a
-    // recording — it passes `None` so the spawn binds no sink and the path
-    // is unchanged. Eval-side recording is wired through the synchronous
-    // `run_inner` path whose finalizer can close the recording out
-    // (complete/corrupt). Extending recording to this path needs a finalize
-    // hook inside the spawned task (future work).
-    // WU-6: runtime is always Cline.
-    let (agent_runtime, agent_runtime_reason) = resolve_agent_runtime(ctx).await;
-    let cline_ctx = {
+    // Background runs use the same native provider and tool policy.
+    let agent_runtime = AgentRuntime::Native;
+    let native_ctx = {
         let provider_name = select_eval_provider(ctx, &strategy, &agent_slots).await?;
         let cfg_path = runtime_config_path(ctx);
         let entry = crate::api::settings::providers::resolve_provider(ctx, &cfg_path, &provider_name, None)
             .await
             .map_err(|u| {
                 ApiError::Validation(format!(
-                    "agent_runtime = cline: provider `{}` is not launchable (reason={}): {}",
+                    "native runtime: provider `{}` is not launchable (reason={}): {}",
                     u.provider,
                     u.reason.as_str(),
                     u.hint
                 ))
             })?;
-        let (cctx, _no_recording) = spawn_cline_ctx(ctx, entry, tools.clone(), None, None, req.mode).await?;
+        let cctx = build_native_ctx(ctx, entry, tools.clone(), None, None, req.mode).await?;
         Some(cctx)
     };
 
@@ -5694,7 +5442,7 @@ async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run
                 provider_catalogs.clone(),
                 req.limits.as_ref(),
                 agent_runtime,
-                cline_ctx,
+                native_ctx,
             )
             .await?
         }
@@ -5709,7 +5457,7 @@ async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run
                 provider_catalogs.clone(),
                 req.limits.as_ref(),
                 agent_runtime,
-                cline_ctx,
+                native_ctx,
                 None,
             )
             .await?
@@ -5738,7 +5486,7 @@ async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run
     // skip_preflight. Best-effort: a failed note write does NOT abort the run.
     write_preflight_supervisor_notes(&store, &run.id, &provider_names, req.skip_preflight).await;
     record_provider_override_note(&store, &run.id, req.provider_override.as_ref()).await;
-    record_agent_runtime_note(&store, &run.id, agent_runtime, agent_runtime_reason).await;
+    record_agent_runtime_note(&store, &run.id, agent_runtime, "in-process rust-genai").await;
 
     if let Some(em) = obs_emitter.as_ref() {
         let objective = format!(
@@ -6562,37 +6310,25 @@ pub async fn attach_run_to_batch(ctx: &ApiContext, run_id: &str, batch_id: &str)
         .map_err(|e| ApiError::Internal(format!("attach_run_to_batch: {e}")))
 }
 
-/// Public wrapper that spawns ONE [`crate::agent::dispatch_capability::ClineDispatchCtx`]
-/// without trajectory recording, for use by the optimizer cycle.
-///
-/// Since WU-6 retired `LlmDispatch`, the sidecar is mandatory — this function
-/// always attempts to spawn. If `XVN_AGENTD_BIN` is unset or the provider is
-/// not launchable it returns a clear `ApiError::Validation` so the caller can
-/// surface an actionable message rather than silently falling back.
-///
-/// The return type is `Option<ClineDispatchCtx>` for call-site compatibility;
-/// it is always `Some` on success (never `None`).
-pub async fn spawn_optimizer_cline_ctx(
+/// Build the native trader context for optimizer evaluations without recording.
+pub async fn build_optimizer_native_ctx(
     ctx: &ApiContext,
     provider_name: &str,
     tools: Arc<ToolRegistry>,
     run_mode: crate::eval::run::RunMode,
-) -> ApiResult<Option<crate::agent::dispatch_capability::ClineDispatchCtx>> {
+) -> ApiResult<NativeDispatchCtx> {
     let cfg_path = runtime_config_path(ctx);
     let entry = crate::api::settings::providers::resolve_provider(ctx, &cfg_path, provider_name, None)
         .await
         .map_err(|u| {
             ApiError::Validation(format!(
-                "optimizer sidecar (Cline) is required since WU-6: \
-                 provider `{}` not launchable (reason={}): {} \
-                 — ensure XVN_AGENTD_BIN is set and the provider is configured",
+                "optimizer provider `{}` not launchable (reason={}): {}",
                 u.provider,
                 u.reason.as_str(),
                 u.hint
             ))
         })?;
-    let (cctx, _no_recording) = spawn_cline_ctx(ctx, entry, tools, None, None, run_mode).await?;
-    Ok(Some(cctx))
+    build_native_ctx(ctx, entry, tools, None, None, run_mode).await
 }
 
 mod tests {
@@ -6817,6 +6553,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn aster_mainnet_requires_explicit_opt_in() {
+        let _env = EnvVarGuard::clear("ASTER_ALLOW_MAINNET");
+        let resolve = |network| resolve_live_venue("aster", None, None, None, network);
+        assert_eq!(resolve(Some("testnet")).unwrap(), LiveVenue::Aster);
+        for net in [None, Some("mainnet")] {
+            assert!(resolve(net)
+                .unwrap_err()
+                .to_string()
+                .contains("ASTER_ALLOW_MAINNET=1"));
+        }
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("ASTER_ALLOW_MAINNET", "1")
+        };
+        assert_eq!(resolve(None).unwrap(), LiveVenue::Aster);
+        assert_eq!(resolve(Some("mainnet")).unwrap(), LiveVenue::Aster);
+        assert!(resolve(Some("not-testnet")).is_err());
+    }
+
     // --- resolve_live_venue: hyperliquid (WU-6.1, 2026-06-14) -----------------
 
     #[test]
@@ -6904,68 +6660,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    // --- U13: agentd registry / cancel-degrades (2026-06-11) ----------------
-
-    /// An unregistered run signals `NoProcess` — cancel degrades gracefully,
-    /// never erroring on missing sidecar bookkeeping.
-    #[test]
-    fn test_signal_agentd_unknown_run_degrades() {
-        let outcome = signal_agentd_for_run("u13-no-such-run-xyz");
-        assert_eq!(outcome, CancelOutcome::NoProcess);
-    }
-
-    /// A registered handle with a pid reports `Signaled`; a second signal for
-    /// the same run reports `NoProcess` (the handle was consumed/removed).
-    #[test]
-    fn test_signal_agentd_registered_is_signaled_once() {
-        let run_id = "u13-registered-run-abc";
-        register_agentd(
-            run_id,
-            AgentdHandle {
-                // Use the current process pid as a guaranteed-live target, but
-                // SIGTERM is sent via `kill -TERM` only inside signal_*; here we
-                // assert the registry/outcome bookkeeping, not the actual kill.
-                pid: Some(std::process::id()),
-                socket_path: std::path::PathBuf::from("/tmp/agentd-test.sock"),
-            },
-        );
-        // NOTE: this WOULD send SIGTERM to ourselves if pid is Some. To keep the
-        // test from terminating the test runner, deregister and assert the
-        // bookkeeping path via a None-pid handle instead.
-        deregister_agentd(run_id);
-
-        register_agentd(
-            run_id,
-            AgentdHandle {
-                pid: None,
-                socket_path: std::path::PathBuf::from("/tmp/agentd-test.sock"),
-            },
-        );
-        let outcome = signal_agentd_for_run(run_id);
-        assert_eq!(
-            outcome,
-            CancelOutcome::Unknown,
-            "registered handle with no pid → Unknown (degrade with a warning)"
-        );
-        // Handle consumed; a second signal sees nothing.
-        assert_eq!(signal_agentd_for_run(run_id), CancelOutcome::NoProcess);
-    }
-
-    /// deregister removes a handle so a later signal degrades to NoProcess.
-    #[test]
-    fn test_deregister_agentd_removes_handle() {
-        let run_id = "u13-dereg-run";
-        register_agentd(
-            run_id,
-            AgentdHandle {
-                pid: None,
-                socket_path: std::path::PathBuf::from("/tmp/x.sock"),
-            },
-        );
-        deregister_agentd(run_id);
-        assert_eq!(signal_agentd_for_run(run_id), CancelOutcome::NoProcess);
     }
 
     // --- agent_runtime (WU-6: always Cline) ------------------------------------
@@ -7292,7 +6986,7 @@ mod tests {
             granularity,
             scenario.time_window.start,
             scenario.time_window.end,
-            "alpaca-historical-v1",
+            scenario.data_source.historical_tag(),
         );
 
         // Resolve BTC first so the pre-fix code caches BTC under the scenario key.
@@ -7341,30 +7035,17 @@ mod tests {
         assert!(!from_db);
     }
 
-    // --- spawn_optimizer_cline_ctx (optimizer parity, WU-6) -------------------
-
-    /// Since WU-6 retired LlmDispatch, spawn_optimizer_cline_ctx always
-    /// attempts to spawn the sidecar. Without XVN_AGENTD_BIN set and no
-    /// configured provider, it must return a hard error (not Ok(None)).
     #[tokio::test]
-    async fn optimizer_cline_ctx_errors_without_sidecar() {
+    async fn optimizer_native_ctx_rejects_unknown_provider() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::api::ApiContext::open(dir.path(), crate::api::Actor::Cli { user: "test".into() })
             .await
             .unwrap();
-
-        // Ensure XVN_AGENTD_BIN is NOT set so the sidecar is unavailable.
-        // Without a configured provider, the wrapper must return an error.
-        std::env::remove_var("XVN_AGENTD_BIN");
-
         let tools = Arc::new(crate::tools::ToolRegistry::empty());
-        let result =
-            spawn_optimizer_cline_ctx(&ctx, "anthropic", tools, crate::eval::run::RunMode::Backtest).await;
-        // ClineDispatchCtx has no Debug, so report only the Ok/Err shape.
-        assert!(
-            result.is_err(),
-            "expected Err (sidecar mandatory since WU-6), but got Ok(..)"
-        );
+        assert!(matches!(
+            build_optimizer_native_ctx(&ctx, "unknown", tools, RunMode::Backtest).await,
+            Err(ApiError::Validation(_))
+        ));
     }
 
     #[tokio::test]
@@ -7385,6 +7066,7 @@ mod tests {
             }],
             close_policies: vec![ClosePolicy::TimeExit { bars: 10 }],
             entry_session_utc: None,
+            veto_slot: None,
         });
 
         let (dispatch, findings_model) = build_eval_dispatch(&ctx, &strategy, &[], None).await.unwrap();
@@ -7698,7 +7380,7 @@ mod tool_registry_dispatch_tests {
         assert!(format!("{err}").contains("JSON object"), "got: {err}");
     }
 
-    use xvision_agent_client::ToolDispatch as _;
+    use crate::agent::execute::NativeToolExecutor as _;
 
     // -----------------------------------------------------------------------
     // Task 5.2 — D8 per-run credit budget tests
@@ -7904,7 +7586,7 @@ mod tool_registry_dispatch_tests {
     #[tokio::test]
     async fn replay_serves_cache_without_invoking_tool() {
         use super::{canonical_input_hash, ToolHttpCacheHandle, ToolRegistryDispatch};
-        use xvision_agent_client::ToolDispatch as _;
+        use crate::agent::execute::NativeToolExecutor as _;
 
         let tmp = tempfile::TempDir::new().unwrap();
         let store = make_test_store(&tmp).await;
@@ -8064,7 +7746,8 @@ mod check_venue_label_network_tests {
     use super::{check_venue_label_network, LiveVenue};
     use crate::safety::VenueLabel;
 
-    const NETWORK_DERIVED: [LiveVenue; 4] = [
+    const NETWORK_DERIVED: [LiveVenue; 5] = [
+        LiveVenue::Aster,
         LiveVenue::ByrealLive,
         LiveVenue::ByrealSpot,
         LiveVenue::Hyperliquid,
@@ -8323,7 +8006,7 @@ mod broker_label_for_tests {
     // --- resolve_signal_tool_config (xvision-im2r.6) -------------------------
 
     /// Verify `resolve_signal_tool_config` returns the enabled entries and that
-    /// the resolved config is stored in the registry so `spawn_cline_ctx` reads
+    /// the resolved config is stored in the registry so `build_native_ctx` reads
     /// from it rather than parsing `xvn.toml` a second time.
     #[tokio::test]
     async fn signal_tool_config_resolved_once_and_stored_in_registry() {
@@ -8374,7 +8057,7 @@ budget_credits_per_run = 5
         assert_eq!(e.base_url, "https://api.elfa.ai");
         assert!(sig_cfg.elfa_budget_arc().is_some());
 
-        // The registry stores a clone of the SAME resolved config — spawn_cline_ctx
+        // The registry stores a clone of the SAME resolved config — build_native_ctx
         // reads from here instead of re-parsing xvn.toml.
         let registry = super::build_tool_registry(&ctx, &sig_cfg);
         let stored = registry

@@ -59,6 +59,7 @@ tempfile = "3"
 libc = "0.2"
 
 [dev-dependencies]
+wiremock = "0.6"
 tokio    = { workspace = true, features = ["rt", "macros"] }
 
 [features]

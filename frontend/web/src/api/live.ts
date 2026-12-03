@@ -24,12 +24,12 @@ export interface VenuePosition {
 
 export interface VenueAccount {
   connected: boolean;
-  /** Always `"orderly"` in the current live scope. */
   venue: string;
   /** `"testnet"` or `"mainnet"`; absent when disconnected. */
   network?: string | null;
   account_id?: string | null;
   equity_usd?: number | null;
+  available_margin_usd?: number | null;
   usdc_holding?: number | null;
   unrealized_pnl?: number | null;
   positions: VenuePosition[];

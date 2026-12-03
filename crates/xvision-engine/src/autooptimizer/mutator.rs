@@ -338,18 +338,53 @@ pub fn strategy_diff(a: &Strategy, b: &Strategy) -> StrategyDiff {
     }
 
     // ── Params ─────────────────────────────────────────────────────────────
-    // No free-form mechanical-params blob to diff any more. Scalar tuning now
-    // flows exclusively through the surfaces the executor reads (risk.* and
-    // mechanistic.* keys), which the LLM experiment writer proposes directly as
-    // ParamChange entries; strategy_diff produces no scalar param edits.
-    let params: Vec<ParamChange> = Vec::new();
+    let mut params: Vec<ParamChange> = Vec::new();
+    let risk_a = serde_json::to_value(&a.risk).unwrap_or(serde_json::Value::Null);
+    let risk_b = serde_json::to_value(&b.risk).unwrap_or(serde_json::Value::Null);
+    for field in RISK_PARAM_FIELDS {
+        if PROTECTED_ENGINE_PARAMS.contains(field) {
+            continue;
+        }
+        let va = risk_a.get(*field).cloned().unwrap_or(serde_json::Value::Null);
+        let vb = risk_b.get(*field).cloned().unwrap_or(serde_json::Value::Null);
+        if va != vb {
+            params.push(ParamChange {
+                key: format!("risk.{field}"),
+                before: va,
+                after: vb,
+            });
+        }
+    }
+    if let (Some(mc_a), Some(mc_b)) = (&a.mechanistic_config, &b.mechanistic_config) {
+        let paths_a: std::collections::HashMap<String, serde_json::Value> =
+            mechanistic_tunable_paths(mc_a).into_iter().collect();
+        for (path, val_b) in mechanistic_tunable_paths(mc_b) {
+            if let Some(val_a) = paths_a.get(&path) {
+                if *val_a != val_b {
+                    params.push(ParamChange {
+                        key: path,
+                        before: val_a.clone(),
+                        after: val_b,
+                    });
+                }
+            }
+        }
+    }
 
     // ── Tools ──────────────────────────────────────────────────────────────
-    // Tools are agent-level, not strategy-level; always empty here.
-    let tools = ToolDiff {
-        added: Vec::new(),
-        removed: Vec::new(),
-    };
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for t in &b.manifest.required_tools {
+        if !a.manifest.required_tools.contains(t) {
+            added.push(t.clone());
+        }
+    }
+    for t in &a.manifest.required_tools {
+        if !b.manifest.required_tools.contains(t) {
+            removed.push(t.clone());
+        }
+    }
+    let tools = ToolDiff { added, removed };
 
     // ── Filter ─────────────────────────────────────────────────────────────
     let mut filter: Vec<FilterEdit> = Vec::new();
@@ -437,22 +472,59 @@ pub const RISK_PARAM_FIELDS: &[&str] = &[
 /// Engine-level risk parameters that the optimizer MUST NOT mutate. These are
 /// safety limits, not strategy logic — changing them shifts the risk profile
 /// without improving decision quality. The mutator is prevented from proposing
-/// changes to these via `tunable_param_keys()` filtering; the DSPy flywheel's
-/// `lock_protected_tokens()` provides a second layer of defense.
-///
-/// These values are NEVER tunable — they are engine-level safety limits.
-/// The optimizer should only tune decision logic, conviction thresholds,
-/// signal interpretation, and action selection heuristics.
-pub const PROTECTED_ENGINE_PARAMS: &[&str] =
-    &["max_leverage", "stop_loss_atr_multiple", "daily_loss_kill_pct"];
+/// changes to these via `tunable_param_keys()` and `risk_field_for_key()`
+/// filtering; the DSPy flywheel's `lock_protected_tokens()` provides a second
+/// layer of defense.
+pub const PROTECTED_ENGINE_PARAMS: &[&str] = &["max_leverage", "daily_loss_kill_pct"];
 
-/// If `key` addresses a tunable `risk` field — either `risk.<field>` or a bare
-/// `<field>` naming a known risk knob — return the field name; otherwise `None`.
+/// If `key` addresses a tunable (non-protected) `risk` field — either `risk.<field>`
+/// or a bare `<field>` naming a known risk knob — return the field name; otherwise `None`.
 pub fn risk_field_for_key(_base: &Strategy, key: &str) -> Option<String> {
-    if let Some(field) = key.strip_prefix("risk.") {
-        return RISK_PARAM_FIELDS.contains(&field).then(|| field.to_string());
+    let field = key.strip_prefix("risk.").unwrap_or(key);
+    (RISK_PARAM_FIELDS.contains(&field) && !PROTECTED_ENGINE_PARAMS.contains(&field))
+        .then(|| field.to_string())
+}
+
+/// Return all tunable param keys paired with their current live JSON values.
+pub fn tunable_param_values(base: &Strategy) -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    let risk_json = serde_json::to_value(&base.risk).unwrap_or(serde_json::Value::Null);
+    for f in RISK_PARAM_FIELDS {
+        if PROTECTED_ENGINE_PARAMS.contains(f) {
+            continue;
+        }
+        let val = risk_json.get(*f).cloned().unwrap_or(serde_json::Value::Null);
+        out.push((format!("risk.{f}"), val));
     }
-    RISK_PARAM_FIELDS.contains(&key).then(|| key.to_string())
+    if let Some(mc) = &base.mechanistic_config {
+        out.extend(mechanistic_tunable_paths(mc));
+    }
+    out
+}
+
+/// Read the current value of a tunable risk or mechanistic param key.
+pub fn get_param_value(base: &Strategy, key: &str) -> Option<serde_json::Value> {
+    if let Some(field) = risk_field_for_key(base, key) {
+        let risk_json = serde_json::to_value(&base.risk).ok()?;
+        return risk_json.get(&field).cloned();
+    }
+    if key.starts_with("mechanistic.") {
+        let mc = base.mechanistic_config.as_ref()?;
+        return mechanistic_tunable_paths(mc)
+            .into_iter()
+            .find(|(path, _)| path == key)
+            .map(|(_, val)| val);
+    }
+    None
+}
+
+/// Read the current value of a tunable filter path.
+pub fn get_filter_value(filter: &Filter, path: &str) -> Option<serde_json::Value> {
+    let normalized = path.strip_prefix("filter.").unwrap_or(path);
+    filter_tunable_paths(filter)
+        .into_iter()
+        .find(|(p, _)| p == normalized)
+        .map(|(_, val)| val)
 }
 
 /// The param keys an experiment may target on `base`: `risk.<field>` for each
@@ -503,76 +575,94 @@ pub fn tunable_param_keys(base: &Strategy) -> Vec<String> {
 ///   `conditions.<i>.op.within_pct` — WithinPct(pct) parameter
 ///   `cooldown_bars` — Filter::cooldown_bars
 ///   `max_wakeups_per_day` — Filter::max_wakeups_per_day (null when None)
+fn collect_condition_paths(
+    cond: &xvision_filters::Condition,
+    prefix: &str,
+    paths: &mut Vec<(String, serde_json::Value)>,
+) {
+    match &cond.lhs {
+        Operand::Numeric(v) => {
+            paths.push((format!("{prefix}.lhs.numeric"), serde_json::json!(v)));
+        }
+        Operand::Range(lo, hi) => {
+            paths.push((format!("{prefix}.lhs.range.lo"), serde_json::json!(lo)));
+            paths.push((format!("{prefix}.lhs.range.hi"), serde_json::json!(hi)));
+        }
+        Operand::Indicator(_) => {}
+    }
+    match &cond.rhs {
+        Operand::Numeric(v) => {
+            paths.push((format!("{prefix}.rhs.numeric"), serde_json::json!(v)));
+        }
+        Operand::Range(lo, hi) => {
+            paths.push((format!("{prefix}.rhs.range.lo"), serde_json::json!(lo)));
+            paths.push((format!("{prefix}.rhs.range.hi"), serde_json::json!(hi)));
+        }
+        Operand::Indicator(_) => {}
+    }
+    match cond.op {
+        Operator::AboveFor(n) => {
+            paths.push((format!("{prefix}.op.above_for"), serde_json::json!(n)));
+        }
+        Operator::BelowFor(n) => {
+            paths.push((format!("{prefix}.op.below_for"), serde_json::json!(n)));
+        }
+        Operator::CrossedAbove(n) => {
+            paths.push((format!("{prefix}.op.crossed_above"), serde_json::json!(n)));
+        }
+        Operator::CrossedBelow(n) => {
+            paths.push((format!("{prefix}.op.crossed_below"), serde_json::json!(n)));
+        }
+        Operator::SlopeGt(n) => {
+            paths.push((format!("{prefix}.op.slope_gt"), serde_json::json!(n)));
+        }
+        Operator::SlopeLt(n) => {
+            paths.push((format!("{prefix}.op.slope_lt"), serde_json::json!(n)));
+        }
+        Operator::ZscoreGt(n) => {
+            paths.push((format!("{prefix}.op.zscore_gt"), serde_json::json!(n)));
+        }
+        Operator::ZscoreLt(n) => {
+            paths.push((format!("{prefix}.op.zscore_lt"), serde_json::json!(n)));
+        }
+        Operator::WithinPct(pct) => {
+            paths.push((format!("{prefix}.op.within_pct"), serde_json::json!(pct)));
+        }
+        Operator::Gt
+        | Operator::Lt
+        | Operator::Gte
+        | Operator::Lte
+        | Operator::Eq
+        | Operator::CrossesAbove
+        | Operator::CrossesBelow
+        | Operator::Between => {}
+    }
+}
+
+fn collect_condition_item_paths(
+    item: &xvision_filters::ConditionItem,
+    prefix: &str,
+    paths: &mut Vec<(String, serde_json::Value)>,
+) {
+    match item {
+        xvision_filters::ConditionItem::Leaf(cond) => {
+            collect_condition_paths(cond, prefix, paths);
+        }
+        xvision_filters::ConditionItem::Group(group) => {
+            for (j, child) in group.conditions().iter().enumerate() {
+                let child_prefix = format!("{prefix}.group.{j}");
+                collect_condition_paths(child, &child_prefix, paths);
+            }
+        }
+    }
+}
+
 pub fn filter_tunable_paths(filter: &Filter) -> Vec<(String, serde_json::Value)> {
     let mut paths: Vec<(String, serde_json::Value)> = Vec::new();
 
     for (i, item) in filter.conditions.items().iter().enumerate() {
-        let cond = match item {
-            xvision_filters::ConditionItem::Leaf(c) => c,
-            xvision_filters::ConditionItem::Group(_) => continue, // groups are not individually tunable
-        };
         let prefix = format!("conditions.{i}");
-        // LHS
-        match &cond.lhs {
-            Operand::Numeric(v) => {
-                paths.push((format!("{prefix}.lhs.numeric"), serde_json::json!(v)));
-            }
-            Operand::Range(lo, hi) => {
-                paths.push((format!("{prefix}.lhs.range.lo"), serde_json::json!(lo)));
-                paths.push((format!("{prefix}.lhs.range.hi"), serde_json::json!(hi)));
-            }
-            Operand::Indicator(_) => {}
-        }
-        // RHS
-        match &cond.rhs {
-            Operand::Numeric(v) => {
-                paths.push((format!("{prefix}.rhs.numeric"), serde_json::json!(v)));
-            }
-            Operand::Range(lo, hi) => {
-                paths.push((format!("{prefix}.rhs.range.lo"), serde_json::json!(lo)));
-                paths.push((format!("{prefix}.rhs.range.hi"), serde_json::json!(hi)));
-            }
-            Operand::Indicator(_) => {}
-        }
-        // Parameterized operators
-        match cond.op {
-            Operator::AboveFor(n) => {
-                paths.push((format!("{prefix}.op.above_for"), serde_json::json!(n)));
-            }
-            Operator::BelowFor(n) => {
-                paths.push((format!("{prefix}.op.below_for"), serde_json::json!(n)));
-            }
-            Operator::CrossedAbove(n) => {
-                paths.push((format!("{prefix}.op.crossed_above"), serde_json::json!(n)));
-            }
-            Operator::CrossedBelow(n) => {
-                paths.push((format!("{prefix}.op.crossed_below"), serde_json::json!(n)));
-            }
-            Operator::SlopeGt(n) => {
-                paths.push((format!("{prefix}.op.slope_gt"), serde_json::json!(n)));
-            }
-            Operator::SlopeLt(n) => {
-                paths.push((format!("{prefix}.op.slope_lt"), serde_json::json!(n)));
-            }
-            Operator::ZscoreGt(n) => {
-                paths.push((format!("{prefix}.op.zscore_gt"), serde_json::json!(n)));
-            }
-            Operator::ZscoreLt(n) => {
-                paths.push((format!("{prefix}.op.zscore_lt"), serde_json::json!(n)));
-            }
-            Operator::WithinPct(pct) => {
-                paths.push((format!("{prefix}.op.within_pct"), serde_json::json!(pct)));
-            }
-            // Non-parameterized operators — no tunable value
-            Operator::Gt
-            | Operator::Lt
-            | Operator::Gte
-            | Operator::Lte
-            | Operator::Eq
-            | Operator::CrossesAbove
-            | Operator::CrossesBelow
-            | Operator::Between => {}
-        }
+        collect_condition_item_paths(item, &prefix, &mut paths);
     }
 
     // Scalar filter-level fields
@@ -611,9 +701,107 @@ fn value_as_u32(value: &serde_json::Value) -> Option<u32> {
 ///
 /// The path scheme mirrors `filter_tunable_paths` exactly — every path that
 /// function emits must resolve here, and nothing else must.
+fn set_condition_item_value(
+    item: &mut xvision_filters::ConditionItem,
+    rest: &str,
+    value: &serde_json::Value,
+) -> bool {
+    if let Some(after_group) = rest.strip_prefix("group.") {
+        let parts: Vec<&str> = after_group.splitn(2, '.').collect();
+        if parts.len() != 2 {
+            return false;
+        }
+        let Ok(child_idx) = parts[0].parse::<usize>() else {
+            return false;
+        };
+        let xvision_filters::ConditionItem::Group(group) = item else {
+            return false;
+        };
+        let Some(cond) = group.conditions_mut().get_mut(child_idx) else {
+            return false;
+        };
+        return set_condition_leaf_value(cond, parts[1], value);
+    }
+
+    let xvision_filters::ConditionItem::Leaf(cond) = item else {
+        return false;
+    };
+    set_condition_leaf_value(cond, rest, value)
+}
+
+fn set_condition_leaf_value(
+    cond: &mut xvision_filters::Condition,
+    rest: &str,
+    value: &serde_json::Value,
+) -> bool {
+
+    match rest {
+        "lhs.numeric" => {
+            if let Some(v) = value.as_f64() {
+                cond.lhs = Operand::Numeric(v);
+                return true;
+            }
+            false
+        }
+        "rhs.numeric" => {
+            if let Some(v) = value.as_f64() {
+                cond.rhs = Operand::Numeric(v);
+                return true;
+            }
+            false
+        }
+        "lhs.range.lo" => {
+            if let Some(new_lo) = value.as_f64() {
+                if let Operand::Range(lo, _) = &mut cond.lhs {
+                    *lo = new_lo;
+                    return true;
+                }
+            }
+            false
+        }
+        "lhs.range.hi" => {
+            if let Some(new_hi) = value.as_f64() {
+                if let Operand::Range(_, hi) = &mut cond.lhs {
+                    *hi = new_hi;
+                    return true;
+                }
+            }
+            false
+        }
+        "rhs.range.lo" => {
+            if let Some(new_lo) = value.as_f64() {
+                if let Operand::Range(lo, _) = &mut cond.rhs {
+                    *lo = new_lo;
+                    return true;
+                }
+            }
+            false
+        }
+        "rhs.range.hi" => {
+            if let Some(new_hi) = value.as_f64() {
+                if let Operand::Range(_, hi) = &mut cond.rhs {
+                    *hi = new_hi;
+                    return true;
+                }
+            }
+            false
+        }
+        "op.above_for" => value_as_u32(value).map(|n| cond.op = Operator::AboveFor(n)).is_some(),
+        "op.below_for" => value_as_u32(value).map(|n| cond.op = Operator::BelowFor(n)).is_some(),
+        "op.crossed_above" => value_as_u32(value).map(|n| cond.op = Operator::CrossedAbove(n)).is_some(),
+        "op.crossed_below" => value_as_u32(value).map(|n| cond.op = Operator::CrossedBelow(n)).is_some(),
+        "op.slope_gt" => value_as_u32(value).map(|n| cond.op = Operator::SlopeGt(n)).is_some(),
+        "op.slope_lt" => value_as_u32(value).map(|n| cond.op = Operator::SlopeLt(n)).is_some(),
+        "op.zscore_gt" => value_as_u32(value).map(|n| cond.op = Operator::ZscoreGt(n)).is_some(),
+        "op.zscore_lt" => value_as_u32(value).map(|n| cond.op = Operator::ZscoreLt(n)).is_some(),
+        "op.within_pct" => value.as_f64().map(|pct| cond.op = Operator::WithinPct(pct)).is_some(),
+        _ => false,
+    }
+}
+
 pub fn set_filter_value(filter: &mut Filter, path: &str, value: &serde_json::Value) -> bool {
+    let path = path.strip_prefix("filter.").unwrap_or(path);
     if path == "cooldown_bars" {
-        // Accept both integer and float JSON numbers (LLM may emit 4.0).
         if let Some(n) = value_as_u32(value) {
             filter.cooldown_bars = n;
             return true;
@@ -638,131 +826,10 @@ pub fn set_filter_value(filter: &mut Filter, path: &str, value: &serde_json::Val
         let Ok(idx) = parts[1].parse::<usize>() else {
             return false;
         };
-        let rest = parts[2];
         let Some(item) = filter.conditions.items_mut().get_mut(idx) else {
             return false;
         };
-        let cond = match item {
-            xvision_filters::ConditionItem::Leaf(c) => c,
-            xvision_filters::ConditionItem::Group(_) => return false,
-        };
-
-        match rest {
-            "lhs.numeric" => {
-                if let Some(v) = value.as_f64() {
-                    cond.lhs = Operand::Numeric(v);
-                    return true;
-                }
-                return false;
-            }
-            "rhs.numeric" => {
-                if let Some(v) = value.as_f64() {
-                    cond.rhs = Operand::Numeric(v);
-                    return true;
-                }
-                return false;
-            }
-            "lhs.range.lo" => {
-                if let Some(new_lo) = value.as_f64() {
-                    if let Operand::Range(lo, _) = &mut cond.lhs {
-                        *lo = new_lo;
-                        return true;
-                    }
-                }
-                return false;
-            }
-            "lhs.range.hi" => {
-                if let Some(new_hi) = value.as_f64() {
-                    if let Operand::Range(_, hi) = &mut cond.lhs {
-                        *hi = new_hi;
-                        return true;
-                    }
-                }
-                return false;
-            }
-            "rhs.range.lo" => {
-                if let Some(new_lo) = value.as_f64() {
-                    if let Operand::Range(lo, _) = &mut cond.rhs {
-                        *lo = new_lo;
-                        return true;
-                    }
-                }
-                return false;
-            }
-            "rhs.range.hi" => {
-                if let Some(new_hi) = value.as_f64() {
-                    if let Operand::Range(_, hi) = &mut cond.rhs {
-                        *hi = new_hi;
-                        return true;
-                    }
-                }
-                return false;
-            }
-            "op.above_for" => {
-                if let Some(n) = value_as_u32(value) {
-                    cond.op = Operator::AboveFor(n);
-                    return true;
-                }
-                return false;
-            }
-            "op.below_for" => {
-                if let Some(n) = value_as_u32(value) {
-                    cond.op = Operator::BelowFor(n);
-                    return true;
-                }
-                return false;
-            }
-            "op.crossed_above" => {
-                if let Some(n) = value_as_u32(value) {
-                    cond.op = Operator::CrossedAbove(n);
-                    return true;
-                }
-                return false;
-            }
-            "op.crossed_below" => {
-                if let Some(n) = value_as_u32(value) {
-                    cond.op = Operator::CrossedBelow(n);
-                    return true;
-                }
-                return false;
-            }
-            "op.slope_gt" => {
-                if let Some(n) = value_as_u32(value) {
-                    cond.op = Operator::SlopeGt(n);
-                    return true;
-                }
-                return false;
-            }
-            "op.slope_lt" => {
-                if let Some(n) = value_as_u32(value) {
-                    cond.op = Operator::SlopeLt(n);
-                    return true;
-                }
-                return false;
-            }
-            "op.zscore_gt" => {
-                if let Some(n) = value_as_u32(value) {
-                    cond.op = Operator::ZscoreGt(n);
-                    return true;
-                }
-                return false;
-            }
-            "op.zscore_lt" => {
-                if let Some(n) = value_as_u32(value) {
-                    cond.op = Operator::ZscoreLt(n);
-                    return true;
-                }
-                return false;
-            }
-            "op.within_pct" => {
-                if let Some(pct) = value.as_f64() {
-                    cond.op = Operator::WithinPct(pct);
-                    return true;
-                }
-                return false;
-            }
-            _ => return false,
-        }
+        return set_condition_item_value(item, parts[2], value);
     }
 
     false
@@ -1002,33 +1069,25 @@ impl MutationDiff {
         let mut risk_touched = false;
         for change in &self.params {
             if change.key.starts_with("mechanistic.") {
-                // WU3a: route mechanistic.* keys through the variant-aware setter.
-                // A mismatch or invalid value is a silent no-op here (the validator
-                // rejects those upstream; apply stays total).
-                // WU-B: clamp to TunableBound before writing, if a bound exists.
                 if let Some(ref mut mc) = s.mechanistic_config {
-                    let value_to_write = if let Some(bound) = find_bound(&base.tunable_bounds, &change.key) {
+                    let bounded = if let Some(bound) = find_bound(&base.tunable_bounds, &change.key) {
                         clamp_to_bound(&change.after, bound)
                     } else {
-                        change.after.clone()
+                        clamp_mechanistic_default(&change.key, &change.after)
                     };
-                    let _ = set_mechanistic_value(mc, &change.key, &value_to_write);
+                    let _ = set_mechanistic_value(mc, &change.key, &bounded);
                 }
             } else if let Some(field) = risk_field_for_key(base, &change.key) {
-                // WU-B: risk params — clamp to TunableBound if present.
-                let value_to_write = if let Some(bound) = find_bound(&base.tunable_bounds, &change.key) {
+                let bounded = if let Some(bound) = find_bound(&base.tunable_bounds, &change.key) {
                     clamp_to_bound(&change.after, bound)
                 } else {
-                    change.after.clone()
+                    clamp_risk_default(&field, &change.after)
                 };
                 if let Some(obj) = risk_json.as_object_mut() {
-                    obj.insert(field, value_to_write);
+                    obj.insert(field, bounded);
                     risk_touched = true;
                 }
             }
-            // A key that is neither `mechanistic.*` nor a known risk field is a
-            // silent no-op — the validator rejects such keys upstream (they are
-            // not in `tunable_param_keys`), so apply stays total.
         }
         if risk_touched {
             if let Ok(new_risk) = serde_json::from_value(risk_json) {
@@ -1092,6 +1151,33 @@ impl MutationDiff {
 
 /// Clamp `value` to the `[min, max]` range declared by a `TunableBound`, then
 /// apply step alignment for `Int` kind.
+fn clamp_risk_default(field: &str, value: &serde_json::Value) -> serde_json::Value {
+    let Some(v) = value.as_f64().filter(|f| f.is_finite()) else {
+        return value.clone();
+    };
+    match field {
+        "risk_pct_per_trade" => serde_json::json!(v.clamp(0.0025, 0.10)),
+        "stop_loss_atr_multiple" => serde_json::json!(v.clamp(0.5, 6.0)),
+        "max_concurrent_positions" => serde_json::json!((v.round() as u32).clamp(1, 10)),
+        "max_position_pct_nav" => serde_json::json!(v.clamp(0.05, 1.0)),
+        _ => value.clone(),
+    }
+}
+
+fn clamp_mechanistic_default(path: &str, value: &serde_json::Value) -> serde_json::Value {
+    let Some(v) = value.as_f64().filter(|f| f.is_finite()) else {
+        return value.clone();
+    };
+    if path.ends_with(".pct") {
+        serde_json::json!(v.clamp(0.01, 100.0))
+    } else if path.ends_with(".bars") {
+        serde_json::json!((v.round() as u32).clamp(1, 500))
+    } else if path.ends_with(".usd") {
+        serde_json::json!(v.max(0.01))
+    } else {
+        value.clone()
+    }
+}
 ///
 /// Behaviour per kind:
 /// - **Int**: clamp to `[min, max]` (if present), then round to nearest
@@ -1212,7 +1298,8 @@ impl Mutator {
         } else {
             kinds
         };
-        let param_keys = tunable_param_keys(base);
+        let param_pairs = tunable_param_values(base);
+        let param_keys: Vec<String> = param_pairs.iter().map(|(k, _)| k.clone()).collect();
         // Filter paths: enumerate once per propose call (same filter for all attempts).
         // Only computed when "filter" is in the applicable kinds to avoid walking
         // a filter that won't be offered.
@@ -1237,10 +1324,11 @@ impl Mutator {
             // retries. Without this, every retry re-derives the SAME focus and
             // `already_tried` fires until the budget is exhausted with no escape.
             let attempt_seed = exploration_seed.wrapping_add(attempt as u64);
-            let user_text = build_user_payload(
+            let user_text = build_user_payload_with_values(
                 &program_md,
                 &kinds,
                 &param_keys,
+                Some(&param_pairs),
                 &filter_paths,
                 last_errors.as_deref(),
                 attempt_seed,
@@ -1630,6 +1718,8 @@ pub(crate) fn filter_create_directive(allowed_kinds: &[String], filter_exists: b
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_user_payload(
     program_md: &str,
     allowed_kinds: &[String],
@@ -1637,11 +1727,44 @@ fn build_user_payload(
     filter_paths: &[(String, serde_json::Value)],
     previous_errors: Option<&[ValidationError]>,
     exploration_seed: u64,
+    mutation_idx: usize,
+    memory_context: Option<&str>,
+    avoid_count: usize,
+    prose_roles: &[String],
+    attempt: usize,
+    filter_exists: bool,
+) -> String {
+    build_user_payload_with_values(
+        program_md,
+        allowed_kinds,
+        param_keys,
+        None,
+        filter_paths,
+        previous_errors,
+        exploration_seed,
+        mutation_idx,
+        memory_context,
+        avoid_count,
+        prose_roles,
+        attempt,
+        filter_exists,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_user_payload_with_values(
+    program_md: &str,
+    allowed_kinds: &[String],
+    param_keys: &[String],
+    param_pairs: Option<&[(String, serde_json::Value)]>,
+    filter_paths: &[(String, serde_json::Value)],
+    previous_errors: Option<&[ValidationError]>,
     // Position of this writer in the outer mutations_per_parent loop (0-based).
     // Drives balanced kind rotation across the cycle's N concurrent writers so
     // every applicable kind gets a dedicated slot rather than competing via hash
     // modulo (which can cluster). `exploration_seed` still diversifies the
     // specific target chosen within the selected kind.
+    exploration_seed: u64,
     mutation_idx: usize,
     memory_context: Option<&str>,
     avoid_count: usize,
@@ -1672,6 +1795,15 @@ fn build_user_payload(
     } else if param_keys.is_empty() {
         "\n\nThis strategy exposes no tunable parameter keys; do not propose a `param` experiment."
             .to_string()
+    } else if let Some(pairs) = param_pairs {
+        format!(
+            "\n\nTunable parameter keys (a `param` experiment's `key` MUST be exactly one of these):\n{}",
+            pairs
+                .iter()
+                .map(|(k, v)| format!("  - {k} (current: {v})"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
     } else {
         format!(
             "\n\nTunable parameter keys (a `param` experiment's `key` MUST be exactly one of these):\n{}",
@@ -2958,6 +3090,7 @@ recent candidate feedback:
                 ClosePolicy::TimeExit { bars: 10 },
             ],
             entry_session_utc: None,
+            veto_slot: None,
         }
     }
 
@@ -3103,6 +3236,7 @@ recent candidate feedback:
             entry_rules: vec![],
             close_policies: vec![ClosePolicy::StopLoss { pct: 2.0 }],
             entry_session_utc: None,
+            veto_slot: None,
         });
         s.tunable_bounds = vec![
             TunableBound {

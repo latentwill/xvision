@@ -3,6 +3,7 @@
 import { apiFetch } from "./client";
 import { logInfo } from "@/lib/logger";
 import type {
+  DataSource,
   CompareChartPayload,
   RunChartPayload,
   ScenarioChartPayload,
@@ -133,11 +134,22 @@ export function getMarketContext(): Promise<MarketContextPayload> {
   return apiFetch<MarketContextPayload>(`/api/v2/charts/market-context`);
 }
 
+export type HistoricalBarsSource = "alpaca" | "aster";
+
+export function historicalBarsSource(source: DataSource): HistoricalBarsSource | undefined {
+  switch (source.type) {
+    case "AlpacaHistorical": return "alpaca";
+    case "AsterHistorical": return "aster";
+    case "SyntheticWalk": return undefined;
+  }
+}
+
 export async function getScenarioPreview(params: {
   asset: string;
   from: string;
   to: string;
   granularity: string;
+  data_source?: HistoricalBarsSource;
   baseline?: boolean;
 }): Promise<ScenarioPreviewPayload> {
   const q = new URLSearchParams({
@@ -146,6 +158,7 @@ export async function getScenarioPreview(params: {
     to: params.to,
     granularity: params.granularity,
   });
+  if (params.data_source) q.set("data_source", params.data_source);
   if (params.baseline !== undefined) q.set("baseline", String(params.baseline));
   return apiFetch<ScenarioPreviewPayload>(`/api/scenarios/preview?${q}`);
 }

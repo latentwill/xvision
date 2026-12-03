@@ -155,6 +155,7 @@ fn map_ta_call(
         "macd" => Some(IndicatorRef {
             name: IndicatorName::MacdLine,
             period: None,
+            timeframe: None,
             bar_offset: None,
         }),
 
@@ -600,26 +601,10 @@ fn map_expr_to_operand(
             // Pine built-ins that map directly to periodless indicators
             match name.as_str() {
                 "close" => Some(Operand::Indicator(IndicatorRef::close())),
-                "open" => Some(Operand::Indicator(IndicatorRef {
-                    name: IndicatorName::Open,
-                    period: None,
-                    bar_offset: None,
-                })),
-                "high" => Some(Operand::Indicator(IndicatorRef {
-                    name: IndicatorName::High,
-                    period: None,
-                    bar_offset: None,
-                })),
-                "low" => Some(Operand::Indicator(IndicatorRef {
-                    name: IndicatorName::Low,
-                    period: None,
-                    bar_offset: None,
-                })),
-                "volume" => Some(Operand::Indicator(IndicatorRef {
-                    name: IndicatorName::Volume,
-                    period: None,
-                    bar_offset: None,
-                })),
+                "open" => Some(Operand::Indicator(IndicatorRef::periodless(IndicatorName::Open))),
+                "high" => Some(Operand::Indicator(IndicatorRef::periodless(IndicatorName::High))),
+                "low" => Some(Operand::Indicator(IndicatorRef::periodless(IndicatorName::Low))),
+                "volume" => Some(Operand::Indicator(IndicatorRef::periodless(IndicatorName::Volume))),
                 _ => None,
             }
         }
@@ -1189,6 +1174,7 @@ pub fn map_script(script: &PineScript) -> MapOutcome {
             entry_rules,
             close_policies,
             entry_session_utc: None,
+            veto_slot: None,
         };
         (
             DecisionMode::Mechanistic,

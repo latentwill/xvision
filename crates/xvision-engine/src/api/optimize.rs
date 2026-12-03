@@ -1152,11 +1152,23 @@ mod tests {
     use xvision_memory::store::MemoryStore;
 
     fn slot(prompt: &str) -> AgentSlot {
+        // The save gate requires ≥200 chars (see validate_agent_for_save).
+        // Tests that exercise optimize plumbing should not be forced to author
+        // a full trading prompt at every call site — pad short stubs to a
+        // valid length while keeping the original prompt at the tail so
+        // `prompt.ends_with("base prompt")` style assertions still hold.
+        let system_prompt = if prompt.len() < 200 {
+            format!(
+                "Use the supplied OHLCV context, risk limits, and scenario metadata to produce a disciplined trading decision. Explain position sizing, invalidation, and risk controls before choosing an action. Avoid placeholders and keep the response grounded in active market data. Base prompt: {prompt}"
+            )
+        } else {
+            prompt.to_string()
+        };
         AgentSlot {
             name: "main".into(),
             provider: "mock".into(),
             model: "mock".into(),
-            system_prompt: prompt.into(),
+            system_prompt,
             skill_ids: Vec::new(),
             max_tokens: None,
             max_wall_ms: None,

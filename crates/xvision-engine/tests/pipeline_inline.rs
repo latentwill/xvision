@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{
     ContentBlock, LlmDispatch, LlmRequest, LlmResponse, MockDispatch, StopReason,
 };
@@ -195,13 +197,6 @@ fn route_definition(
     }
 }
 
-fn mock_agentd_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
-
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
         name: "anthropic".into(),
@@ -212,33 +207,19 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock_cline(decision_json: &str, record_steps_path: &Path) -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&serde_json::json!({
-            "decisionJson": decision_json,
-            "recordStepsPath": record_steps_path,
-        }))
-        .unwrap(),
-    )
-    .expect("write mock agentd cfg");
-    let client = AgentClient::spawn(&mock_agentd_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar (node must be on PATH)");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx(decision_json: &str, record_steps_path: &Path) -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(decision_json),
+            Some(record_steps_path.to_path_buf()),
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 fn recorded_cline_steps(path: &Path) -> Vec<serde_json::Value> {
@@ -256,10 +237,9 @@ fn recorded_cline_roles(path: &Path) -> Vec<String> {
     recorded_cline_steps(path)
         .into_iter()
         .map(|step| {
-            step.get("run_id")
+            step.get("role")
                 .and_then(|v| v.as_str())
-                .and_then(|run_id| run_id.split("::").nth(1))
-                .expect("mock agentd run_id includes slot role")
+                .expect("recorded slot role")
                 .to_string()
         })
         .collect()
@@ -278,7 +258,7 @@ fn pipeline_inputs<'a>(
     agent_slots: &'a [ResolvedAgentSlot],
     seed_inputs: serde_json::Value,
     dispatch: Arc<dyn LlmDispatch>,
-    cline: Option<ClineDispatchCtx>,
+    native: Option<NativeDispatchCtx>,
 ) -> PipelineInputs<'a> {
     PipelineInputs {
         strategy,
@@ -298,12 +278,12 @@ fn pipeline_inputs<'a>(
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: if cline.is_some() {
-            AgentRuntime::Cline
+        runtime: if native.is_some() {
+            AgentRuntime::Native
         } else {
             Default::default()
         },
-        cline,
+        native,
         model_call_span_id: None,
     }
 }
@@ -344,7 +324,7 @@ async fn routed_pipeline_does_not_fall_through_to_unselected_branch_targets() {
 
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(r#"{"target_agent_ref_index":1}"#, &record_path).await;
+    let cline = native_fixture_ctx(r#"{"target_agent_ref_index":1}"#, &record_path);
     let dispatch = Arc::new(RecordingDispatch::sequence(Vec::new()));
     let pipeline_dispatch: Arc<dyn LlmDispatch> = dispatch.clone();
 
@@ -429,7 +409,7 @@ async fn routed_pipeline_executes_supported_conditioned_graph_edge() {
 
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(r#"{"target_agent_ref_index":1}"#, &record_path).await;
+    let cline = native_fixture_ctx(r#"{"target_agent_ref_index":1}"#, &record_path);
     let dispatch = Arc::new(RecordingDispatch::sequence(vec![text_response(
         r#"{"name":"regime_filter","payload":{"regime":"trend"},"granularity":"bar"}"#,
     )]));
@@ -477,11 +457,10 @@ async fn no_route_present_preserves_sequential_agent_execution() {
         .collect::<Vec<_>>();
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         r#"{"action":"hold","conviction":0.2,"justification":"legacy"}"#,
         &record_path,
-    )
-    .await;
+    );
     let dispatch = Arc::new(RecordingDispatch::sequence(Vec::new()));
     let pipeline_dispatch: Arc<dyn LlmDispatch> = dispatch.clone();
 
@@ -530,7 +509,7 @@ async fn router_input_includes_available_targets_and_configured_context_fields()
         .collect::<Vec<_>>();
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(r#"{"target_agent_ref_index":1}"#, &record_path).await;
+    let cline = native_fixture_ctx(r#"{"target_agent_ref_index":1}"#, &record_path);
     let dispatch = Arc::new(RecordingDispatch::sequence(Vec::new()));
     let pipeline_dispatch: Arc<dyn LlmDispatch> = dispatch.clone();
 
@@ -592,7 +571,7 @@ async fn routed_pipeline_rejects_legacy_index_that_is_not_a_configured_branch_ta
         .collect::<Vec<_>>();
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(r#"{"target_agent_ref_index":3}"#, &record_path).await;
+    let cline = native_fixture_ctx(r#"{"target_agent_ref_index":3}"#, &record_path);
     let dispatch = Arc::new(RecordingDispatch::sequence(Vec::new()));
     let pipeline_dispatch: Arc<dyn LlmDispatch> = dispatch.clone();
 
@@ -654,7 +633,7 @@ async fn two_slot_pipeline_chains_outputs() {
         trace_attrs: None,
         recorder: None,
         runtime: Default::default(),
-        cline: None,
+        native: None,
         model_call_span_id: None,
     })
     .await
@@ -709,7 +688,7 @@ async fn skips_missing_optional_slots() {
         trace_attrs: None,
         recorder: None,
         runtime: Default::default(),
-        cline: None,
+        native: None,
         model_call_span_id: None,
     })
     .await
@@ -728,11 +707,10 @@ async fn resolved_agent_pipeline_uses_trader_role_as_decision_output() {
 
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         r#"{"action":"hold","conviction":0.1,"justification":"mock"}"#,
         &record_path,
-    )
-    .await;
+    );
     let dispatch = Arc::new(MockDispatch::echo(r#"{"action":"hold"}"#));
     let tools = Arc::new(ToolRegistry::default_with_builtins());
     let outs = run_pipeline(PipelineInputs {
@@ -759,8 +737,8 @@ async fn resolved_agent_pipeline_uses_trader_role_as_decision_output() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -780,11 +758,10 @@ async fn resolved_agent_pipeline_does_not_treat_non_trader_as_decision_output() 
 
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         r#"{"action":"hold","conviction":0.1,"justification":"mock"}"#,
         &record_path,
-    )
-    .await;
+    );
     let dispatch = Arc::new(MockDispatch::echo(r#"{"action":"hold"}"#));
     let tools = Arc::new(ToolRegistry::default_with_builtins());
     let outs = run_pipeline(PipelineInputs {
@@ -811,8 +788,8 @@ async fn resolved_agent_pipeline_does_not_treat_non_trader_as_decision_output() 
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
