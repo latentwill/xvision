@@ -1,5 +1,12 @@
 # Nansen + Elfa Forward-Only Data Tools — Implementation Plan
 
+> **Historical plan — runtime wiring superseded in 0.39.0.** The
+> `xvision-agentd` service, `xvision-agent-client` crate, and `execute_cline`
+> implementation referenced below have been retired. Agent slots and tool
+> dispatch now run in-process in Rust using `genai`. Preserve this plan as
+> design history, not current build or setup instructions; see the
+> [agent runtime guide](../../../crates/xvision-dashboard/wiki/agentd.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Any `*.sql` file under `crates/*/migrations/` MUST be authored under the **cycle-migration** skill conventions (read it first).
 
 **Goal:** Add six external-data tools (3 Nansen on-chain + 3 Elfa social) that the LLM trader can call, with a **provably lookahead-safe** forward-only enforcement spine: Elfa is forbidden in backtest, and Nansen in backtest is anchored to the simulated clock (point-in-time `/v1beta1` API only), never live state.

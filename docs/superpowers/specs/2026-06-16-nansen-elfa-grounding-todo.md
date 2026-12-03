@@ -62,7 +62,7 @@ highest-priority source.
 `xvn eval run --replay-trajectory <RECORDING_ID>` (conflicts with
 `--record-trajectory`) validates the recording up front: must exist and be
 status `complete`, backtest mode only — otherwise a validation error before
-any sidecar spawn. Replay runs serve signal-tool responses from the
+any native agent execution. Replay runs serve signal-tool responses from the
 recording's cached HTTP responses (miss = loud error, never a live
 re-fetch), consume no credit budget, and persist no new frames.
 Tests: `replay_trigger_*` + `run_trajectory_mode_replay_serde_round_trip`

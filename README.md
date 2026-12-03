@@ -68,6 +68,12 @@ Hard deployment rules for agents:
 ## Getting started
 
 xvision ships as a single binary (`xvn`) for macOS, Linux, and Windows.
+
+Since 0.39.0, agent slots execute in-process in Rust using `genai`; there is
+no agent daemon to install, start, or expose on a separate port. Node/pnpm
+are needed to build the dashboard frontend, not to run the agent loop.
+Optional `npx` broker adapters still need Node; `Dockerfile.deploy` includes it.
+
 Pick your path:
 
 ### Download a pre-built binary (fastest)
@@ -105,14 +111,14 @@ cp .env.example .env
 # Edit .env — add at least one LLM provider key
 
 # Pull and run (the image is private — docker login ghcr.io first)
-docker pull ghcr.io/latentwill/xvision:0.37.0
+docker pull ghcr.io/latentwill/xvision:0.39.0
 docker run --rm \
   -e XVN_AUTOMIGRATE=1 \
   -e XVN_DASHBOARD_TOKEN="$(openssl rand -hex 32)" \
   -v xvision-data:/data \
   --env-file .env \
   -p 8788:8788 \
-  ghcr.io/latentwill/xvision:0.37.0
+  ghcr.io/latentwill/xvision:0.39.0
 ```
 
 Then open **http://localhost:8788?token=YOUR_TOKEN** — the `?token=` query param
@@ -239,6 +245,11 @@ opens others:
 - **Authoring model:** strategies are bundles with manifests, risk config,
   mechanical params, and AgentRefs/PipelineDef composition over workspace
   agents. Legacy fixed slots still parse for compatibility.
+- **Agent runtime:** live, eval, replay, and optimizer slots use the native
+  Rust `genai` streaming loop. The engine owns tool dispatch, `submit_decision`,
+  token budgets, observations, and trajectory recording/replay. Configure
+  providers in Settings → Providers or with `xvn provider add`; no sidecar
+  executable, socket, or healthcheck is required.
 - **Eval loop:** scenarios are DB-backed and seeded with canonical rows.
   Backtest mode replays cached bars through `BacktestExecutor`; paper mode
   uses Alpaca broker-surface credentials. Runs, decisions, equity, findings,
