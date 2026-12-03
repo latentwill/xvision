@@ -69,7 +69,8 @@ pub use rows::{
 };
 pub use sqlite::SqliteRecorder;
 pub use types::{
-    CapabilityPath, RiskLevel, RunStatus, SideEffectLevel, SpanAttributes, SpanKind, SpanStatus, ToolOrigin,
+    CapabilityPath, RiskLevel, RunStatus, SideEffectLevel, SpanAttributes, SpanKind, SpanStatus,
+    ToolDescriptor, ToolOrigin,
 };
 pub use unified_event::{
     Actor, CheckpointRestoreFailed, CheckpointRestored, EventScope, EventSource, FocusEvent,

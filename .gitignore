@@ -237,3 +237,14 @@ tools/agent-conductor/dist/
 /contracts/README.md
 /.beads/README.md
 /.github/projects/agent-cicd-board.md
+# ── Experiments & overnight trading logs (local-only, never committed) ──────
+# Per 2026-08-31 decision: all trading journals, experiment logs, and
+# overnight sweep artifacts are gitignored. See scripts/overnight/README.md.
+experiments/
+logs/overnight/
+/tmp-xvn-overnight/
+
+# Local Caveling evaluation runtime and evidence
+/.venv-caveling-xvn/
+/runs/caveling-xvn-01/
+/reports/caveling-xvn-01/

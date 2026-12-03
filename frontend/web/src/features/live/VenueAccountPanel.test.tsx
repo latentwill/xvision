@@ -45,6 +45,7 @@ function mkReport(configured: string[]): BrokersReport {
     byreal_spot: cfg("byreal_spot", "Byreal Spot"),
     degen_arena: cfg("degen_arena", "Degen Arena"),
     hyperliquid: cfg("hyperliquid", "Hyperliquid"),
+    aster: cfg("aster", "Aster"),
   };
 }
 
@@ -68,15 +69,16 @@ afterEach(() => {
 });
 
 describe("VenueAccountPanel", () => {
-  test("renders connected venue stats and positions", async () => {
-    vi.mocked(settingsApi.getBrokers).mockResolvedValue(mkReport(["orderly"]));
+  test.each(["orderly", "aster"])("renders connected %s stats and positions", async (venue) => {
+    vi.mocked(settingsApi.getBrokers).mockResolvedValue(mkReport([venue]));
     const acct: VenueAccount = {
       connected: true,
-      venue: "orderly",
+      venue,
       network: "testnet",
       account_id: "0xabc",
       equity_usd: 1010.5,
-      usdc_holding: 1000,
+      available_margin_usd: venue === "aster" ? 0 : null,
+      usdc_holding: venue === "orderly" ? 1000 : null,
       unrealized_pnl: 10.5,
       positions: [
         {
@@ -93,10 +95,13 @@ describe("VenueAccountPanel", () => {
     renderPanel();
 
     await waitFor(() => {
-      expect(screen.getByText(/orderly · testnet/i)).toBeInTheDocument();
+      expect(screen.getByText(`${venue} · testnet`, { exact: false })).toBeInTheDocument();
+      expect(liveApi.getVenueAccount).toHaveBeenCalledWith(venue);
     });
     expect(screen.getByText("Venue equity")).toBeInTheDocument();
-    expect(screen.getByText("USDC holding")).toBeInTheDocument();
+    const isAster = venue === "aster";
+    expect(screen.getByText(isAster ? "Available margin" : "USDC holding")).toBeInTheDocument();
+    expect(screen.queryByText(isAster ? "USDC holding" : "Available margin")).not.toBeInTheDocument();
     expect(screen.getByText("PERP_BTC_USDC")).toBeInTheDocument();
   });
 

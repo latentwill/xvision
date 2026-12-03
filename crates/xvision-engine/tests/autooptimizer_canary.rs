@@ -163,6 +163,7 @@ fn gate_builder(
         child_n_trades: child_day.n_trades,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     }
 }
 
@@ -247,6 +248,7 @@ fn gate_builder_total_return(
         child_n_trades: child_day.n_trades,
         min_trade_retention_ratio: 0.5,
         min_realized_return_ratio: 0.0,
+        low_trade_rescue: false,
     }
 }
 

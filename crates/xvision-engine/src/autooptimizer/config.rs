@@ -52,11 +52,11 @@ fn default_simplicity_penalty() -> f64 {
 fn default_simplicity_equal_tolerance() -> f64 {
     1e-9
 }
-/// Default holdout min-improvement threshold: 0.005 (0.5%).
-/// Small but strictly positive — a candidate must genuinely improve on
-/// out-of-sample data, but the bar is lower than the in-sample `min_improvement`.
+/// Default holdout min-improvement threshold: 0.0 (non-degradation on OOS).
+/// Allows single-knob and pool improvements to compound without forcing an
+/// artificial strictly-positive jump on every step on out-of-sample data.
 fn default_holdout_min_improvement() -> f64 {
-    0.005
+    0.0
 }
 
 /// Default minimum realized-return ratio: 0.25 (25%).
@@ -862,9 +862,9 @@ impl AutoOptimizerConfig {
                 self.min_improvement
             );
         }
-        if self.holdout_min_improvement <= 0.0 {
+        if !self.holdout_min_improvement.is_finite() || self.holdout_min_improvement < 0.0 {
             bail!(
-                "holdout_min_improvement must be greater than 0 (got {})",
+                "holdout_min_improvement must be finite and non-negative (got {})",
                 self.holdout_min_improvement
             );
         }
@@ -1729,12 +1729,16 @@ max_retries = 2
     }
 
     #[test]
-    fn validate_rejects_zero_holdout_min_improvement() {
+    fn validate_accepts_zero_and_rejects_negative_holdout_min_improvement() {
         let mut cfg = AutoOptimizerConfig::default();
         cfg.holdout_min_improvement = 0.0;
+        cfg.validate()
+            .expect("validate should accept holdout_min_improvement = 0.0 (non-degradation)");
+
+        cfg.holdout_min_improvement = -0.01;
         let err = cfg
             .validate()
-            .expect_err("validate should reject holdout_min_improvement = 0");
+            .expect_err("validate should reject negative holdout_min_improvement");
         assert!(
             err.to_string().contains("holdout_min_improvement"),
             "error should mention holdout_min_improvement, got: {err}",

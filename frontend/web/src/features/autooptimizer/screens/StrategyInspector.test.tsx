@@ -7,7 +7,7 @@ import * as api from "../api";
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
-  return { ...actual, useBlob: vi.fn(), useLineageNode: vi.fn(), promoteStrategy: vi.fn() };
+  return { ...actual, useBlob: vi.fn(), useLineageNode: vi.fn(), acceptStrategy: vi.fn() };
 });
 
 // Mock child panels to keep tests focused
@@ -45,17 +45,17 @@ describe("StrategyInspector", () => {
     expect(screen.getByText("Test Strategy")).toBeTruthy();
   });
 
-  it("shows Promote to Eval button", () => {
+  it("shows Accept Strategy button", () => {
     mockLoaded();
     render(<StrategyInspector />, { wrapper: wrap });
-    expect(screen.getByRole("button", { name: /promote to eval/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /accept strategy/i })).toBeTruthy();
   });
 
-  it("navigates to /strategies after successful promote", async () => {
+  it("navigates to /strategies after successful accept", async () => {
     mockLoaded();
-    vi.mocked(api.promoteStrategy).mockResolvedValue({ strategy_id: "opt-abc12300" });
+    vi.mocked(api.acceptStrategy).mockResolvedValue({ strategy_id: "opt-abc12300" });
     render(<StrategyInspector />, { wrapper: wrap });
-    fireEvent.click(screen.getByRole("button", { name: /promote to eval/i }));
+    fireEvent.click(screen.getByRole("button", { name: /accept strategy/i }));
     await waitFor(() => screen.getByText("strategies-page"));
   });
 });

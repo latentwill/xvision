@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::json;
-use xvision_agent_client::protocol::{SideEffectLevel, ToolDescriptor};
+use xvision_observability::{SideEffectLevel, ToolDescriptor};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ToolName(String);

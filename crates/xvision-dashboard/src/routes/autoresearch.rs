@@ -202,15 +202,28 @@ pub async fn start_run(
     .map_err(|e| DashboardError::Internal(anyhow::anyhow!("insert autoresearch_runs: {e}")))?;
 
     // Spawn the training executor detached. The HTTP 201 is returned immediately
-    // and the run lifecycle (completed/failed) is managed inside the spawned task.
-    tokio::spawn(crate::autoresearch_runner::execute_training_run(
-        state.pool.clone(),
-        state.autoresearch_stdout_tx.clone(),
-        run_id.clone(),
-        wt.path().to_path_buf(),
-        config_path.clone(),
-        Duration::from_secs(run_config.train_wall_clock_sec),
-    ));
+    // and the run lifecycle (completed/failed/stopped) is managed inside the spawned task.
+    let stop_rx = state.register_autoresearch_stop(&run_id);
+    let state_for_cleanup = state.clone();
+    let run_id_for_cleanup = run_id.clone();
+    let pool_for_runner = state.pool.clone();
+    let stdout_tx_for_runner = state.autoresearch_stdout_tx.clone();
+    let wt_path_for_runner = wt.path().to_path_buf();
+    let cfg_path_for_runner = config_path.clone();
+    let wall_clock = Duration::from_secs(run_config.train_wall_clock_sec);
+    tokio::spawn(async move {
+        crate::autoresearch_runner::execute_training_run_with_stop(
+            pool_for_runner,
+            stdout_tx_for_runner,
+            run_id_for_cleanup.clone(),
+            wt_path_for_runner,
+            cfg_path_for_runner,
+            wall_clock,
+            Some(stop_rx),
+        )
+        .await;
+        state_for_cleanup.deregister_autoresearch_stop(&run_id_for_cleanup);
+    });
 
     Ok((
         StatusCode::CREATED,
@@ -246,6 +259,8 @@ pub async fn stop_run(
             status: current_status,
         }));
     }
+
+    state.trigger_autoresearch_stop(&run_id);
 
     let stopped_at = Utc::now().to_rfc3339();
     sqlx::query("UPDATE autoresearch_runs SET status = 'stopped', stopped_at = ? WHERE run_id = ?")

@@ -9,15 +9,15 @@
 //!   * A `Minute`-granularity Filter on a 5-minute-bar scenario emits
 //!     `granularity_fallback` and degrades to Bar.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::filter_dispatch::MultiFilterConfig;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::pipeline::{run_pipeline, FilterPipelineCtx, PipelineInputs, ResolvedAgentSlot};
@@ -25,12 +25,6 @@ use xvision_engine::agent::signal_cache::SignalCache;
 use xvision_engine::agents::Capability;
 use xvision_engine::strategies::agent_ref::AgentRef;
 use xvision_engine::strategies::manifest::{PublicManifest, RegimeFit};
-fn mock_agentd_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
 
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
@@ -42,34 +36,19 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock_cline() -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&serde_json::json!({
-            "decisionJsonByRole": {
-                "trader": r#"{"action":"hold","conviction":0.1,"justification":"r"}"#,
-            },
-        }))
-        .unwrap(),
-    )
-    .expect("write mock agentd cfg");
-    let client = AgentClient::spawn(&mock_agentd_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx() -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(native_fixture::HOLD),
+            None,
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 use xvision_engine::strategies::risk::RiskPreset;
@@ -196,7 +175,7 @@ async fn run_cycle(
     cache: &mut SignalCache,
     bar_period_minutes: u32,
     bar_ts: chrono::DateTime<chrono::Utc>,
-    cline: &ClineDispatchCtx,
+    native: &NativeDispatchCtx,
 ) {
     let tools = Arc::new(ToolRegistry::default_with_builtins());
     run_pipeline(PipelineInputs {
@@ -224,8 +203,8 @@ async fn run_cycle(
         }),
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline.clone()),
+        runtime: AgentRuntime::Native,
+        native: Some(native.clone()),
         model_call_span_id: None,
     })
     .await
@@ -258,7 +237,7 @@ async fn bar_granularity_reevaluates_every_cycle() {
     ];
     let strategy = fixture_strategy(agents, 5);
     let slots = vec![resolved("regime_filter"), resolved("trader")];
-    let (cline, _agentd_dir) = spawn_mock_cline().await;
+    let cline = native_fixture_ctx();
     let dispatch = Arc::new(RoleAwareDispatch::new(
         r#"{"name":"regime_filter","payload":{"regime":"trend"},"granularity":"bar"}"#,
         r#"{"action":"hold","conviction":0.1,"justification":"r"}"#,
@@ -308,7 +287,7 @@ async fn minute_granularity_caches_within_same_minute() {
     // 1-minute bars so Minute-granularity does NOT trigger fallback.
     let strategy = fixture_strategy(agents, 1);
     let slots = vec![resolved("regime_filter"), resolved("trader")];
-    let (cline, _agentd_dir) = spawn_mock_cline().await;
+    let cline = native_fixture_ctx();
     let dispatch = Arc::new(RoleAwareDispatch::new(
         r#"{"name":"regime_filter","payload":{"regime":"trend"},"granularity":"minute"}"#,
         r#"{"action":"hold","conviction":0.1,"justification":"r"}"#,
@@ -362,7 +341,7 @@ async fn decision_granularity_reevaluates_only_when_trader_reachable() {
     ];
     let strategy = fixture_strategy(agents, 60);
     let slots = vec![resolved("regime_filter"), resolved("trader")];
-    let (cline, _agentd_dir) = spawn_mock_cline().await;
+    let cline = native_fixture_ctx();
     let dispatch = Arc::new(RoleAwareDispatch::new(
         r#"{"name":"regime_filter","payload":{"regime":"trend"},"granularity":"decision"}"#,
         r#"{"action":"hold","conviction":0.1,"justification":"r"}"#,
@@ -444,7 +423,7 @@ async fn minute_filter_on_multi_minute_bar_degrades_to_bar_and_emits_fallback() 
     ];
     let strategy = fixture_strategy(agents, 5);
     let slots = vec![resolved("regime_filter"), resolved("trader")];
-    let (cline, _agentd_dir) = spawn_mock_cline().await;
+    let cline = native_fixture_ctx();
     let dispatch = Arc::new(RoleAwareDispatch::new(
         r#"{"name":"regime_filter","payload":{"regime":"trend"},"granularity":"minute"}"#,
         r#"{"action":"hold","conviction":0.1,"justification":"r"}"#,

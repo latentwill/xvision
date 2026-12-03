@@ -50,23 +50,23 @@ markdown, prose, or extra keys outside the JSON object.
 
 The following values are engine-level safety limits, NOT strategy logic. They
 are NEVER tunable — do not change them via ANY experiment kind (prose, param,
-tool, or filter). When writing a `prose` experiment, copy any of these values
-that appear in the current prompt text verbatim. When writing a `param`
-experiment, you MUST NOT include any of these keys:
+tool, or filter). When writing a `param` experiment, you MUST NOT include any
+of these keys:
 
-- **max_leverage** — position leverage multiplier (engine safety limit)
-- **risk_pct_per_trade** — fraction of equity risked per trade
-- **stop_loss_atr_multiple** — ATR multiple for stop placement (engine safety limit)
-- **take_profit_atr_multiple** — ATR multiple for take-profit (engine safety limit)
-- **daily_loss_kill_pct** — daily loss cap percentage (engine safety limit)
-- **risk percentages and fee amounts** — any number followed by `%` or `bps`
-- **ATR multipliers** — any number followed by `ATR` or `x ATR`
-- **Position sizing formulas** — the complete formula, not just the multiplier
+- **max_leverage** (`risk.max_leverage`) — position leverage cap (engine safety limit)
+- **daily_loss_kill_pct** (`risk.daily_loss_kill_pct`) — daily loss cap percentage (engine safety limit)
 
-Prose and param edits should ONLY change decision logic, conviction thresholds,
-signal interpretation, and action selection heuristics. The tunable risk knobs
-are `risk_pct_per_trade`, `max_concurrent_positions`, and
-`max_position_pct_nav` — these control decision logic, not safety limits.
+## Tunable parameter surfaces (`param` experiments)
+
+Only use keys explicitly listed in the user message (`Tunable parameter keys`).
+Depending on the strategy, tunable keys include:
+- Bounded risk/sizing knobs: `risk.risk_pct_per_trade`, `risk.max_concurrent_positions`,
+  `risk.max_position_pct_nav`, and `risk.stop_loss_atr_multiple`.
+- Mechanistic exit policies (when `Mechanistic config` is present):
+  `mechanistic.close_policies.<i>.pct` (`StopLoss`, `TrailingStop`, `TakeProfit`),
+  `mechanistic.close_policies.<i>.bars` (`TimeExit`),
+  `mechanistic.close_policies.<i>.usd` (`TargetPnl`).
+
 Rules:
 - `kind` determines which array is populated. The other arrays must be empty
   (prose=[], params=[], tools={added:[],removed:[]}, filter=[]).
@@ -76,28 +76,24 @@ Rules:
   view). `agent_role` must exactly match a role in the strategy's agents list
   (case-insensitive). `after` must not be empty or whitespace.
 - For `param` experiments: `key` must be exactly one of the tunable parameter
-  keys listed in the user message. These include `mechanical_params` keys AND
-  risk-config knobs addressed as `risk.<field>` (e.g. `risk.stop_loss_atr_multiple`,
-  `risk.risk_pct_per_trade`, `risk.max_leverage`, `risk.daily_loss_kill_pct`).
-  Most strategies have an empty `mechanical_params`, so the `risk.<field>` knobs
-  are usually the only `param` lever available — prefer them. `before` must equal
-  the current value shown in the program view's Risk config / Mechanical params.
-  Integer period/window/lookback params must remain positive integers after the
-  change.
+  keys listed in the user message (`risk.*` or `mechanistic.close_policies.*`).
+  `before` should match the current value shown in the user message / program view.
+  Integer period/bar/count params (`*.bars`, `risk.max_concurrent_positions`) must
+  remain positive integers after the change.
 - For `tool` experiments: tool names may only contain letters, digits, and
   underscores (max 64 chars). You cannot remove a tool that isn't present; you
   cannot add a tool that is already present.
 - For `filter` experiments: `path` must be exactly one of the tunable filter
   paths listed in the user message (enumerated from the strategy's live filter
-  AST). `before` must match the current value shown — including `null`: nullable
-  fields such as `max_wakeups_per_day` render as `null` when unset, and `before`
-  for an unset field must be `null` (not a guessed number). `after` must be a
-  number; `null` is only valid for `max_wakeups_per_day`. Window operators
-  (`above_for`, `below_for`, `crossed_above`, `crossed_below`, `slope_gt`,
-  `slope_lt`, `zscore_gt`, `zscore_lt`) require a **positive integer >= 1**
-  (e.g. `zscore_lt` of 0 or a fraction is rejected); `within_pct` requires a
-  **positive number > 0**. The enumerated path list annotates each such path
-  with its required domain — respect it. Make only one change per experiment
+  AST, including nested `conditions.<i>.group.<j>.*` paths). `before` must match
+  the current value shown — including `null`: nullable fields such as
+  `max_wakeups_per_day` render as `null` when unset. `after` must be a number
+  (`null` is only valid for `max_wakeups_per_day`). When creating a filter via
+  `create_filter`, higher-timeframe indicators like `d1_close`, `d1_sma_20`,
+  `d1_adx_14`, `h4_ema_50` may be used as operands on shorter-TF filters. Window
+  operators (`above_for`, `below_for`, `crossed_above`, `crossed_below`, `slope_gt`,
+  `slope_lt`, `zscore_gt`, `zscore_lt`) require a **positive integer >= 1**;
+  `within_pct` requires a **positive number > 0**. Make only one change per experiment
   (one path) and prefer incremental adjustments (clear direction + magnitude)
   over large jumps.
 - Only ONE change per experiment. Do not combine `filter` with `prose`, `param`,

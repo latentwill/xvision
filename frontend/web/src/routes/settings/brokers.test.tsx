@@ -39,6 +39,9 @@ vi.mock("@/api/settings", async () => {
   return {
     ...actual,
     getBrokers: vi.fn(),
+    setAsterCredentials: vi.fn(),
+    clearAsterCredentials: vi.fn(),
+    testAsterConnection: vi.fn(),
     setDegenArenaCredentials: vi.fn(),
     setByrealSpotCredentials: vi.fn(),
     clearDegenArenaCredentials: vi.fn(),
@@ -63,6 +66,7 @@ function broker(overrides: Partial<BrokerEntry> = {}): BrokerEntry {
 function mockBrokers(
   degenOverrides: Partial<BrokerEntry> = {},
   byrealSpotOverrides: Partial<BrokerEntry> = {},
+  asterOverrides: Partial<BrokerEntry> = {},
 ) {
   const report: BrokersReport = {
     alpaca: broker({ name: "Alpaca", kind: "alpaca" }),
@@ -81,6 +85,7 @@ function mockBrokers(
       ...degenOverrides,
     }),
     hyperliquid: broker({ name: "Hyperliquid", kind: "hyperliquid" }),
+    aster: broker({ name: "Aster", kind: "aster", ...asterOverrides }),
   };
   vi.mocked(settingsApi.getBrokers).mockResolvedValue(report);
 }
@@ -100,6 +105,55 @@ function renderRoute() {
 
 const VALID_KEY = `0x${"a".repeat(64)}`;
 const VALID_ADDR = `0x${"b".repeat(40)}`;
+
+describe("AsterBrokerCard", () => {
+  beforeEach(() => {
+    stubMatchMediaDesktop();
+    vi.clearAllMocks();
+  });
+  afterEach(cleanup);
+
+  it("validates the wallet and master address before saving network and URL", async () => {
+    mockBrokers();
+    renderRoute();
+    const key = await screen.findByLabelText("Trade-only Aster API wallet private key");
+    const form = within(key.closest("form")!);
+    const save = form.getByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    expect(await screen.findByRole("alert")).toHaveTextContent("0x + 64 hex");
+    fireEvent.change(key, { target: { value: VALID_KEY } });
+    fireEvent.click(save);
+    expect(screen.getByRole("alert")).toHaveTextContent("0x + 40 hex");
+    expect(settingsApi.setAsterCredentials).not.toHaveBeenCalled();
+    fireEvent.change(form.getByLabelText("Master account address"), { target: { value: VALID_ADDR } });
+    fireEvent.click(form.getByLabelText("Aster network"));
+    fireEvent.click(screen.getByRole("option", { name: "mainnet" }));
+    fireEvent.change(form.getByLabelText(/Custom base URL/), { target: { value: "https://example.test" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(settingsApi.setAsterCredentials).toHaveBeenCalledWith({
+      api_key: VALID_KEY, account_address: VALID_ADDR, network: "mainnet", base_url: "https://example.test",
+    }));
+  });
+
+  it("reports zero equity and gives an actionable warning for Hedge Mode", async () => {
+    mockBrokers({}, {}, { configured: true, stored: true, stored_key_id_suffix: "cafe" });
+    vi.mocked(settingsApi.testAsterConnection)
+      .mockResolvedValueOnce({ ok: true, equity: 0, latency_ms: 7, error: null })
+      .mockResolvedValueOnce({ ok: false, equity: null, latency_ms: 9, error: "-4061" });
+    renderRoute();
+    const card = within(await screen.findByRole("region", { name: "Aster" }));
+    const probe = card.getByRole("button", { name: /test connection/i });
+    fireEvent.click(probe);
+    expect(await card.findByText(/Connected · 7ms · equity \$0/)).toBeInTheDocument();
+    fireEvent.click(probe);
+    expect(await card.findByText(/Hedge Mode detected.*Switch to One-Way Mode/)).toBeInTheDocument();
+    fireEvent.click(card.getByRole("button", { name: /edit replacement/i }));
+    expect(card.getByLabelText(/private key/i)).toHaveValue("");
+    fireEvent.click(card.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(card.getByRole("button", { name: "clear" }));
+    await waitFor(() => expect(settingsApi.clearAsterCredentials).toHaveBeenCalledOnce());
+  });
+});
 
 describe("DegenArenaBrokerCard", () => {
   beforeEach(() => {

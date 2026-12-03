@@ -485,6 +485,34 @@ impl LineageStore {
         .context("active_leaves")?;
         rows.into_iter().map(row_to_node).collect()
     }
+
+    /// Return all active leaf nodes within the lineage subtree rooted at `root_hash`
+    /// (including `root_hash` itself if it has no active children). Scopes parent
+    /// selection strictly to the target strategy's lineage tree.
+    pub async fn active_leaves_for_root(&self, root_hash: &ContentHash) -> Result<Vec<LineageNode>> {
+        let rows = sqlx::query(
+            "WITH RECURSIVE tree(bundle_hash) AS ( \
+                 SELECT bundle_hash FROM lineage_nodes WHERE bundle_hash = ? \
+                 UNION ALL \
+                 SELECT c.bundle_hash FROM lineage_nodes c \
+                 JOIN tree t ON c.parent_hash = t.bundle_hash \
+             ) \
+             SELECT n.bundle_hash, n.parent_hash, n.gate_verdict, n.status, n.cycle_id, n.created_at, \
+                    n.diversity_score, n.mutation_diff_json, n.seed, n.data_window_json, n.objective \
+             FROM lineage_nodes n \
+             JOIN tree t ON n.bundle_hash = t.bundle_hash \
+             WHERE n.status = 'active' \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM lineage_nodes c \
+                 WHERE c.parent_hash = n.bundle_hash AND c.status = 'active' \
+               )",
+        )
+        .bind(root_hash.to_hex())
+        .fetch_all(&self.pool)
+        .await
+        .context("active_leaves_for_root")?;
+        rows.into_iter().map(row_to_node).collect()
+    }
 }
 
 /// Shared `SELECT <cols> FROM lineage_nodes` prefix (no `WHERE`/`ORDER BY`), so

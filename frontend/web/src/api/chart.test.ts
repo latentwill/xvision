@@ -1,6 +1,15 @@
 // frontend/web/src/api/chart.test.ts
-import { describe, expect, it } from "vitest";
-import { chartKeys, runChartIncludeKey, runChartPath } from "./chart";
+import { describe, expect, it, vi } from "vitest";
+import { chartKeys, getScenarioPreview, runChartIncludeKey, runChartPath } from "./chart";
+import { apiFetch } from "./client";
+
+vi.mock("./client", () => ({ apiFetch: vi.fn() }));
+
+it.each(["aster", "alpaca"] as const)("requests %s candles for the scenario preview", async (data_source) => {
+  await getScenarioPreview({ asset: "ETH", from: "2024-01-01", to: "2024-02-01", granularity: "1h", data_source });
+  const [url] = vi.mocked(apiFetch).mock.lastCall!;
+  expect(new URL(url, "http://localhost").searchParams.get("data_source")).toBe(data_source);
+});
 
 describe("runChartIncludeKey", () => {
   it("is empty for the full payload", () => {

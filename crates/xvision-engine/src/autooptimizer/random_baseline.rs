@@ -59,6 +59,10 @@ impl RandomBaselineDispatch {
 
 #[async_trait]
 impl LlmDispatch for RandomBaselineDispatch {
+    fn bypasses_native_for_synthetic_baseline(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, req: LlmRequest) -> anyhow::Result<LlmResponse> {
         // Route by response-schema name: the trader decision carries the
         // `trader_output` schema; a Filter-capability agent carries

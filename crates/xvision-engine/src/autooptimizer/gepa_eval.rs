@@ -159,7 +159,9 @@ impl BenchmarkEvaluator for UnavailableBenchmarkEvaluator {
         benchmark: &GepaBenchmarkWindow,
     ) -> anyhow::Result<RealEvalOutcome> {
         anyhow::bail!(
-            "benchmark evaluator context is required for GEPA window '{}'",
+            "benchmark evaluator context is required for GEPA window '{}'; \
+             for real Stage-B DSPy prompt optimization use `xvn optimize export-wakeups` \
+             -> `uv run --project dspy python -m xvision_dspy.compile` -> `xvn optimize apply-dspy`",
             benchmark.label
         )
     }

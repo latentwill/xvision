@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
-import { getScenarioPreview } from "@/api/chart";
+import { getScenarioPreview, type HistoricalBarsSource } from "@/api/chart";
 import { useBarsFetchJob } from "@/components/scenario/useBarsFetchJob";
 
 import { scenarioPreviewToWizardV2 } from "../adapters/scenario-preview-payload";
@@ -12,6 +12,7 @@ type Props = {
   from: string;
   to: string;
   granularity: string;
+  data_source?: HistoricalBarsSource;
   includeBaseline?: boolean;
 };
 
@@ -32,6 +33,7 @@ export function WizardPreviewChartV2Container({
   from,
   to,
   granularity,
+  data_source,
   includeBaseline,
 }: Props) {
   const [debounced, setDebounced] = useState({
@@ -39,6 +41,7 @@ export function WizardPreviewChartV2Container({
     from,
     to,
     granularity,
+    data_source,
     baseline: !!includeBaseline,
   });
   // QA22 / `eval-inspector-chart-snap-button`: the preview no longer
@@ -55,34 +58,36 @@ export function WizardPreviewChartV2Container({
 
   useEffect(() => {
     const t = setTimeout(() => {
-      setDebounced({ asset, from, to, granularity, baseline: !!includeBaseline });
+      setDebounced({ asset, from, to, granularity, data_source, baseline: !!includeBaseline });
     }, DEBOUNCE_MS);
     return () => clearTimeout(t);
-  }, [asset, from, to, granularity, includeBaseline]);
+  }, [asset, from, to, granularity, data_source, includeBaseline]);
 
   // Reset the button gate whenever inputs change. The dependency list
   // mirrors the debounce useEffect above so the chart only stays
   // visible while inputs are stable.
   useEffect(() => {
     setShown(false);
-  }, [asset, from, to, granularity, includeBaseline]);
+  }, [asset, from, to, granularity, data_source, includeBaseline]);
 
   const ready = !!debounced.asset && !!debounced.from && !!debounced.to;
+  const sourceReady = data_source === debounced.data_source;
   const previewQueryKey = ["scenario-preview", debounced] as const;
 
   const query = useQuery({
     queryKey: previewQueryKey,
     queryFn: () => getScenarioPreview(debounced),
-    enabled: ready && shown,
+    enabled: ready && sourceReady && shown,
     staleTime: 30_000,
   });
   const barsFetch = useBarsFetchJob(
-    ready && shown
+    ready && sourceReady && shown
       ? {
           asset: debounced.asset,
           from: debounced.from,
           to: debounced.to,
           granularity: debounced.granularity,
+          data_source: debounced.data_source,
           invalidateQueryKeys: [previewQueryKey],
         }
       : null,
@@ -100,6 +105,7 @@ export function WizardPreviewChartV2Container({
       <button
         type="button"
         data-testid="wizard-preview-show"
+        disabled={!sourceReady}
         onClick={() => setShown(true)}
         className="inline-flex items-center gap-2 px-3.5 py-2 rounded text-[13px] font-medium border border-border text-text hover:border-text-3 transition-colors"
       >

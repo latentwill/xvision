@@ -1,6 +1,5 @@
-//! Per-tool forward-only mode policy. `ToolDescriptor` lives in
-//! `xvision_agent_client::protocol` (a different crate), so the policy table
-//! is engine-local — keyed by the operator-facing tool name. `None` => an
+//! Per-tool forward-only mode policy. The engine keys this policy table
+//! by the operator-facing tool name. `None` => an
 //! unrestricted built-in (ohlcv, submit_decision, …). Consulted in two places:
 //! the advertisement filter (execute path) and the dispatch chokepoint guard
 //! (`ToolRegistryDispatch::invoke`).

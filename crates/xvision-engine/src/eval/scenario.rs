@@ -180,6 +180,31 @@ mod warmup_bars_tests {
         );
     }
 
+    #[test]
+    fn aster_scenario_manifest_and_costs_round_trip() {
+        let mut scenario = crate::eval::scenario_seed::canonical_seed_rows().remove(0);
+        scenario.data_source = DataSource::AsterHistorical;
+        scenario.venue.venue = Venue::Aster;
+        scenario.venue.fees = Venue::Aster.default_fees();
+        let json = serde_json::to_value(&scenario).unwrap();
+        assert_eq!(json["data_source"]["type"], "AsterHistorical");
+        assert_eq!(json["venue"]["venue"], "Aster");
+        let restored: Scenario = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.data_source.historical_tag(), "aster-historical-v1");
+        assert_eq!(restored.data_source.warmup_tag(), "aster-historical-v1-warmup");
+        assert_eq!(
+            restored.data_manifest().feed,
+            FeedKind::Other("aster-perps".into())
+        );
+        assert_eq!(
+            restored.venue.fees,
+            Fees {
+                maker_bps: 1,
+                taker_bps: 4
+            }
+        );
+    }
+
     /// q15: explicit `warmup_bars` on a new body_json round-trips
     /// through serde without coercion.
     #[test]
@@ -299,6 +324,7 @@ impl Scenario {
                 };
                 (feed_kind, adj_kind)
             }
+            DataSource::AsterHistorical => (FeedKind::Other("aster-perps".into()), AdjustmentKind::Raw),
             DataSource::SyntheticWalk { .. } => (FeedKind::Synthetic, AdjustmentKind::Raw),
         };
         let calendar_str = match &self.calendar {
@@ -441,11 +467,34 @@ pub enum DataSource {
         feed: Option<String>,
         adjustment: AdjustmentMode,
     },
+    AsterHistorical,
     SyntheticWalk {
         #[cfg_attr(feature = "ts-export", ts(type = "number"))]
         seed: u64,
         model: WalkModel,
     },
+}
+
+impl DataSource {
+    pub fn historical_tag(&self) -> &'static str {
+        if self.is_aster() {
+            super::bars::ASTER_HISTORICAL_DATA_SOURCE_TAG
+        } else {
+            "alpaca-historical-v1"
+        }
+    }
+
+    pub fn warmup_tag(&self) -> &'static str {
+        if self.is_aster() {
+            super::bars::ASTER_WARMUP_DATA_SOURCE_TAG
+        } else {
+            super::bars::WARMUP_DATA_SOURCE_TAG
+        }
+    }
+
+    pub fn is_aster(&self) -> bool {
+        matches!(self, Self::AsterHistorical)
+    }
 }
 
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
@@ -511,10 +560,7 @@ impl Default for VenueSettings {
     fn default() -> Self {
         VenueSettings {
             venue: Venue::Alpaca,
-            fees: Fees {
-                maker_bps: 0,
-                taker_bps: 10,
-            },
+            fees: Venue::Alpaca.default_fees(),
             slippage: SlippageModel::Linear { bps: 2 },
             latency: LatencyModel {
                 decision_to_fill_ms: 500,
@@ -634,6 +680,23 @@ impl Default for FillProvenance {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Venue {
     Alpaca,
+    Aster,
+}
+
+impl Venue {
+    pub fn default_fees(self) -> Fees {
+        match self {
+            Self::Alpaca => Fees {
+                maker_bps: 0,
+                taker_bps: 10,
+            },
+            // Fees are whole bps; round the 3.5 bps taker fee up for simulation.
+            Self::Aster => Fees {
+                maker_bps: 1,
+                taker_bps: 4,
+            },
+        }
+    }
 }
 
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]

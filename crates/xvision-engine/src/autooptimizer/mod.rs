@@ -21,6 +21,7 @@
 //! file is the dashboard API; this module is the cryptographic + LLM
 //! substrate the API will eventually delegate to.
 
+pub mod acceptance;
 pub mod blob_store;
 pub mod canary;
 pub mod config;
@@ -32,7 +33,9 @@ pub mod cycle_runs;
 pub mod diversity;
 pub mod dspy_bridge;
 pub mod dspy_flywheel;
+pub mod dspy_slot;
 pub mod eval_adapter;
+pub mod wakeup_cohort;
 pub mod pool_eval;
 pub mod events_store;
 pub mod evidence;
@@ -62,6 +65,11 @@ pub mod session;
 pub mod tournament;
 pub mod validator;
 
+pub use acceptance::{
+    accept_strategy_candidate, ensure_acceptance_schema, load_acceptance_by_source_hash,
+    load_acceptance_by_strategy_id, resolve_accepted_strategy_parent, AcceptStrategyError,
+    AcceptStrategyOptions, AcceptedStrategy,
+};
 pub use blob_store::BlobStore;
 pub use canary::{
     build_sabotaged_strategy, run_honesty_check, validate_prompt_semantics, validate_strategy_semantics,
@@ -101,13 +109,14 @@ pub use evidence::{
     FindingRow, GateRecord, GateRecordRow,
 };
 pub use gate::{evaluate, GateInput, GateVerdict};
+#[allow(deprecated)]
 pub use inversion::{invert_mutation, run_inversion_pair, InversionPairResult};
 pub use lineage::{LineageNode, LineageStatus, LineageStore};
 pub use local_dispatch::AutoOptimizerLocalDispatch;
 pub use metering_dispatch::{CostMeteringDispatch, CycleMeter, MaxTokensCapDispatch};
 pub use mutator::{MutationDiff, MutationKind, Mutator, ParamChange, ProseEdit, ToolDiff};
 pub use mutator_ladder::{compute_ladder, record_outcome, record_proposal, MutatorScore};
-pub use parent_policy::{select_parents, ParentPolicy, ScoreField};
+pub use parent_policy::{select_parents, select_parents_for_root, ParentPolicy, ScoreField};
 pub use program_view::{from_markdown, round_trip_invariant_ok, to_markdown, ProgramViewError};
 pub use scenario_synthesis::{generate_scenario_rotation_pool, synthesize_baseline_untouched_scenario};
 pub use session::{

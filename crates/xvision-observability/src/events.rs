@@ -1,6 +1,4 @@
-//! `RunEvent` — the canonical event vocabulary produced by the
-//! `xvision-agent-client` IPC handler (Phase B) and consumed by recorder
-//! subscribers.
+//! Canonical run events emitted by the engine and consumed by recorder subscribers.
 //!
 //! The vocabulary maps 1:1 to the IPC notification table in the
 //! observability plan. Each variant carries enough data for the

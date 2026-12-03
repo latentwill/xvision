@@ -17,7 +17,7 @@ lifecycle (activate / retire / undo-forget), or running leakage probes.
 
 ## When NOT to use
 
-- Distilling new Patterns or running the autoresearch gate → use `xvision-autoresearch-ops`
+- Distilling new Patterns or running the autooptimizer gate → use `xvision-autooptimizer-ops`
 - Reading flywheel velocity, lineage, or training-run example pools → use `xvision-flywheel-ops`
 - MCP recall used as a live write path (not preview) → disallowed; stop
 

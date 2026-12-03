@@ -26,7 +26,7 @@ function shortAddr(addr: string): string {
 
 // Live execution venues that can back a live run (paper-only Alpaca is
 // excluded — it isn't a live venue account). Order = dropdown order.
-const LIVE_VENUE_KINDS = ["orderly", "byreal", "degen_arena", "hyperliquid"] as const;
+const LIVE_VENUE_KINDS = ["orderly", "byreal", "degen_arena", "hyperliquid", "aster"] as const;
 
 export function VenueAccountPanel() {
   const { address } = useWallet();
@@ -124,7 +124,12 @@ export function VenueAccountPanel() {
         <>
           <div className="grid grid-cols-2 gap-px bg-border sm:grid-cols-3">
             <Stat label="Venue equity" value={fmtUsdPlain(acct.equity_usd ?? null)} />
-            <Stat label="USDC holding" value={fmtUsdPlain(acct.usdc_holding ?? null)} />
+            {acct.available_margin_usd != null && (
+              <Stat label="Available margin" value={fmtUsdPlain(acct.available_margin_usd)} />
+            )}
+            {acct.usdc_holding != null && (
+              <Stat label="USDC holding" value={fmtUsdPlain(acct.usdc_holding)} />
+            )}
             <Stat
               label="Unrealized PnL"
               value={fmtUsdSigned(acct.unrealized_pnl ?? null)}

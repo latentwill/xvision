@@ -1,12 +1,11 @@
 pub mod briefing;
-pub mod cline_recording;
 pub mod dispatch_capability;
 pub mod edge_predicate;
 pub mod embedder_choice;
 pub mod episodic;
 pub mod execute;
-pub mod execute_cline;
 pub mod filter_dispatch;
+pub mod genai_dispatch;
 pub mod llm;
 pub mod local_embedder;
 pub mod mechanistic_dispatch;
@@ -19,3 +18,4 @@ pub mod recovery;
 pub mod signal_cache;
 pub mod summarize;
 pub mod tool_call;
+pub mod trajectory_recording;

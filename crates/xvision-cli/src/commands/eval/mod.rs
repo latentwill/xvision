@@ -1016,9 +1016,6 @@ async fn preflight_bar_coverage(
 ) -> CliResult<()> {
     use xvision_engine::eval::bars::check_bar_coverage;
 
-    // Canonical non-warmup tag, matching `api::eval::load_bars_for_scenario`.
-    const HISTORICAL_DATA_SOURCE_TAG: &str = "alpaca-historical-v1";
-
     let scenario = api_scenario::get(ctx, scenario_id)
         .await
         .map_err(|e| api_to_cli("eval run (bar-coverage preflight: load scenario)", e))?;
@@ -1039,7 +1036,7 @@ async fn preflight_bar_coverage(
             granularity,
             start,
             end,
-            HISTORICAL_DATA_SOURCE_TAG,
+            scenario.data_source.historical_tag(),
         )
         .await
         .map_err(|e| api_to_cli("eval run (bar-coverage preflight)", e))?;
@@ -1082,11 +1079,12 @@ async fn preflight_bar_coverage(
             ));
         }
         msg.push_str(&format!(
-            "Fix: xvn bars fetch --asset {} --granularity {} --from {} --to {}\n",
+            "Fix: xvn bars fetch --asset {} --granularity {} --from {} --to {}{}\n",
             asset_pair,
             granularity.as_alpaca_str(),
             start.format("%Y-%m-%d"),
             end.format("%Y-%m-%d"),
+            super::bars::fetch_source_flag(&scenario.data_source),
         ));
         msg.push_str("(or pass --skip-bar-coverage-check to fetch the missing window on demand.)");
 
@@ -1338,20 +1336,13 @@ async fn run_cancel(args: CancelArgs) -> CliResult<()> {
     // picture in one shot.
     let mut outcomes: HashMap<String, String> = HashMap::new();
     let mut cancelled_ids: Vec<String> = Vec::new();
-    // U13: track whether any cancelled run's agentd sidecar could NOT be
-    // confirmed signaled (CancelOutcome::Unknown). Signaled / NoProcess both
-    // mean nothing is left lingering, so only Unknown warrants the advisory.
-    let mut any_agent_unknown = false;
     for id in &candidates {
-        match eval::cancel_with_outcome(&ctx, id).await {
-            Ok((run, agentd_outcome)) if run.status == RunStatus::Cancelled => {
+        match eval::cancel(&ctx, id).await {
+            Ok(run) if run.status == RunStatus::Cancelled => {
                 outcomes.insert(id.clone(), "cancelled".to_string());
                 cancelled_ids.push(id.clone());
-                if matches!(agentd_outcome, eval::CancelOutcome::Unknown) {
-                    any_agent_unknown = true;
-                }
             }
-            Ok((run, _)) => {
+            Ok(run) => {
                 // Shouldn't normally happen — the engine's cancel either
                 // returns Cancelled or errors. Record the observed status
                 // so the operator can see the divergence.
@@ -1377,24 +1368,12 @@ async fn run_cancel(args: CancelArgs) -> CliResult<()> {
         }
     }
 
-    // U13: surface a clear operator warning only when a cancelled run's agentd
-    // sidecar could NOT be confirmed killed. `eval::cancel_with_outcome` returns
-    // the per-run `CancelOutcome`: Signaled (SIGTERM sent) and NoProcess (no
-    // sidecar to kill) both mean nothing lingers; only Unknown (pid not tracked)
-    // means the agent process may still be running, so we print the restart hint.
-    let any_cancelled = !cancelled_ids.is_empty();
-    let agent_signaled = !any_agent_unknown;
-
     if args.json {
         let body = serde_json::json!({
             "cancelled_ids": cancelled_ids,
             "outcomes": outcomes,
-            "agent_signaled": agent_signaled,
         });
         crate::io::print_json(&body)?;
-        if any_cancelled && !agent_signaled {
-            emit_agent_unsignaled_warning();
-        }
         return Ok(());
     }
 
@@ -1409,21 +1388,7 @@ async fn run_cancel(args: CancelArgs) -> CliResult<()> {
     }
     println!();
     println!("Cancelled {} run(s).", cancelled_ids.len());
-    if any_cancelled && !agent_signaled {
-        emit_agent_unsignaled_warning();
-    }
     Ok(())
-}
-
-/// U13: stderr advisory printed after a cancel when we cannot confirm the
-/// agentd sidecar was signaled. Kept as a named helper so the exact wording is
-/// asserted by a unit test and reused on both the JSON and table paths.
-pub(crate) const AGENT_UNSIGNALED_WARNING: &str =
-    "Warning: Run marked cancelled, but the agent process may still be running. \
-     If the next eval is slow, restart the container.";
-
-fn emit_agent_unsignaled_warning() {
-    eprintln!("{AGENT_UNSIGNALED_WARNING}");
 }
 
 /// Composite stop: flatten open positions then cancel. Equivalent to the
@@ -3339,21 +3304,6 @@ mod tests {
         assert!(
             aliases.contains(&"list"),
             "expected `list` visible alias on `xvn bars ls`; aliases: {aliases:?}",
-        );
-    }
-
-    /// U13: the cancel advisory wording must name both the "may still be
-    /// running" condition and the container-restart remedy. The exact text is
-    /// load-bearing for operators grepping logs, so pin it.
-    #[test]
-    fn agent_unsignaled_warning_wording() {
-        assert!(
-            AGENT_UNSIGNALED_WARNING.contains("may still be running"),
-            "warning must flag the live-process risk: {AGENT_UNSIGNALED_WARNING}"
-        );
-        assert!(
-            AGENT_UNSIGNALED_WARNING.contains("restart the container"),
-            "warning must give the remedy: {AGENT_UNSIGNALED_WARNING}"
         );
     }
 

@@ -23,6 +23,12 @@ use xvision_core::providers::Catalog;
 use xvision_memory::types::Namespace;
 use xvision_observability::Redactor;
 
+mod native;
+pub use native::{
+    execute_slot_native, strip_and_capture_think_blocks, NativeRuntimeError, NativeSlotInput,
+    NativeToolExecutor, TrajectoryMode,
+};
+
 /// Hard cap on the number of tool-use round-trips inside `execute_slot`.
 /// A pathological model that always emits `ToolUse` (no `EndTurn`) would
 /// otherwise loop until the upstream LLM budget or wall clock ran out —
@@ -223,6 +229,13 @@ pub struct SlotInput<'a> {
 }
 
 pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmResponse> {
+    run_loop(input, None).await
+}
+
+async fn run_loop(
+    input: SlotInput<'_>,
+    native: Option<&Arc<native::NativeRun>>,
+) -> anyhow::Result<LlmResponse> {
     // agent-error-feedback-self-healing: pull the broker feedback
     // out of `upstream_inputs` BEFORE serialising the JSON dump so
     // the diagnostic lands in the proper ToolResult carrier instead
@@ -255,16 +268,22 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
         inputs_for_prompt
     };
 
-    let decision_asset = current_decision_asset(&inputs_for_prompt).map(str::to_string);
-
+    let decision_asset = current_decision_asset(&input.upstream_inputs);
+    let lifecycle = native.is_some() && input.response_schema.is_some();
+    let instruction = if lifecycle {
+        native::decision_instruction()
+    } else {
+        "Follow the slot's instructions. You may call tools to fetch additional data for the current decision asset only; emit your final decision as JSON."
+    };
     let initial_user = format!(
-        "Inputs:\n{}\n\nFollow the slot's instructions. You may call tools \
-         to fetch additional data for the current decision asset only; emit \
-         your final decision as JSON.",
+        "Inputs:\n{}\n\n{instruction}",
         serde_json::to_string_pretty(&inputs_for_prompt)?
     );
-
-    let tool_defs = tool_call::definitions_for_slot(&input.slot.allowed_tools, &input.tools);
+    let allowed = native.map_or(&input.slot.allowed_tools, |n| &n.allowed_tools);
+    let tool_defs = match native {
+        Some(_) => native::definitions(allowed, &input.tools, input.response_schema.as_ref()),
+        None => tool_call::definitions_for_slot(allowed, &input.tools),
+    };
 
     let mut messages: Vec<Message> = Vec::with_capacity(3);
 
@@ -423,6 +442,7 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
     // `repeated_tool_failure` error injected as the tool_result so the
     // model sees the block instead of looping.
     let mut repeated_failures = crate::agent::recovery::RepeatedToolFailureTracker::new();
+    let mut repairing_decision = false;
 
     loop {
         if iterations >= MAX_TOOL_LOOP_ITERATIONS {
@@ -454,10 +474,16 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
             max_tokens: dispatcher_max_tokens,
             tools: tool_defs.clone(),
             temperature: dispatcher_temperature,
-            response_schema: input
-                .response_schema
-                .clone()
-                .or_else(|| response_schema_for_slot(input.slot)),
+            // Native decisions are constrained by the lifecycle tool schema, not
+            // a simultaneous provider JSON response format (incompatible with tools).
+            response_schema: if native.is_some() {
+                None
+            } else {
+                input
+                    .response_schema
+                    .clone()
+                    .or_else(|| response_schema_for_slot(input.slot))
+            },
             // F-8: the dispatcher evaluates the prompt-cache trigger
             // (env XVN_PROMPT_CACHE=1 + non-empty system_prompt +
             // bar_history > 1 entry) and emits cache_control on the
@@ -467,159 +493,38 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
             force_json: false,
         };
 
-        // Open a ModelCall span around this dispatch iteration. Per
-        // qa-eval-observability-wiring (2026-05-17): the operator's
-        // `[unclassified] error decoding response body` from an eval
-        // run never appeared in the trace because the engine's
-        // dispatch path had no observability emission. Now every
-        // round-trip is bracketed by SpanStarted / SpanFinished, and
-        // failures land as `status=error` with the dispatch error
-        // message in `error_json` so `SpanInspector` (PR #238) renders
-        // it.
-        let model_str = req.model.clone();
-        let provider_str = input
-            .slot
-            .provider
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string());
-        let span_id = fresh_span_id();
-        // Compute prompt_hash before `req` is moved into `dispatch.complete(req)`.
-        // The digest is deterministic over (system_prompt, messages, tools)
-        // and prefixed `sha256:` for explicit algorithm tagging.
-        let prompt_hash = crate::agent::observability::compute_prompt_hash(&req);
-        // `harness-payload-blob-write`: keep a clone of the prompt so
-        // `emit_model_call_finished_with_payloads` can persist it
-        // under FullDebug / Redacted retention. The clone is cheap
-        // (Arc-shared strings + Vecs) and only retained until the
-        // companion emit closes the span, then dropped. Under
-        // HashOnly retention the emitter never reads the bytes, so
-        // the work is wasted by ~one clone per dispatch — acceptable
-        // tradeoff vs. routing the request back through the emitter.
-        let prompt_for_blob: Option<crate::agent::llm::LlmRequest> = input.obs.as_ref().map(|_| req.clone());
-        if let Some(obs) = input.obs.as_ref() {
-            obs.emit_model_call_started(
-                &span_id,
-                None,
-                &provider_str,
-                &model_str,
-                Some(&input.slot.role),
-                input.trace_name.as_deref(),
-                input.trace_attrs.as_ref(),
-            )
-            .await;
-        }
-
-        let resp = match input.dispatch.complete(req).await {
-            Ok(r) => r,
-            Err(e) => {
-                if let Some(obs) = input.obs.as_ref() {
-                    let msg = format!("{e:#}");
-                    obs.emit_span_finished_error(&span_id, &msg).await;
-                }
-                // F-5 phase-2c (`harness-recovery-context-overflow`):
-                // when the dispatcher's error classifies as
-                // ContextOverflow AND a catalog is wired AND the
-                // catalog has a model with pricing, summarize the
-                // history through a cheap-model dispatch and retry
-                // ONCE. Recovery is bounded — second failure is
-                // terminal and surfaces the second error, NOT the
-                // summarize error. The same dispatch + model are used
-                // on the retry (cycle_id stays; cache key is
-                // implicitly recomputed because messages changed).
-                let class = classify(&e);
-                if matches!(class, FailureClass::ContextOverflow { .. }) {
-                    match try_context_overflow_recovery(
-                        &input,
-                        &assembled_system_prompt,
-                        &tool_defs,
-                        &messages,
-                        dispatcher_max_tokens,
-                        dispatcher_temperature,
-                    )
-                    .await?
-                    {
-                        Some(recovered) => {
-                            // Recovery succeeded — flow the response
-                            // back into the normal loop body. Tokens
-                            // and stop_reason are accumulated below
-                            // alongside the success-path bookkeeping.
-                            // The retry's ModelCall span is already
-                            // emitted inside
-                            // `try_context_overflow_recovery`.
-                            recovered
-                        }
-                        None => {
-                            // Catalog absent / no cheap model — surface
-                            // original error.
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    return Err(e);
-                }
-            }
-        };
-        // Accumulate assistant text once; reused for the streaming
-        // delta bridge and the response_hash.
-        let assistant_text: String = {
-            use crate::agent::llm::ContentBlock;
-            resp.content
-                .iter()
-                .filter_map(|c| match c {
-                    ContentBlock::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("")
-        };
-        let response_hash = if assistant_text.is_empty() {
-            None
+        let mut resp = if let Some(run) = native {
+            run.turn(req, input.catalog.as_deref()).await?
         } else {
-            Some(crate::agent::observability::compute_response_hash(
-                &assistant_text,
-            ))
+            legacy_turn(&input, req).await?
         };
-        // Bridge to the trace dock's streaming pull-quote: emit the
-        // accumulated assistant text as a single `AssistantTextDelta`
-        // before closing the span so `SpanInspector` renders the body
-        // even though the underlying dispatch is non-streaming today.
-        // Real chunked SSE on AnthropicDispatch / OpenaiCompatDispatch
-        // is a follow-up — when they emit per-chunk deltas the frontend
-        // already accumulates into the same slot.
-        //
-        // Retention is enforced inside `emit_assistant_text_delta`: when
-        // the active policy is anything other than FullDebug +
-        // store_responses, the body is suppressed at the source. We
-        // still publish the event so the dashboard can update span
-        // counts, just without raw text.
-        if let Some(obs) = input.obs.as_ref() {
-            if !assistant_text.is_empty() {
-                obs.emit_assistant_text_delta(&span_id, &assistant_text).await;
-            }
-        }
-        if let Some(obs) = input.obs.as_ref() {
-            obs.emit_model_call_finished_with_payloads(
-                &span_id,
-                &provider_str,
-                &model_str,
-                Some(resp.input_tokens),
-                Some(resp.output_tokens),
-                None,
-                prompt_hash,
-                response_hash,
-                prompt_for_blob.as_ref(),
-                if assistant_text.is_empty() {
-                    None
-                } else {
-                    Some(assistant_text.as_str())
-                },
-            )
-            .await;
-            obs.emit_span_finished_ok(&span_id).await;
-        }
         total_input_tokens = total_input_tokens.saturating_add(resp.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(resp.output_tokens);
         last_stop_reason = resp.stop_reason;
+        if let Some(run) = native {
+            (total_input_tokens, total_output_tokens) = run.tokens();
+            if let Some(schema) = &input.response_schema {
+                match run.decision(&resp, schema, &input.upstream_inputs).await? {
+                    native::Decision::Accepted(text) => {
+                        resp.content = vec![ContentBlock::Text { text }];
+                        resp.stop_reason = StopReason::EndTurn;
+                    }
+                    native::Decision::Continue if !repairing_decision => {}
+                    _ if repairing_decision => return Err(NativeRuntimeError::NoDecision.into()),
+                    _ => {
+                        repairing_decision = true;
+                        messages.push(Message {
+                            role: "assistant".into(),
+                            content: resp.content,
+                        });
+                        messages.push(Message::user_text(native::repair_prompt(schema)));
+                        iterations += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let assistant_text = resp.text();
 
         let uses = tool_call::tool_uses(&resp.content);
 
@@ -627,7 +532,12 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
         // MaxTokens (defensive — Anthropic shouldn't emit ToolUse with
         // those stop reasons, but we trust the stop_reason as the
         // authoritative signal).
-        if uses.is_empty() || matches!(resp.stop_reason, StopReason::EndTurn | StopReason::MaxTokens) {
+        if uses.is_empty()
+            || (native.is_none() && matches!(resp.stop_reason, StopReason::EndTurn | StopReason::MaxTokens))
+        {
+            if let Some(run) = native.filter(|_| !lifecycle) {
+                run.terminal(&assistant_text).await?;
+            }
             // V2D: record the final decision text into the slot's
             // namespace. No-op when memory is None / Off / no embedder.
             if let Some(recorder) = &input.memory {
@@ -814,6 +724,11 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
             // scrubbed before the row is persisted. Closed on the
             // matching `emit_tool_call_finished` / `_failed` below.
             let tool_span_id = fresh_span_id();
+            let mut cancellation = native::SpanGuard::new(
+                input.obs.as_ref().filter(|_| native.is_some()),
+                &tool_span_id,
+                true,
+            );
             let tool_started_at = std::time::Instant::now();
             if let Some(obs) = input.obs.as_ref() {
                 // Pass RAW args — `emit_tool_call_started_with_payload`
@@ -830,10 +745,9 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
             // (tool_name, input_hash) pair has already tripped the
             // repeated-failure block. The model receives a structured
             // `repeated_tool_failure` tool_result.
-            let allowed = input.slot.allowed_tools.iter().any(|name| name == &tu_name);
+            let allowed = allowed.iter().any(|name| name == &tu_name);
             let blocked = repeated_failures.is_blocked(&tu_name, &tu_input);
-            let asset_mismatch =
-                market_data_tool_asset_mismatch(&tu_name, &tu_input, decision_asset.as_deref());
+            let asset_mismatch = market_data_tool_asset_mismatch(&tu_name, &tu_input, decision_asset);
             // im2r.12 / adversarial review: signal tools (Nansen/Elfa) MUST
             // only fire through the gated dispatch (`ToolRegistryDispatch`),
             // which enforces forward-only mode routing, strips/injects
@@ -847,7 +761,7 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
                     format!("tool error: tool '{tu_name}' is not allowed for this slot"),
                     Some(true),
                 )
-            } else if signal_gated {
+            } else if signal_gated && !native.is_some_and(|n| n.tool_executor.is_some() || n.is_replay()) {
                 (
                     format!(
                         "tool error: signal tool '{tu_name}' requires the gated dispatch runtime \
@@ -859,8 +773,17 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
                 (message, Some(true))
             } else if blocked {
                 (repeated_tool_failure_result(&tu_name), Some(true))
+            } else if let Some(replay) = native.and_then(|run| run.replay.as_deref()) {
+                replay.tool_result(&tu_id)?
             } else {
-                match tool_call::invoke(&tu_name, tu_input.clone(), input.tools.clone()).await {
+                let result = if let Some(exec) = native.and_then(|run| run.tool_executor.as_ref()) {
+                    exec.invoke(&tu_name, tu_input.clone())
+                        .await
+                        .map(|value| value.to_string())
+                } else {
+                    tool_call::invoke(&tu_name, tu_input.clone(), input.tools.clone()).await
+                };
+                match result {
                     Ok(s) => (s, None),
                     Err(e) => {
                         let count = repeated_failures.record_failure(&tu_name, &tu_input);
@@ -946,6 +869,10 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
                 )
                 .await;
             }
+            cancellation.disarm();
+            if let Some(run) = native {
+                run.tool_result(&tu_id, &content, is_error == Some(true)).await?;
+            }
             results.push(ContentBlock::ToolResult {
                 tool_use_id: tu_id,
                 content,
@@ -959,6 +886,71 @@ pub async fn execute_slot<'a>(input: SlotInput<'a>) -> anyhow::Result<LlmRespons
 
         iterations += 1;
     }
+}
+
+async fn legacy_turn(input: &SlotInput<'_>, req: LlmRequest) -> anyhow::Result<LlmResponse> {
+    if input.obs.is_none() && input.catalog.is_none() {
+        return input.dispatch.complete(req).await;
+    }
+    let provider = input.slot.provider.as_deref().unwrap_or("unknown");
+    let span = fresh_span_id();
+    if let Some(obs) = &input.obs {
+        obs.emit_model_call_started(
+            &span,
+            None,
+            provider,
+            &req.model,
+            Some(&input.slot.role),
+            input.trace_name.as_deref(),
+            input.trace_attrs.as_ref(),
+        )
+        .await;
+    }
+    let resp = match input.dispatch.complete(req.clone()).await {
+        Ok(resp) => resp,
+        Err(error) => {
+            if let Some(obs) = &input.obs {
+                obs.emit_span_finished_error(&span, &format!("{error:#}")).await;
+            }
+            if matches!(classify(&error), FailureClass::ContextOverflow { .. }) {
+                if let Some(resp) = try_context_overflow_recovery(
+                    input,
+                    &req.system_prompt,
+                    &req.tools,
+                    &req.messages,
+                    req.max_tokens,
+                    req.temperature,
+                )
+                .await?
+                {
+                    return Ok(resp);
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some(obs) = &input.obs {
+        let text = resp.text();
+        let body = (!text.is_empty()).then_some(text.as_str());
+        if let Some(body) = body {
+            obs.emit_assistant_text_delta(&span, body).await;
+        }
+        obs.emit_model_call_finished_with_payloads(
+            &span,
+            provider,
+            &req.model,
+            Some(resp.input_tokens),
+            Some(resp.output_tokens),
+            None,
+            crate::agent::observability::compute_prompt_hash(&req),
+            body.map(crate::agent::observability::compute_response_hash),
+            Some(&req),
+            body,
+        )
+        .await;
+        obs.emit_span_finished_ok(&span).await;
+    }
+    Ok(resp)
 }
 
 /// F-5 phase-2c recovery seam: summarize the conversation history

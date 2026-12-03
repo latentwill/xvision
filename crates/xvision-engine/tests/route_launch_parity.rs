@@ -400,6 +400,7 @@ async fn direct_run_with_deps_rejects_saved_unlaunchable_route_before_creating_r
         eval_request(strategy_id),
         None,
         hold_dispatch(),
+        None,
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         Arc::new(ToolRegistry::empty()),
     )

@@ -205,11 +205,23 @@ pub async fn chart(
 
 /// `GET /api/scenarios/preview` — transient chart payload for the
 /// new-scenario wizard. No DB row is created. Query params:
-/// asset, from (YYYY-MM-DD), to, granularity, baseline (bool, optional).
+/// asset, from (YYYY-MM-DD), to, granularity, baseline and data_source (alpaca or aster).
 pub async fn preview(
     State(state): State<AppState>,
-    axum::extract::Query(q): axum::extract::Query<chart_api::PreviewQuery>,
+    axum::extract::Query(mut q): axum::extract::Query<chart_api::PreviewQuery>,
 ) -> Result<Json<chart_api::ScenarioPreviewPayload>, DashboardError> {
+    if q.data_source.as_deref() == Some("aster") {
+        // Match `xvn bars fetch --source aster`: explicit stablecoin quotes
+        // use compact cache keys, while bare tickers use the default USD pair.
+        q.asset = q.asset.trim().to_ascii_uppercase();
+        if let Some((base, quote)) = q.asset.split_once(['/', '-']) {
+            if matches!(quote, "USDC" | "USDT") && !base.is_empty() {
+                q.asset = format!("{base}{quote}");
+            } else if quote == "USD" {
+                q.asset = format!("{base}/USD");
+            }
+        }
+    }
     let payload = chart_api::build_scenario_preview(&state.api_context(), q).await?;
     Ok(Json(payload))
 }

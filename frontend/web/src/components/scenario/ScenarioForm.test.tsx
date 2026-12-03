@@ -54,6 +54,37 @@ describe("ScenarioForm", () => {
     );
   });
 
+  it("uses Aster historical bars and perp fees when Aster is selected", () => {
+    const onSubmit = vi.fn<(request: CreateScenarioRequest) => void>();
+    const onDraftChange = vi.fn();
+    render(<ScenarioForm onSubmit={onSubmit} onDraftChange={onDraftChange} initial={{ ...withDateRange(), display_name: "BTC perps" }} />);
+    expect(onDraftChange).toHaveBeenLastCalledWith(expect.objectContaining({ data_source: "alpaca" }));
+    fireEvent.click(screen.getByLabelText("Scenario venue"));
+    fireEvent.click(screen.getByRole("option", { name: "Aster Perps" }));
+    expect(onDraftChange).toHaveBeenLastCalledWith(expect.objectContaining({ data_source: "aster" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create →" }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      data_source: { type: "AsterHistorical" },
+      venue: expect.objectContaining({ venue: "Aster", fees: { maker_bps: 1, taker_bps: 4 } }),
+    }));
+  });
+
+  it.each([
+    ["Fees maker (bps)", "1.5"],
+    ["Fees taker (bps)", "3.5"],
+    ["Fees taker (bps)", "-1"],
+    ["Fees maker (bps)", "4294967296"],
+  ])("rejects %s = %s even after Advanced is collapsed", (label, value) => {
+    const onSubmit = vi.fn();
+    render(<ScenarioForm onSubmit={onSubmit} initial={{ ...withDateRange(), display_name: "Fees" }} />);
+    fireEvent.click(screen.getByRole("button", { name: /Advanced/ }));
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    fireEvent.click(screen.getByRole("button", { name: /Advanced/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Create →" }));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByText(/Fees must be whole numbers/)).toBeInTheDocument();
+  });
+
 
   it("submits a typed tag draft without requiring Enter", () => {
     const onSubmit = vi.fn();

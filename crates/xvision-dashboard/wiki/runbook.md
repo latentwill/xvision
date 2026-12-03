@@ -12,11 +12,11 @@ Shipped with the `qa-dashboard-auth-hardening` wave. The dashboard uses a
 2. **Inner layer** (`require_auth.rs` / `require_auth_middleware`) —
    per-route session validation on mutating endpoints. If no operator
    password has been set in the `dashboard_auth` table, all requests pass
-   through. Once a password IS configured (via the Settings UI), mutating
-   routes require the password presented as `Authorization: Bearer
-   <password>`, the `x-xvision-token` header, or the
-   `xvn_dashboard_password` cookie. Read-only GET routes are exempt from
-   the inner layer but still pass through the outer gate.
+   through. Once a password IS configured (via the Settings UI), gated
+   routes require the signed `xvn_dashboard_login` cookie (set by
+   `POST /api/auth/login`) or the password presented as `Authorization:
+   Bearer <password>` or the `x-xvision-token` header. See "Inner auth
+   layer" below.
 ### When auth applies
 
 The dashboard inspects its bind address at startup:
@@ -27,7 +27,37 @@ The dashboard inspects its bind address at startup:
 | `0.0.0.0:<port>`, `::`, public IPs | Non-loopback. `XVN_DASHBOARD_TOKEN` must be set; the process refuses to start without it. |
 
 Loopback connections from the local machine bypass the gate even on a
-non-loopback bind, so SSH tunneling stays frictionless.
+non-loopback bind, so SSH tunneling stays frictionless. A loopback request
+that carries `X-Forwarded-For`, `Forwarded` or `X-Real-IP` does **not**
+bypass anything: it came through a reverse proxy on the same host, so it must
+present the token (and the password, if one is set). If you put a reverse
+proxy in front of a loopback bind, set an operator password.
+
+### Allowed host names
+
+Every request passes a `Host` check first (`host_guard.rs`), which blocks DNS
+rebinding: a hostile web page that points its own DNS name at `127.0.0.1`.
+The dashboard answers only to:
+
+- `localhost`, `127.0.0.1` and `[::1]` (any port, so the Vite dev proxy works)
+- the bind IP, when you bind one specific address (for example a tailnet IP)
+- the names in `XVN_DASHBOARD_ALLOWED_HOSTS`, comma-separated. An entry with
+  a port must match exactly; an entry without a port matches any port.
+
+```bash
+export XVN_DASHBOARD_ALLOWED_HOSTS="xvision.example.com,box.tailnet.ts.net"
+```
+
+Other hosts get HTTP 421. Behind a reverse proxy, the proxy must forward the
+original `Host` (Traefik, Caddy and cloudflared do by default; nginx needs
+`proxy_set_header Host $host;`). On a `0.0.0.0` bind without
+`XVN_DASHBOARD_ALLOWED_HOSTS` the dashboard logs a warning at startup, and
+only `localhost` URLs work.
+
+State-changing requests (POST, PUT, PATCH, DELETE) from a browser must also be
+same-origin: `Sec-Fetch-Site` must be `same-origin` (or `none`) and `Origin`
+must equal the `Host`. Otherwise the answer is HTTP 403. Clients that send
+neither header (curl, the CLI) are not affected.
 
 ### Configuring the shared secret
 
@@ -78,23 +108,38 @@ settings) behind an operator-chosen password. Configuration:
    `password_set: false` so the frontend skips the auth prompt.
 
 2. **Password configured** — set via the Settings → Auth tab in the dashboard
-   UI, or directly in SQLite:
-   ```sql
-   INSERT OR REPLACE INTO dashboard_auth (key, value)
-   VALUES ('password_hash', '<sha256-hex-of-password>');
+   UI, or with the API:
+   ```bash
+   curl -X PUT http://127.0.0.1:8788/api/settings/dashboard-auth \
+     -H 'content-type: application/json' -d '{"password": "<new password>"}'
    ```
-   Once set, every mutating request must present the password via one of the
-   four channels (same ones as the outer gate, but using the
-   `xvn_dashboard_password` cookie instead of `xvn_dashboard_token`).
+   The password is stored as an argon2id hash with a random salt. Hashes
+   from older releases (unsalted SHA-256) still work; the next successful
+   login replaces them with argon2id.
 
-On successful authentication the inner layer sets a 24-hour
-`xvn_dashboard_password` cookie so the browser doesn't re-prompt on every
-request. Failed authentication returns HTTP 401 with
-`{"error": "unauthenticated"}`. Loopback connections bypass the inner layer
-just as they bypass the outer gate.
+   Once set, a gated request must present one of:
+   - the `xvn_dashboard_login` cookie, which `POST /api/auth/login` sets
+     after a correct password. It is signed (HMAC) and lasts 24 hours. It
+     never contains the password. It stops working when the password
+     changes or the dashboard process restarts (log in again).
+   - the password in `Authorization: Bearer <password>` or
+     `X-Xvision-Token: <password>` (API clients).
+
+   The password is **not** accepted in the `?token=` query string (that
+   channel is only for the outer `XVN_DASHBOARD_TOKEN`). The old
+   `xvn_dashboard_password` cookie, which held the plaintext password, is no
+   longer read; login clears it.
+
+Failed authentication returns HTTP 401 with `{"error": "unauthenticated"}`.
+After 5 failed password attempts from one IP (login, password change, or
+header auth) that IP gets HTTP 429 for 5 minutes. Behind a reverse proxy all
+clients share the proxy's IP, so the lockout applies to all of them. Loopback
+connections bypass the inner layer just as they bypass the outer gate (unless
+they carry a proxy forwarding header).
 
 Read-only GET routes (`/api/agents`, `/api/eval-runs`, `/api/health`, etc.)
-are **exempt** from the inner layer — they only pass through the outer gate.
+also pass through the inner layer. Only the auth routes (`/api/auth/*` and
+`/api/settings/dashboard-auth`) and the public x402 routes are exempt.
 
 ### CLI jobs allowlist
 
@@ -107,18 +152,20 @@ creation (`strategy create` / `strategy new`). Unscoped writes
 (`fire-trade`, `close-position`, `migrate`, `dashboard`, `mcp`) are denied. The authoritative list is
 `crates/xvision-dashboard/src/cli_jobs/allowlist.rs`.
 
-To turn the policy into a **full bypass** on a trusted dev node:
+To turn the policy into a **full bypass** on a trusted dev machine:
 
 ```bash
 export XVN_DASHBOARD_CLI_DEVMODE=1   # accepts 1 or true
+xvn dashboard serve --bind 127.0.0.1:8788
 ```
 
 In full-bypass mode **every** argv is accepted — including the live-trade
 (`fire-trade`, `close-position`) and host-admin (`migrate`, `dashboard`,
-`mcp`) verbs. Only set this on a dev node that (a) has no live broker
-credentials and (b) is reachable solely from a trusted tailnet. It does NOT
-replace the auth gate — non-loopback binds still require `XVN_DASHBOARD_TOKEN`
-regardless of CLI devmode.
+`mcp`) verbs. The flag is read once at startup and works **only on a loopback
+bind** (`127.0.0.1` or `::1`). On any other bind (including `0.0.0.0` in
+Docker) the dashboard logs an error and ignores it. When it is on, the
+dashboard prints a warning at startup. Only set it on a dev machine with no
+live broker credentials. It does NOT replace the auth layers.
 
 ### Danger-op typed phrases
 

@@ -60,6 +60,42 @@ pub enum ExitReason {
     Manual,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VetoDemo {
+    pub direction: String,
+    pub signal_name: String,
+    pub features_json: String,
+    pub action: String,
+    pub size_mult: f64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rationale: String,
+}
+
+fn default_veto_enabled() -> bool {
+    true
+}
+
+fn default_max_size_mult() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VetoSlotConfig {
+    #[serde(default = "default_veto_enabled")]
+    pub enabled: bool,
+    pub provider: String,
+    pub model: String,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub demos: Vec<VetoDemo>,
+    #[serde(default = "default_max_size_mult")]
+    pub max_size_mult: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_optimizer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct MechanisticConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -71,6 +107,9 @@ pub struct MechanisticConfig {
     /// flat-to-position entries. Close policies remain active at all times.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_session_utc: Option<String>,
+    /// Optional Stage-B DSPy causal veto/sizing overlay evaluated on flat entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub veto_slot: Option<VetoSlotConfig>,
 }
 
 impl MechanisticConfig {
@@ -136,6 +175,7 @@ mod tests {
             }],
             close_policies: vec![],
             entry_session_utc: None,
+            veto_slot: None,
         };
         assert!(cfg.has_rules());
     }
@@ -146,6 +186,7 @@ mod tests {
             entry_rules: vec![],
             close_policies: vec![ClosePolicy::StopLoss { pct: 2.0 }],
             entry_session_utc: None,
+            veto_slot: None,
         };
         assert!(cfg.has_rules());
     }
@@ -176,6 +217,7 @@ mod tests {
             ],
             close_policies: vec![],
             entry_session_utc: None,
+            veto_slot: None,
         };
         let context = serde_json::json!({
             "filter_context": {"context": {"close": 90.0, "ema_21": 100.0}}

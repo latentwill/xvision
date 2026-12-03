@@ -3527,7 +3527,7 @@ async fn run_inline(id: &str, fixture: &str, decisions: u32, mock: bool) -> CliR
             // runtime (no sidecar wired); the eval entry point is the only
             // caller that selects Cline.
             runtime: Default::default(),
-            cline: None,
+            native: None,
             // WS-17: rehearsal path has no observability emitter / decision
             // span — reasoning (if any) emits top-level.
             model_call_span_id: None,

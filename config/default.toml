@@ -4,15 +4,8 @@
 # (or the compatibility alias XVN_CONFIG=path/to/override.toml), or
 # XVN_<SECTION>_<KEY>=value (e.g. XVN_TRADER_TEMPERATURE=0.4 for forward paper).
 
-# Agent runtime for LLM-backed slots. "cline" routes every slot dispatch
-# through the xvision-agentd sidecar (the unified live + eval + replay + optimizer
-# path); the sidecar binary is resolved from XVN_AGENTD_BIN (set in the deploy
-# image, which builds the sidecar in its agentd stage). "cline" is now the ONLY
-# valid value: the legacy llm-dispatch trader path and the XVN_EMERGENCY_LLM_DISPATCH
-# emergency rollback were RETIRED (2026-06-14) — a missing XVN_AGENTD_BIN or an
-# unlaunchable sidecar is a HARD ERROR with an actionable message, NOT a silent
-# fallback. (The LlmDispatch trait still backs the optimizer mutator/judge.)
-agent_runtime = "cline"
+# LLM-backed slots run in-process in live, eval, replay and optimizer runs.
+agent_runtime = "native"
 
 [runtime]
 mode        = "backtest"        # backtest | paper | live

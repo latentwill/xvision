@@ -539,6 +539,10 @@ pub struct IndicatorRef {
     pub name: IndicatorName,
     /// `None` only when `name` is periodless. Validator enforces this.
     pub period: Option<u32>,
+    /// Optional higher timeframe (`"4h"`, `"8h"`, `"1d"`, `"1w"`).
+    /// `None` evaluates on the filter's base timeframe.
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub timeframe: Option<Timeframe>,
     /// Bar-relative offset for v1.5 plugins (positive = future). v1 has
     /// no DSL syntax for this; the validator rejects any `Some(n)` with
     /// `n > 0` (`E_FILTER_FUTURE_LEAK`). Skipped on serialize when `None`
@@ -550,9 +554,15 @@ pub struct IndicatorRef {
 impl IndicatorRef {
     /// Build a `close` reference.
     pub fn close() -> Self {
+        Self::periodless(IndicatorName::Close)
+    }
+
+    /// Build a periodless indicator reference.
+    pub fn periodless(name: IndicatorName) -> Self {
         Self {
-            name: IndicatorName::Close,
+            name,
             period: None,
+            timeframe: None,
             bar_offset: None,
         }
     }
@@ -562,20 +572,53 @@ impl IndicatorRef {
         Self {
             name,
             period: Some(period),
+            timeframe: None,
             bar_offset: None,
         }
     }
 
-    /// Parse the DSL token form (`"ema_20"`, `"rsi_14"`, `"macd_line"`,
-    /// `"bb_upper_20"`, `"close"`) into an `IndicatorRef`. Future-bar syntax (`+N`) is
-    /// rejected here so the parser layer prevents `E_FILTER_FUTURE_LEAK`
-    /// from reaching validation through DSL input.
+    /// Attach an explicit timeframe (e.g. `"4h"`, `"1d"`) to this reference.
+    pub fn with_timeframe(mut self, timeframe: Timeframe) -> Self {
+        self.timeframe = Some(timeframe);
+        self
+    }
+
+    fn htf_token_prefix(tf: &str) -> Option<&'static str> {
+        match tf.trim().to_ascii_lowercase().as_str() {
+            "4h" | "h4" | "240m" => Some("h4_"),
+            "8h" | "h8" | "480m" => Some("h8_"),
+            "1d" | "d1" | "1day" | "1440m" => Some("d1_"),
+            "1w" | "w1" | "1week" => Some("w1_"),
+            _ => None,
+        }
+    }
+
+    /// Parse the DSL token form (`"ema_20"`, `"rsi_14"`, `"h4_ema_50"`, `"close"`)
+    /// into an `IndicatorRef`. Future-bar syntax (`+N`) and nested HTF prefixes
+    /// are rejected here.
     pub fn parse_dsl(token: &str) -> Result<Self, ParseError> {
-        let path = format!("indicator '{}'", token);
+        let (timeframe, base_token) = if let Some(rest) = token.strip_prefix("h4_") {
+            (Some(Timeframe::from("4h")), rest)
+        } else if let Some(rest) = token.strip_prefix("h8_") {
+            (Some(Timeframe::from("8h")), rest)
+        } else if let Some(rest) = token.strip_prefix("d1_") {
+            (Some(Timeframe::from("1d")), rest)
+        } else if let Some(rest) = token.strip_prefix("w1_") {
+            (Some(Timeframe::from("1w")), rest)
+        } else {
+            (None, token)
+        };
+        let mut parsed = Self::parse_base_dsl(base_token, token)?;
+        parsed.timeframe = timeframe;
+        Ok(parsed)
+    }
+
+    fn parse_base_dsl(token: &str, full_token: &str) -> Result<Self, ParseError> {
+        let path = format!("indicator '{}'", full_token);
         if token.contains('+') {
             return Err(ParseError::IndicatorDsl {
                 path: path.clone(),
-                token: token.to_string(),
+                token: full_token.to_string(),
             });
         }
         if let Some(name) = match token {
@@ -621,11 +664,7 @@ impl IndicatorRef {
             }
             _ => None,
         } {
-            return Ok(Self {
-                name,
-                period: None,
-                bar_offset: None,
-            });
+            return Ok(Self::periodless(name));
         }
         // WU5: three-part token parsers — `supertrend_<period>_<mult×10>`,
         // `pivot_high_<left>_<right>`, `pivot_low_<left>_<right>`.
@@ -761,7 +800,7 @@ impl IndicatorRef {
     /// Render to the DSL token form. Mirror of `parse_dsl`. Does not
     /// emit `bar_offset` because no DSL syntax exists for it in v1.
     pub fn to_dsl(&self) -> String {
-        match (self.name, self.period) {
+        let base = match (self.name, self.period) {
             (IndicatorName::Close, _) => "close".to_string(),
             // WU5: three-part packed tokens — unpack and re-emit.
             (IndicatorName::SuperTrend, Some(packed)) => {
@@ -781,6 +820,10 @@ impl IndicatorRef {
             }
             (name, Some(p)) => format!("{}_{}", name.dsl_prefix(), p),
             (name, None) => name.dsl_prefix().to_string(),
+        };
+        match self.timeframe.as_ref().and_then(|tf| Self::htf_token_prefix(tf.as_str())) {
+            Some(prefix) => format!("{prefix}{base}"),
+            None => base,
         }
     }
 }

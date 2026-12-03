@@ -25,8 +25,9 @@ const barsFetchStub = {
   errorText: null,
   job: undefined,
 };
+const barsFetchMock = vi.fn((_spec: unknown) => barsFetchStub);
 vi.mock("@/components/scenario/useBarsFetchJob", () => ({
-  useBarsFetchJob: () => barsFetchStub,
+  useBarsFetchJob: (spec: unknown) => barsFetchMock(spec),
 }));
 
 const getScenarioPreviewMock = vi.fn();
@@ -36,21 +37,13 @@ vi.mock("@/api/chart", () => ({
 
 import { WizardPreviewChartV2Container } from "./WizardPreviewChartV2Container";
 
-function renderContainer(props: {
-  asset: string;
-  from: string;
-  to: string;
-  granularity: string;
-  includeBaseline?: boolean;
-}) {
+function renderContainer(props: React.ComponentProps<typeof WizardPreviewChartV2Container>) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
-    <QueryClientProvider client={client}>
-      <WizardPreviewChartV2Container {...props} />
-    </QueryClientProvider>,
-  );
+  return render(<WizardPreviewChartV2Container {...props} />, {
+    wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+  });
 }
 
 describe("WizardPreviewChartV2Container", () => {
@@ -91,12 +84,14 @@ describe("WizardPreviewChartV2Container", () => {
       baseline_equity: null,
     });
 
-    renderContainer({
+    const props = {
       asset: "BTC",
       from: "2024-01-01",
       to: "2024-02-01",
       granularity: "1h",
-    });
+      data_source: "alpaca",
+    } as const;
+    const view = renderContainer(props);
 
     fireEvent.click(await screen.findByTestId("wizard-preview-show"));
 
@@ -105,10 +100,20 @@ describe("WizardPreviewChartV2Container", () => {
         screen.getByTestId("wizard-preview-chart-v2"),
       ).toBeInTheDocument(),
     );
-    expect(getScenarioPreviewMock).toHaveBeenCalled();
+    expect(getScenarioPreviewMock).toHaveBeenCalledWith(expect.objectContaining({ data_source: "alpaca" }));
     expect(
       screen.getByText(/Preview — BTC · 2024-01-01 → 2024-02-01 · 1h/),
     ).toBeInTheDocument();
     expect(screen.getByTestId("wizard-preview-hide")).toBeInTheDocument();
+
+    view.rerender(<WizardPreviewChartV2Container {...props} data_source="aster" />);
+    const show = await screen.findByTestId("wizard-preview-show");
+    await waitFor(() => expect(show).toBeEnabled());
+    fireEvent.click(show);
+    const asterQuery = { ...props, data_source: "aster", baseline: false };
+    await waitFor(() => expect(getScenarioPreviewMock).toHaveBeenCalledWith(asterQuery));
+    expect(barsFetchMock).toHaveBeenLastCalledWith({
+      ...props, data_source: "aster", invalidateQueryKeys: [["scenario-preview", asterQuery]],
+    });
   });
 });

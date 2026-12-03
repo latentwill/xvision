@@ -6,6 +6,7 @@
 //! lives in `xvision-eval` and implements this same trait.
 
 pub mod alpaca;
+pub mod aster;
 pub mod broker_surface;
 pub mod bybit;
 pub mod byreal;
@@ -17,6 +18,10 @@ pub mod orderly;
 pub mod virtuals;
 
 pub use alpaca::AlpacaExecutor;
+pub use aster::{
+    aster_symbol_for, AsterAccountSummary, AsterApi, AsterOrderReq, AsterOrderResp, AsterPosition,
+    AsterPositionMode, AsterSurface, MockAsterApi, ReqwestAsterApi,
+};
 pub use broker_surface::{
     AlpacaLiveSurface, AlpacaPaperSurface, BrokerKind, BrokerSurface, MockBrokerSurface, OrderConfirmation,
     OrderRequest as BrokerOrderRequest, OrderlyLiveSurface, Side,

@@ -8,6 +8,7 @@ import { SignalSelectMenu } from "@/components/primitives/SignalMenu";
 import { ApiError } from "@/api/client";
 import {
   clearAlpacaCredentials,
+  clearAsterCredentials,
   clearByrealCredentials,
   clearByrealSpotCredentials,
   clearDegenArenaCredentials,
@@ -15,6 +16,7 @@ import {
   clearOrderlyCredentials,
   getBrokers,
   setAlpacaCredentials,
+  setAsterCredentials,
   setByrealCredentials,
   setByrealSpotCredentials,
   setDegenArenaCredentials,
@@ -22,6 +24,7 @@ import {
   setOrderlyCredentials,
   settingsKeys,
   testAlpacaConnection,
+  testAsterConnection,
 } from "@/api/settings";
 import type { AlpacaTestReport, BrokerEntry } from "@/api/types.gen";
 
@@ -103,6 +106,7 @@ export function SettingsBrokersRoute() {
           <ByrealSpotBrokerCard entry={data.byreal_spot} />
           <DegenArenaBrokerCard entry={data.degen_arena} />
           <HyperliquidBrokerCard entry={data.hyperliquid} />
+          <AsterBrokerCard entry={data.aster} />
           <MarketsRefreshCard />
         </div>
       )}
@@ -1137,24 +1141,31 @@ function DegenArenaBrokerCard({ entry }: { entry: BrokerEntry }) {
   );
 }
 
-// Hyperliquid (direct perps). Same credential shape as Degen Arena (trade-only
-// HL agent key + master account address + network), but persisted to the
-// settings store at POST/DELETE /api/settings/brokers/hyperliquid.
+function AsterBrokerCard({ entry }: { entry: BrokerEntry }) {
+  return <PerpWalletCard entry={entry} venue="aster" />;
+}
+
 function HyperliquidBrokerCard({ entry }: { entry: BrokerEntry }) {
+  return <PerpWalletCard entry={entry} venue="hyperliquid" />;
+}
+
+function PerpWalletCard({ entry, venue }: { entry: BrokerEntry; venue: "aster" | "hyperliquid" }) {
+  const isAster = venue === "aster";
   const qc = useQueryClient();
   const [editing, setEditing] = useState(!entry.stored);
   const [apiKey, setApiKey] = useState("");
   const [accountAddress, setAccountAddress] = useState("");
   const [network, setNetwork] = useState("testnet");
+  const [baseUrl, setBaseUrl] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const save = useMutation({
-    mutationFn: () =>
-      setHyperliquidCredentials({
-        api_key: apiKey.trim(),
-        account_address: accountAddress.trim(),
-        network: network.trim() || "testnet",
-      }),
+    mutationFn: async () => {
+      const body = { api_key: apiKey.trim(), account_address: accountAddress.trim(), network };
+      return isAster
+        ? setAsterCredentials({ ...body, base_url: baseUrl.trim() || null })
+        : setHyperliquidCredentials(body);
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: settingsKeys.brokers() });
       setApiKey("");
@@ -1166,10 +1177,12 @@ function HyperliquidBrokerCard({ entry }: { entry: BrokerEntry }) {
   });
 
   const clear = useMutation({
-    mutationFn: clearHyperliquidCredentials,
+    mutationFn: isAster ? clearAsterCredentials : clearHyperliquidCredentials,
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: settingsKeys.brokers() });
       setErrorMsg(null);
+      setBaseUrl("");
+      setNetwork("testnet");
       setEditing(true);
     },
     onError: (err) => setErrorMsg(brokerErr(err)),
@@ -1178,7 +1191,7 @@ function HyperliquidBrokerCard({ entry }: { entry: BrokerEntry }) {
   const onSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!HL_KEY_RE.test(apiKey.trim())) {
-      setErrorMsg("Trade-only HL key must be 0x + 64 hex (66 characters total)");
+      setErrorMsg("Trade-only API wallet key must be 0x + 64 hex (66 characters total)");
       return;
     }
     if (!ADDR_RE.test(accountAddress.trim())) {
@@ -1192,14 +1205,21 @@ function HyperliquidBrokerCard({ entry }: { entry: BrokerEntry }) {
   const showStored = entry.stored && !editing;
 
   return (
-    <Card className="p-5">
+    <Card role="region" aria-label={entry.name} className="p-5">
       <BrokerCardHeader entry={entry} />
+      {isAster && (
+        <p className="mb-3 text-[12px] text-text-2">
+          A trade-only API wallet cannot withdraw. Never enter your master private key.
+          Set your Aster account to <strong>One-Way Mode</strong>; Hedge Mode is not supported.
+        </p>
+      )}
 
       {showStored ? (
         <StoredKeyRow
           suffix={entry.stored_key_id_suffix}
           baseUrl={entry.base_url}
           onEdit={() => {
+            if (isAster) setBaseUrl(entry.base_url?.startsWith("http") ? entry.base_url : "");
             setEditing(true);
             setErrorMsg(null);
           }}
@@ -1210,16 +1230,18 @@ function HyperliquidBrokerCard({ entry }: { entry: BrokerEntry }) {
 
       {showForm ? (
         <form onSubmit={onSubmit} className="space-y-3">
-          <p className="m-0 text-[12px] text-text-3 leading-snug">
-            Use a Hyperliquid{" "}
-            <strong className="text-text-2">trade-only agent key</strong> (cannot
-            withdraw) — never your master account key.
-          </p>
+          {!isAster && (
+            <p className="m-0 text-[12px] text-text-3 leading-snug">
+              Use a Hyperliquid <strong className="text-text-2">trade-only agent key</strong>{" "}
+              (cannot withdraw) — never your master account key.
+            </p>
+          )}
           <div>
-            <label className="block text-[12px] text-text-2 mb-1">
-              Trade-only HL API key
+            <label htmlFor={`${venue}-key`} className="block text-[12px] text-text-2 mb-1">
+              {isAster ? "Trade-only Aster API wallet private key" : "Hyperliquid agent key"}
             </label>
             <input
+              id={`${venue}-key`}
               type="password"
               autoComplete="off"
               spellCheck={false}
@@ -1230,10 +1252,11 @@ function HyperliquidBrokerCard({ entry }: { entry: BrokerEntry }) {
             />
           </div>
           <div>
-            <label className="block text-[12px] text-text-2 mb-1">
-              Account address
+            <label htmlFor={`${venue}-address`} className="block text-[12px] text-text-2 mb-1">
+              Master account address
             </label>
             <input
+              id={`${venue}-address`}
               type="text"
               autoComplete="off"
               spellCheck={false}
@@ -1246,26 +1269,72 @@ function HyperliquidBrokerCard({ entry }: { entry: BrokerEntry }) {
           <div>
             <label className="block text-[12px] text-text-2 mb-1">Network</label>
             <SignalSelectMenu
+              ariaLabel={`${entry.name} network`}
               value={network}
               options={NETWORK_OPTIONS}
               onChange={setNetwork}
               minWidth={180}
             />
           </div>
-          {errorMsg ? (
-            <p className="m-0 text-[12px] text-danger font-mono">{errorMsg}</p>
-          ) : null}
+          {isAster && (
+            <label className="block text-[12px] text-text-2">
+              Custom base URL (optional)
+              <input
+                type="url"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="Use the network default"
+                className="input mt-1 w-full"
+              />
+            </label>
+          )}
           <BrokerFormActions
             saving={save.isPending}
             stored={entry.stored}
             onCancel={() => {
+              setApiKey("");
+              setAccountAddress("");
               setEditing(false);
               setErrorMsg(null);
             }}
           />
         </form>
       ) : null}
+      {errorMsg && <p role="alert" className="mt-2 text-[12px] text-danger">{errorMsg}</p>}
+      {isAster && entry.configured && !save.isPending && !clear.isPending && (!entry.stored || !editing) && (
+        <AsterConnectionTest />
+      )}
     </Card>
+  );
+}
+
+function AsterConnectionTest() {
+  const test = useMutation({ mutationFn: testAsterConnection });
+  const report = test.data;
+  const error = test.error ? brokerErr(test.error) : report?.error;
+  const hedgeMode = /hedge[ -]mode|-4061/i.test(error ?? "");
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        disabled={test.isPending}
+        onClick={() => test.mutate()}
+        className="rounded border border-border px-3 py-1.5 text-[12px] text-text-2 hover:text-text disabled:opacity-50"
+      >
+        {test.isPending ? "Testing…" : "Test connection"}
+      </button>
+      <span role="status">
+        {report?.ok && !error ? (
+          <Pill tone="info">
+            Connected · {report.latency_ms}ms{report.equity != null && ` · equity $${report.equity}`}
+          </Pill>
+        ) : (error || report) ? (
+          <Pill tone={hedgeMode ? "warn" : "danger"} className="!whitespace-normal break-words">
+            {hedgeMode ? "Hedge Mode detected. Switch to One-Way Mode in Aster and test again." : error || "Connection failed"}
+          </Pill>
+        ) : null}
+      </span>
+    </div>
   );
 }
 

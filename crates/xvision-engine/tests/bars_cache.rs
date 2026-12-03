@@ -99,6 +99,107 @@ async fn test_ctx_with_mock_alpaca() -> (TestCtx, MockServer) {
 }
 
 #[tokio::test]
+async fn aster_without_credentials_fetches_only_gaps_and_isolates_alpaca() {
+    use xvision_data::aster_bars::AsterBarsFetcher;
+    use xvision_engine::eval::bars::ASTER_HISTORICAL_DATA_SOURCE_TAG as ASTER;
+    let (mut tc, alpaca) = test_ctx_with_mock_alpaca().await;
+    let mut server = mockito::Server::new_async().await;
+    tc.ctx = tc
+        .ctx
+        .with_aster_bars_fetcher(Arc::new(AsterBarsFetcher::with_client(
+            reqwest::Client::new(),
+            server.url(),
+            0,
+        )));
+    let start = utc("2024-02-03T00:00:00Z");
+    let mid = start + chrono::Duration::hours(2);
+    let end = mid + chrono::Duration::hours(2);
+    let granularity = BarGranularity::Hour1;
+    let args = |end, tag: &str| BarCacheArgs {
+        cache_key: compute_cache_key("ETH/USD", granularity, start, end, tag),
+        asset_pair: "ETH/USD".into(),
+        granularity,
+        start,
+        end,
+        data_source_tag: tag.into(),
+    };
+    let mut mocks = Vec::new();
+    for (from, to) in [(start, mid), (mid, end)] {
+        let ts = from.timestamp_millis();
+        let rows: Vec<_> = [ts, ts + 3_600_000]
+            .into_iter()
+            .map(|t| serde_json::json!([t, "10", "12", "9", "11", "1", t + 3_599_999]))
+            .collect();
+        mocks.push(
+            server
+                .mock("GET", "/fapi/v1/klines")
+                .match_query(mockito::Matcher::AllOf(vec![
+                    mockito::Matcher::UrlEncoded("symbol".into(), "ETHUSDT".into()),
+                    mockito::Matcher::UrlEncoded("startTime".into(), ts.to_string()),
+                    mockito::Matcher::UrlEncoded("endTime".into(), (to.timestamp_millis() - 1).to_string()),
+                ]))
+                .with_body(serde_json::to_string(&rows).unwrap())
+                .expect(1)
+                .create_async()
+                .await,
+        );
+    }
+    assert_eq!(load_bars(&tc, &args(mid, ASTER)).await.unwrap().len(), 2);
+    for _ in 0..2 {
+        let bars = load_bars(&tc, &args(end, ASTER)).await.unwrap();
+        assert_eq!(bars.iter().map(|b| b.close).collect::<Vec<_>>(), vec![11.; 4]);
+    }
+    // The historical union also satisfies a narrower warmup window without
+    // asking either venue for bars again.
+    let warmup = xvision_engine::eval::bars::load_warmup_bars(
+        &tc, "ETH/USD", granularity, end, 3, xvision_engine::eval::bars::ASTER_WARMUP_DATA_SOURCE_TAG,
+    ).await.unwrap();
+    assert_eq!(warmup.iter().map(|b| b.timestamp).collect::<Vec<_>>(),
+        vec![start + chrono::Duration::hours(1), mid, mid + chrono::Duration::hours(1)]);
+    assert!(alpaca.received_requests().await.unwrap().is_empty());
+    let spot = load_bars(&tc, &args(end, "alpaca-historical-v1")).await.unwrap();
+    assert_eq!(spot[0].close, 2310.);
+    for m in mocks {
+        m.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn future_aster_window_fetches_newly_available_bars_on_repeat() {
+    use xvision_data::aster_bars::AsterBarsFetcher;
+    use xvision_engine::eval::bars::ASTER_HISTORICAL_DATA_SOURCE_TAG as ASTER;
+    let (mut tc, _) = test_ctx_with_mock_alpaca().await;
+    let mut server = mockito::Server::new_async().await;
+    tc.ctx = tc.ctx.with_aster_bars_fetcher(Arc::new(AsterBarsFetcher::with_client(
+        reqwest::Client::new(), server.url(), 0,
+    )));
+    let hour = Utc.timestamp_opt(Utc::now().timestamp().div_euclid(3600) * 3600, 0).unwrap();
+    let start = hour - chrono::Duration::hours(2);
+    let end = hour + chrono::Duration::hours(2);
+    let args = BarCacheArgs {
+        cache_key: compute_cache_key("ETH/USD", BarGranularity::Hour1, start, end, ASTER),
+        asset_pair: "ETH/USD".into(),
+        granularity: BarGranularity::Hour1,
+        start, end, data_source_tag: ASTER.into(),
+    };
+    for count in [1usize, 2] {
+        let rows: Vec<_> = (0..count).map(|i| {
+            let ts = start.timestamp_millis() + i as i64 * 3_600_000;
+            serde_json::json!([ts, "10", "12", "9", "11", "1", ts + 3_599_999])
+        }).collect();
+        let mock = server.mock("GET", "/fapi/v1/klines").match_query(mockito::Matcher::Any)
+            .with_body(serde_json::to_string(&rows).unwrap()).expect(1).create_async().await;
+        let bars = load_bars(&tc, &args).await.unwrap();
+        assert_eq!(bars.len(), count);
+        assert_eq!(bars.last().unwrap().timestamp, start + chrono::Duration::hours(count as i64 - 1));
+        mock.assert_async().await;
+        mock.remove_async().await;
+    }
+    assert!(!xvision_engine::eval::bars::check_bar_coverage(&tc, "ETH/USD", args.granularity, start, end, ASTER)
+        .await.unwrap().fully_covered);
+}
+
+#[tokio::test]
 async fn bars_cache_schema_has_expected_columns_and_index() {
     let (ctx, _server) = test_ctx_with_mock_alpaca().await;
 

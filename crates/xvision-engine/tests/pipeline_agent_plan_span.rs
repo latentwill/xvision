@@ -149,7 +149,7 @@ async fn legacy_pipeline_emits_agent_plan_span_with_topology() {
         trace_attrs: None,
         recorder: None,
         runtime: Default::default(),
-        cline: None,
+        native: None,
         model_call_span_id: None,
     })
     .await
@@ -280,7 +280,7 @@ async fn agent_slots_pipeline_emits_agent_plan_span_with_topology() {
         trace_attrs: None,
         recorder: None,
         runtime: Default::default(),
-        cline: None,
+        native: None,
         model_call_span_id: None,
     })
     .await;
@@ -363,7 +363,7 @@ async fn no_emitter_emits_no_agent_plan_span() {
         trace_attrs: None,
         recorder: None,
         runtime: Default::default(),
-        cline: None,
+        native: None,
         model_call_span_id: None,
     })
     .await

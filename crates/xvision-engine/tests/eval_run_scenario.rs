@@ -9,6 +9,9 @@
 //! `tests/api_eval_run.rs` suite already exercises the executor end-to-end
 //! via the legacy `canonical_scenarios()` fallback path.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use xvision_data::fixtures::ensure_test_fixture;
 use xvision_engine::agents::{store::NewAgent, AgentSlot, AgentStore, InputsPolicy};
 use xvision_engine::api::scenario as api_scenario;
@@ -23,7 +26,6 @@ use xvision_engine::strategies::AgentRef;
 /// removed.
 async fn seed_trader_agent(ctx: &ApiContext, label: &str) -> String {
     write_mock_provider_config(&ctx.xvn_home);
-    std::env::set_var("XVN_AGENTD_BIN", mock_agentd_bin());
     let store = AgentStore::new(ctx.db.clone());
     store
         .create(NewAgent {
@@ -34,7 +36,7 @@ async fn seed_trader_agent(ctx: &ApiContext, label: &str) -> String {
                 name: "main".into(),
                 provider: "anthropic".into(),
                 model: "claude-sonnet-4.6".into(),
-                system_prompt: "Decide.".into(),
+                system_prompt: "Review the BTC/USD strategy context, scenario constraints, recent market evidence, and risk limits before returning a structured trading decision. Explain the reason for the selected action, the invalidation level, and how the position sizing stays inside the configured risk envelope.".into(),
                 skill_ids: vec![],
                 max_tokens: Some(4096),
                 max_wall_ms: None,
@@ -51,13 +53,6 @@ async fn seed_trader_agent(ctx: &ApiContext, label: &str) -> String {
         })
         .await
         .expect("seed trader agent")
-}
-
-fn mock_agentd_bin() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
 }
 
 fn write_mock_provider_config(xvn_home: &std::path::Path) {
@@ -274,6 +269,7 @@ async fn eval_run_returns_notfound_for_unseeded_scenario_id() {
         },
         broker,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         tools,
     )
@@ -389,6 +385,7 @@ async fn eval_run_resolves_seeded_scenario_via_db_lookup() {
         },
         broker,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         tools,
     )
@@ -522,6 +519,7 @@ async fn backtest_missing_cache_and_fixture_returns_actionable_validation() {
         },
         None,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         tools,
     )
@@ -655,6 +653,7 @@ async fn backtest_db_scenario_with_warmup_does_not_fallback_to_legacy_fixture() 
         },
         None,
         dispatch,
+        Some(native_fixture::hold_stream()),
         xvision_engine::eval::postprocess::DEFAULT_FINDINGS_MODEL.to_string(),
         tools,
     )

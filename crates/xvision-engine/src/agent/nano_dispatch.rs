@@ -50,32 +50,34 @@ pub fn build_nano_request(
     ohlcv: &[[f64; 5]],
     indicator_values: &std::collections::BTreeMap<String, f64>,
 ) -> Value {
-    // Indicator object: only the keys declared in spec.indicators.
-    // NOTE: this workspace's serde_json has NO `preserve_order` feature, so
-    // serde_json::Map is a BTreeMap and serializes keys ALPHABETICALLY — the
-    // insertion order here does NOT control wire order. That is fine: the
-    // cross-language contract is keyed-by-name, and the canonical feature
-    // ORDER is carried separately by the `spec.indicators` array (preserved
-    // because JSON arrays are ordered). The Python consumer must read
-    // indicator values via spec.indicators, not by object key position.
-    let mut ind_obj = serde_json::Map::with_capacity(spec.indicators.len());
-    for name in &spec.indicators {
+    // Indicator object: only the keys declared in spec.indicators, sorted
+    // alphabetically so the serialized byte order stays deterministic even
+    // when transitive crates enable `serde_json/preserve_order`.
+    let mut sorted_names: Vec<&String> = spec.indicators.iter().collect();
+    sorted_names.sort();
+    let mut ind_obj = serde_json::Map::with_capacity(sorted_names.len());
+    for name in sorted_names {
         let v = indicator_values.get(name).copied().unwrap_or(0.0);
         ind_obj.insert(name.clone(), serde_json::json!(v));
     }
 
-    // Top-level keys also serialize alphabetically (BTreeMap, see above), not
-    // in insert order. The golden-byte test pins the exact alphabetical output;
-    // the contract is read-by-key-name, so field order is not significant.
+    // `spec` keys inserted alphabetically (`indicators`, `normalization`, `window_bars`).
+    let mut spec_obj = serde_json::Map::with_capacity(3);
+    spec_obj.insert("indicators".into(), serde_json::to_value(&spec.indicators).unwrap());
+    spec_obj.insert("normalization".into(), serde_json::to_value(&spec.normalization).unwrap());
+    spec_obj.insert("window_bars".into(), serde_json::json!(spec.window_bars));
+
+    // Top-level keys inserted alphabetically (`conditioning`, `indicators`, `ohlcv`, `spec`)
+    // so the golden-byte contract stays invariant under `preserve_order`.
     let mut req = serde_json::Map::with_capacity(4);
-    req.insert("spec".into(), serde_json::to_value(spec).unwrap());
     req.insert("conditioning".into(), serde_json::to_value(conditioning).unwrap());
+    req.insert("indicators".into(), Value::Object(ind_obj));
     let ohlcv_arr: Vec<Value> = ohlcv
         .iter()
         .map(|bar| Value::Array(bar.iter().map(|&v| serde_json::json!(v)).collect()))
         .collect();
     req.insert("ohlcv".into(), Value::Array(ohlcv_arr));
-    req.insert("indicators".into(), Value::Object(ind_obj));
+    req.insert("spec".into(), Value::Object(spec_obj));
 
     Value::Object(req)
 }

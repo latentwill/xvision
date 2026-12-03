@@ -10,9 +10,12 @@
 //! `batch::run_batch` engine-level helper (not the full CLI arg parsing)
 //! so they can run without a binary.
 
+#[path = "support/native_provider.rs"]
+mod native_provider;
+
 use std::sync::Arc;
 
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePoolOptions;
 use xvision_data::fixtures::ensure_test_fixture;
 use xvision_engine::agent::llm::{LlmDispatch, MockDispatch};
 use xvision_engine::agents::AgentSlot;
@@ -56,37 +59,19 @@ fn batch_request(
         assets_subset: None,
     }
 }
-/// Point eval runs at the hermetic sidecar harness. The production eval path
-/// always uses Cline (WU-6), so these tests must exercise the same lifecycle
-/// without reaching a real provider.
-fn use_mock_agentd() {
-    let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../xvision-engine/tests/fixtures/mock_agentd.js");
-    std::env::set_var("XVN_AGENTD_BIN", bin);
-}
-
-async fn ctx_with_tables() -> (ApiContext, tempfile::TempDir) {
-    use_mock_agentd();
+async fn ctx_with_tables() -> (ApiContext, tempfile::TempDir, wiremock::MockServer) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    apply_batch_test_migrations(&pool).await;
+    sqlx::migrate!("../xvision-engine/migrations")
+        .run(&pool)
+        .await
+        .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("strategies")).unwrap();
-    // Launch preflight checks each slot's provider against the runtime
-    // config's provider list; seed a minimal valid runtime config that
-    // enables `openai` so the fixture strategy is launchable without real
-    // credentials.
-    let config_dir = dir.path().join("config");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("default.toml"),
-        "[runtime]\nmode = \"backtest\"\nexecutor = \"alpaca\"\nrandom_seed = 42\n\n[[providers]]\nname = \"openai\"\nkind = \"openai-compat\"\nbase_url = \"https://api.openai.com/v1\"\napi_key_env = \"OPENAI_API_KEY\"\nenabled_models = [\"gpt-4.1-mini\"]\n\n[trader]\nmodel_path = \"models/x.gguf\"\ntemperature = 0.0\nforward_paper_temperature = 0.4\nmax_tokens = 512\n[trader.vectors]\nenabled = false\nconfig = \"off\"\n\n[paths]\ndata_root = \"data\"\nvectors = \"vectors\"\nprobes = \"probes\"\nsqlite_url = \"sqlite://xvision.db\"\n\n[backtest]\nstep = 24\nhorizon = 16\nbootstrap_resamples = 1000\nbootstrap_block_size = 8\n",
-    )
-    .unwrap();
+    let server = native_provider::install(dir.path(), "openai", &["gpt-4.1-mini"]).await;
     let ctx = ApiContext::new(
         pool,
         Actor::Cli {
@@ -95,62 +80,7 @@ async fn ctx_with_tables() -> (ApiContext, tempfile::TempDir) {
         dir.path().to_path_buf(),
     );
     seed_batch_scenario(&ctx).await;
-    (ctx, dir)
-}
-
-async fn apply_batch_test_migrations(pool: &SqlitePool) {
-    for migration in [
-        include_str!("../../xvision-engine/migrations/001_api_audit.sql"),
-        include_str!("../../xvision-engine/migrations/002_eval.sql"),
-        include_str!("../../xvision-engine/migrations/005_agents.sql"),
-        include_str!("../../xvision-engine/migrations/010_bars_cache.sql"),
-        include_str!("../../xvision-engine/migrations/011_scenarios.sql"),
-        include_str!("../../xvision-engine/migrations/013_cli_jobs.sql"),
-        include_str!("../../xvision-engine/migrations/014_eval_agent_id.sql"),
-        include_str!("../../xvision-engine/migrations/015_eval_decisions_reasoning.sql"),
-        include_str!("../../xvision-engine/migrations/016_eval_reviews.sql"),
-        include_str!("../../xvision-engine/migrations/017_eval_findings_review_columns.sql"),
-        include_str!("../../xvision-engine/migrations/018_agent_run_observability.sql"),
-        include_str!("../../xvision-engine/migrations/019_agent_slot_prompt_version.sql"),
-        include_str!("../../xvision-engine/migrations/020_agent_slot_inputs_policy.sql"),
-        include_str!("../../xvision-engine/migrations/021_eval_batches.sql"),
-        include_str!("../../xvision-engine/migrations/022_eval_runs_agents_agent_id.sql"),
-        include_str!("../../xvision-engine/migrations/024_scenario_regime_labels.sql"),
-        include_str!("../../xvision-engine/migrations/025_agent_slot_cache_and_window.sql"),
-        include_str!("../../xvision-engine/migrations/026_trace_surface_foundation.sql"),
-        include_str!("../../xvision-engine/migrations/027_run_bars_manifest.sql"),
-        include_str!("../../xvision-engine/migrations/029_agent_slot_memory_mode.sql"),
-        include_str!("../../xvision-engine/migrations/031_eval_runs_venue_label.sql"),
-        include_str!("../../xvision-engine/migrations/033_agent_slot_capabilities.sql"),
-        include_str!("../../xvision-engine/migrations/036_agents_scope_strategy_id.sql"),
-        include_str!("../../xvision-engine/migrations/037_review_annotations_and_autofire.sql"),
-        include_str!("../../xvision-engine/migrations/038_eval_runs_live_config.sql"),
-        include_str!("../../xvision-engine/migrations/047_agent_slot_max_wall_ms.sql"),
-        include_str!("../../xvision-engine/migrations/048_autooptimizer.sql"),
-        include_str!("../../xvision-engine/migrations/049_autooptimizer_diversity.sql"),
-        include_str!("../../xvision-engine/migrations/050_mutator_attribution.sql"),
-        include_str!("../../xvision-engine/migrations/051_agent_slot_optimizations.sql"),
-        include_str!("../../xvision-engine/migrations/052_drop_autooptimizer_provenance.sql"),
-        include_str!("../../xvision-engine/migrations/053_pattern_optimizations.sql"),
-        include_str!("../../xvision-engine/migrations/054_agent_slot_optimization_gates.sql"),
-        include_str!("../../xvision-engine/migrations/055_autooptimizer_regime_results.sql"),
-        include_str!("../../xvision-engine/migrations/056_agent_slot_allowed_tools.sql"),
-        include_str!("../../xvision-engine/migrations/057_autooptimizer_sessions.sql"),
-        include_str!("../../xvision-engine/migrations/058_autooptimizer_evidence.sql"),
-        include_str!("../../xvision-engine/migrations/059_autooptimizer_schedules.sql"),
-        include_str!("../../xvision-engine/migrations/060_autooptimizer_schedules_unique_strategy.sql"),
-        include_str!("../../xvision-engine/migrations/061_autooptimizer_random_baseline.sql"),
-        include_str!("../../xvision-engine/migrations/062_eval_run_paused.sql"),
-        include_str!("../../xvision-engine/migrations/063_eval_run_flatten_requested.sql"),
-        include_str!("../../xvision-engine/migrations/064_autooptimizer_pattern_snapshots.sql"),
-        include_str!("../../xvision-engine/migrations/065_eval_run_source_and_unrealized_pnl.sql"),
-        include_str!("../../xvision-engine/migrations/066_cost_budget.sql"),
-        include_str!("../../xvision-engine/migrations/071_decisions_delayed.sql"),
-        include_str!("../../xvision-engine/migrations/073_eval_run_bars.sql"),
-        include_str!("../../xvision-engine/migrations/074_disconnected_status.sql"),
-    ] {
-        sqlx::query(migration).execute(pool).await.unwrap();
-    }
+    (ctx, dir, server)
 }
 
 #[allow(deprecated)]
@@ -179,7 +109,7 @@ async fn save_test_strategy(ctx: &ApiContext, strategy_id: &str) {
                 name: "main".into(),
                 provider: "openai".into(),
                 model: "gpt-4.1-mini".into(),
-                system_prompt: "Use the supplied OHLCV context, risk limits, and scenario metadata to produce a disciplined trading decision. Explain position sizing, invalidation, and risk controls before choosing an action.".into(),
+                system_prompt: native_provider::TRADER_PROMPT.into(),
                 skill_ids: vec![],
                 max_tokens: Some(1024),
                 max_wall_ms: None,
@@ -260,7 +190,7 @@ fn long_dispatch() -> Arc<dyn LlmDispatch> {
 /// with 2 run entries, each in terminal state.
 #[tokio::test]
 async fn batch_run_two_scenarios_both_complete() {
-    let (ctx, _d) = ctx_with_tables().await;
+    let (ctx, _d, _provider) = ctx_with_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01BATCHTEST00000000000000001";
@@ -316,7 +246,7 @@ async fn batch_run_two_scenarios_both_complete() {
 /// and an error field, while the other run succeeds — batch does not abort.
 #[tokio::test]
 async fn batch_run_partial_failure_surfaces_per_run_error() {
-    let (ctx, _d) = ctx_with_tables().await;
+    let (ctx, _d, _provider) = ctx_with_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01BATCHTEST00000000000000002";
@@ -358,7 +288,7 @@ async fn batch_run_partial_failure_surfaces_per_run_error() {
 /// JSON shape check: the BatchResult serialises to the documented wire shape.
 #[tokio::test]
 async fn batch_result_serialises_to_expected_json_shape() {
-    let (ctx, _d) = ctx_with_tables().await;
+    let (ctx, _d, _provider) = ctx_with_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01BATCHTEST00000000000000003";
@@ -407,41 +337,6 @@ async fn batch_result_serialises_to_expected_json_shape() {
 }
 
 // --- review-with tests ---------------------------------------------------
-//
-// These use the same explicit migration subset as `ctx_with_tables` so the
-// in-memory agent schema stays aligned with AgentStore writes such as
-// agent_slots.allowed_tools_json and agents.scope_strategy_id.
-
-/// Build an ApiContext with the batch-test migration set for the
-/// --review-with tests.
-async fn ctx_with_review_migrations() -> (ApiContext, tempfile::TempDir) {
-    use_mock_agentd();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    apply_batch_test_migrations(&pool).await;
-
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("strategies")).unwrap();
-    let config_dir = dir.path().join("config");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("default.toml"),
-        "[runtime]\nmode = \"backtest\"\nexecutor = \"alpaca\"\nrandom_seed = 42\n\n[[providers]]\nname = \"openai\"\nkind = \"openai-compat\"\nbase_url = \"https://api.openai.com/v1\"\napi_key_env = \"OPENAI_API_KEY\"\nenabled_models = [\"gpt-4.1-mini\"]\n\n[trader]\nmodel_path = \"models/x.gguf\"\ntemperature = 0.0\nforward_paper_temperature = 0.4\nmax_tokens = 512\n[trader.vectors]\nenabled = false\nconfig = \"off\"\n\n[paths]\ndata_root = \"data\"\nvectors = \"vectors\"\nprobes = \"probes\"\nsqlite_url = \"sqlite://xvision.db\"\n\n[backtest]\nstep = 24\nhorizon = 16\nbootstrap_resamples = 1000\nbootstrap_block_size = 8\n",
-    )
-    .unwrap();
-    let ctx = ApiContext::new(
-        pool,
-        Actor::Cli {
-            user: "operator".into(),
-        },
-        dir.path().to_path_buf(),
-    );
-    seed_batch_scenario(&ctx).await;
-    (ctx, dir)
-}
 
 /// A MockDispatch that returns a valid review JSON — the same canned response
 /// used in the engine-level review tests.
@@ -474,7 +369,7 @@ fn review_dispatch() -> Arc<dyn LlmDispatch> {
 /// and `verdict`.
 #[tokio::test]
 async fn review_with_populates_review_field_for_completed_run() {
-    let (ctx, _d) = ctx_with_review_migrations().await;
+    let (ctx, _d, _provider) = ctx_with_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01BATCHTEST00000000000000010";
@@ -514,7 +409,7 @@ async fn review_with_populates_review_field_for_completed_run() {
 /// dispatch for non-completed runs.
 #[tokio::test]
 async fn review_with_skips_review_for_failed_run() {
-    let (ctx, _d) = ctx_with_review_migrations().await;
+    let (ctx, _d, _provider) = ctx_with_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01BATCHTEST00000000000000011";
@@ -545,7 +440,7 @@ async fn review_with_skips_review_for_failed_run() {
 /// `review` object; the field must be absent (not null) for non-completed runs.
 #[tokio::test]
 async fn review_with_json_shape_review_present_for_completed_absent_for_failed() {
-    let (ctx, _d) = ctx_with_review_migrations().await;
+    let (ctx, _d, _provider) = ctx_with_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01BATCHTEST00000000000000012";

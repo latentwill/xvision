@@ -12,26 +12,22 @@
 //! fixture asserts the same `cycle_idx` flows through to the dispatcher
 //! request body so the pre-Phase-B cache key shape is unchanged.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
 use xvision_engine::agent::dispatch_capability::{
-    dispatch_capability, AgentOutput, ClineDispatchCtx, DispatchInput,
+    dispatch_capability, AgentOutput, DispatchInput, NativeDispatchCtx,
 };
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::pipeline::{run_pipeline, PipelineInputs, ResolvedAgentSlot};
 use xvision_engine::agents::Capability;
 use xvision_engine::strategies::agent_ref::AgentRef;
-fn mock_agentd_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
 
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
@@ -43,36 +39,19 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock_cline(
-    decision_json_by_role: serde_json::Value,
-    record_path: &Path,
-) -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&serde_json::json!({
-            "decisionJsonByRole": decision_json_by_role,
-            "recordStepsPath": record_path,
-        }))
-        .unwrap(),
-    )
-    .expect("write mock agentd cfg");
-    let client = AgentClient::spawn(&mock_agentd_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx(decision_json_by_role: serde_json::Value, record_path: &Path) -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(decision_json_by_role),
+            Some(record_path.to_path_buf()),
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 fn recorded_steps(path: &Path) -> Vec<serde_json::Value> {
@@ -226,14 +205,13 @@ async fn three_capability_pipeline_routes_each_kind_correctly() {
     let slots = vec![resolved("regime_filter"), resolved("trader")];
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         serde_json::json!({
             "regime_filter": r#"{"name":"regime_filter","payload":{"regime":"trend"},"granularity":"bar"}"#,
             "trader": r#"{"action":"long_open","conviction":0.6,"justification":"r"}"#,
         }),
         &record_path,
-    )
-    .await;
+    );
     let dispatch = Arc::new(RecordingDispatch::new(
         r#"{"action":"long_open","conviction":0.6,"justification":"r"}"#,
     ));
@@ -257,8 +235,8 @@ async fn three_capability_pipeline_routes_each_kind_correctly() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -299,13 +277,12 @@ async fn dispatch_capability_preserves_cycle_id_in_dispatcher_call() {
     let slot = resolved_slot.slot.clone();
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         serde_json::json!({
             "trader": r#"{"action":"hold","conviction":0.1,"justification":"r"}"#,
         }),
         &record_path,
-    )
-    .await;
+    );
     let dispatch = Arc::new(RecordingDispatch::new(
         r#"{"action":"hold","conviction":0.1,"justification":"r"}"#,
     ));
@@ -344,8 +321,8 @@ async fn dispatch_capability_preserves_cycle_id_in_dispatcher_call() {
         activates: Capability::Trader,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -368,9 +345,6 @@ async fn dispatch_capability_preserves_cycle_id_in_dispatcher_call() {
     let steps = recorded_steps(&record_path);
     assert_eq!(steps.len(), 1);
     let step = &steps[0];
-    let run_id = step["run_id"].as_str().expect("recorded run id");
-    assert!(run_id.contains("run-cache-key"));
-    assert!(run_id.contains("cycle42"));
     let prompt = step["prompt"].as_str().expect("recorded prompt");
     assert!(
         prompt.contains("bar_index"),

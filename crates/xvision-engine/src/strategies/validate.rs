@@ -1393,6 +1393,7 @@ mod preflight_tests {
             }],
             close_policies: vec![ClosePolicy::StopLoss { pct: 2.0 }],
             entry_session_utc: None,
+            veto_slot: None,
         });
         s.agents.clear();
         s.trader_slot = None;
@@ -1408,6 +1409,7 @@ mod preflight_tests {
             entry_rules: vec![],
             close_policies: vec![ClosePolicy::StopLoss { pct: 2.0 }],
             entry_session_utc: None,
+            veto_slot: None,
         });
         s.agents.clear();
         s.trader_slot = None;

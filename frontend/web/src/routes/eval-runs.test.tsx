@@ -249,6 +249,10 @@ function mockReady({
       base_url: null,
       note: null,
     }),
+    aster: broker({
+      name: "Aster", kind: "aster", configured: false, stored: false,
+      stored_key_id_suffix: null, base_url: null, note: null,
+    }),
   });
   vi.mocked(strategyApi.listStrategies).mockResolvedValue([
     {

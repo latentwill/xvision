@@ -75,6 +75,16 @@ pub fn check_filter_warmup(
         .collect()
 }
 
+fn htf_minutes(tf: &str) -> Option<u64> {
+    match tf.trim().to_ascii_lowercase().as_str() {
+        "4h" | "h4" | "240m" => Some(240),
+        "8h" | "h8" | "480m" => Some(480),
+        "1d" | "d1" | "1day" | "1440m" => Some(1_440),
+        "1w" | "w1" | "1week" => Some(10_080),
+        _ => None,
+    }
+}
+
 fn check_operand(
     operand: &Operand,
     cadence_minutes: u32,
@@ -85,6 +95,28 @@ fn check_operand(
         Operand::Indicator(i) => i,
         _ => return None,
     };
+
+    if let Some(tf) = &ind.timeframe {
+        if let Some(tf_mins) = htf_minutes(tf.as_str()) {
+            let cadence = cadence_minutes.max(1) as u64;
+            let bars_per_htf = (tf_mins / cadence).max(1);
+            let period = ind.period.unwrap_or(1) as u64;
+            let required = period.saturating_mul(bars_per_htf);
+            if required > available {
+                let indicator = ind.to_dsl();
+                let message = format!(
+                    "HTF indicator {indicator} requires ~{required} base bars ({period} × {tf} at {cadence_minutes}m cadence); scenario provides ~{available} bars"
+                );
+                return Some(WarmupWarning {
+                    indicator,
+                    required_bars: required,
+                    available_bars: available,
+                    message,
+                });
+            }
+            return None;
+        }
+    }
 
     if !matches!(ind.name, IndicatorName::RvolTod) {
         return None;

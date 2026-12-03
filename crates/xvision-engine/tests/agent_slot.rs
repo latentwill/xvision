@@ -6,6 +6,7 @@ use xvision_engine::agent::llm::{
 };
 use xvision_engine::strategies::slot::LLMSlot;
 use xvision_engine::tools::{Tool, ToolName, ToolRegistry};
+use xvision_observability::{SideEffectLevel, ToolDescriptor};
 
 struct EchoOhlcvTool;
 
@@ -19,8 +20,8 @@ impl Tool for EchoOhlcvTool {
         "test OHLCV echo"
     }
 
-    fn descriptor(&self) -> xvision_agent_client::protocol::ToolDescriptor {
-        xvision_agent_client::protocol::ToolDescriptor {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
             name: self.name().as_str().to_string(),
             version: "1".to_string(),
             description: self.description().to_string(),
@@ -32,7 +33,7 @@ impl Tool for EchoOhlcvTool {
             }),
             output_schema: serde_json::json!({ "type": "object" }),
             timeout_ms: 1_000,
-            side_effect_level: xvision_agent_client::protocol::SideEffectLevel::ReadOnly,
+            side_effect_level: SideEffectLevel::ReadOnly,
             requires_approval: false,
         }
     }

@@ -50,7 +50,7 @@
 //! * `15` persistence failure — store write failed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufWriter, Read, Write};
+use std::io::{BufRead, BufWriter, Write};
 #[cfg(unix)]
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
@@ -152,6 +152,12 @@ enum OptimizeAction {
     /// findings + the compiled prompt pattern). Markdown or JSON; to a file or
     /// stdout. Works on any past cycle — the feedback artifact for the flywheel.
     Export(ExportArgs),
+    /// Accept/promote a passing optimizer candidate into the strategy catalog.
+    Accept(AcceptArgs),
+    /// Export leak-free chronological train/val/holdout wakeup cohorts (JSONL) for Stage-B DSPy.
+    ExportWakeups(ExportWakeupsArgs),
+    /// Attach a compiled DSPy Stage-B veto/sizing artifact to a mechanistic strategy and compare holdout performance.
+    ApplyDspy(ApplyDspyArgs),
     /// Emit a compact evidence bundle for one optimizer cycle.
     Evidence(EvidenceArgs),
     /// Lineage graph inspection (ls / show).
@@ -294,6 +300,91 @@ pub struct ExportArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct AcceptArgs {
+    /// Experiment/candidate hash to promote. Unique short prefixes are accepted.
+    pub experiment_hash: String,
+    /// SQLite database path. Defaults to the shared $XVN_HOME/xvn.db (F8).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Override the XVN home (otherwise XVN_HOME or ~/.xvn).
+    #[arg(long)]
+    pub xvn_home: Option<PathBuf>,
+    /// Strategy id for the promoted strategy. Defaults to opt-<hash-prefix>.
+    #[arg(long)]
+    pub strategy_id: Option<String>,
+    /// Display name for the promoted strategy.
+    #[arg(long)]
+    pub display_name: Option<String>,
+    /// Operator identity to record in the acceptance ledger.
+    #[arg(long)]
+    pub accepted_by: Option<String>,
+    /// Emit JSON instead of a human-readable summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ExportWakeupsArgs {
+    /// Strategy ID to replay for flat-state entry wakeups.
+    #[arg(long)]
+    pub strategy: String,
+    /// Output directory for `train.jsonl`, `val.jsonl`, `holdout.jsonl`, and `manifest.json`.
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub train_start: Option<chrono::NaiveDate>,
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub train_end: Option<chrono::NaiveDate>,
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub val_start: Option<chrono::NaiveDate>,
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub val_end: Option<chrono::NaiveDate>,
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub holdout_start: Option<chrono::NaiveDate>,
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub holdout_end: Option<chrono::NaiveDate>,
+    /// Roundtrip fee + slippage assumption in bps for mechanical outcome labels (default 35 bps).
+    #[arg(long, default_value_t = 35.0)]
+    pub fee_bps: f64,
+    #[arg(long)]
+    pub xvn_home: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ApplyDspyArgs {
+    /// Strategy ID to augment with the compiled Stage-B DSPy veto/sizing slot.
+    #[arg(long)]
+    pub strategy: String,
+    /// Path to `CompiledVetoArtifact` JSON produced by `xvision_dspy.compile`.
+    #[arg(long)]
+    pub artifact: PathBuf,
+    /// Holdout window start date (YYYY-MM-DD); defaults to autooptimizer baseline window start.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub holdout_start: Option<chrono::NaiveDate>,
+    /// Holdout window end date (YYYY-MM-DD); defaults to autooptimizer baseline window end.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub holdout_end: Option<chrono::NaiveDate>,
+    /// Provider name for runtime `veto_slot` dispatch (defaults to autooptimizer mutator provider).
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// Optional model ID override for runtime `veto_slot` dispatch.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Upper clamp for `size_mult` (default 1.0).
+    #[arg(long, default_value_t = 1.0)]
+    pub max_size_mult: f64,
+    /// Persist `mechanistic_config.veto_slot` back onto the strategy JSON/TOML on disk.
+    #[arg(long)]
+    pub accept: bool,
+    #[arg(long)]
+    pub xvn_home: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct LineageCmd {
     #[command(subcommand)]
     pub op: LineageOp,
@@ -355,7 +446,7 @@ pub struct GridArgs {
 
 // ── Cycle args (pub so autooptimizer.rs can delegate) ────────────────────────
 
-#[derive(Args, Debug, Default)]
+#[derive(Args, Debug)]
 pub struct RunCycleArgs {
     /// Path to autooptimizer.toml. When set, REPLACES the default
     /// $XVN_HOME/autooptimizer.toml entirely (not merged). When unset, the
@@ -375,7 +466,7 @@ pub struct RunCycleArgs {
     /// the budget ceiling, or convergence. SIGINT/SIGTERM seals the active
     /// cycle and exits cleanly. The old `--max-cycles` spelling remains an
     /// alias.
-    #[arg(long, alias = "max-cycles", default_value_t = 1, value_name = "N")]
+    #[arg(long, alias = "max-cycles", default_value_t = 5, value_name = "N")]
     pub cycles: u64,
     /// Seconds to wait between completed cycles.
     #[arg(long, default_value_t = 0, value_name = "SECONDS")]
@@ -496,13 +587,12 @@ pub struct RunCycleArgs {
     )]
     pub max_consecutive_errors: Option<u32>,
     /// Halt the session after N consecutive cycles that produce 0 kept
-    /// candidates (all dropped). Catches a broken mutator model or evaluation
-    /// windows that never trigger the strategy. 0 disables the guard (never
-    /// halts). Default: 3.
+    /// candidates (all dropped). 0 disables the guard (never halts). Default:
+    /// disabled so exploration never self-destructs on hard windows.
     #[arg(
         long,
         value_name = "N",
-        help = "Halt after N consecutive zero-keep cycles (default 3; 0 to disable)"
+        help = "Halt after N consecutive zero-keep cycles (disabled by default; 0 to disable)"
     )]
     pub max_consecutive_zero_keep: Option<u32>,
     /// `<DIR>/<cycle_id>.md`.
@@ -510,15 +600,43 @@ pub struct RunCycleArgs {
     pub export: Option<PathBuf>,
 }
 
+impl Default for RunCycleArgs {
+    fn default() -> Self {
+        Self {
+            config: None,
+            db: None,
+            mock: false,
+            cycles: 5,
+            sleep_secs: 0,
+            ipc_socket: None,
+            session_id: None,
+            strategy: None,
+            budget: None,
+            provider: None,
+            model: None,
+            mutator_provider: None,
+            mutator_model: None,
+            judge_provider: None,
+            judge_model: None,
+            day_start: None,
+            day_end: None,
+            baseline_start: None,
+            baseline_end: None,
+            objective: None,
+            experiments_per_cycle: None,
+            max_output_tokens: None,
+            max_consecutive_errors: None,
+            max_consecutive_zero_keep: None,
+            export: None,
+        }
+    }
+}
+
 // ── Top-level dispatch ────────────────────────────────────────────────────────
 
 pub async fn run(cmd: OptimizeCmd) -> CliResult<()> {
     match cmd.action {
-        None => run_cycle_cmd(RunCycleArgs {
-            cycles: 1,
-            ..RunCycleArgs::default()
-        })
-        .await,
+        None => run_cycle_cmd(RunCycleArgs::default()).await,
         Some(OptimizeAction::Run(args)) => run_cycle_cmd(args).await,
         Some(OptimizeAction::Grid(args)) => run_grid_cmd(args).await,
         Some(OptimizeAction::Ls(args)) => run_ls(args).await,
@@ -535,7 +653,257 @@ pub async fn run(cmd: OptimizeCmd) -> CliResult<()> {
         Some(OptimizeAction::Cancel(args)) => run_cancel(args).await,
         Some(OptimizeAction::Unlock(args)) => run_unlock(args).await,
         Some(OptimizeAction::ExplainMissingData(args)) => run_explain_missing_data(args).await,
+        Some(OptimizeAction::Accept(args)) => run_accept(args).await,
+        Some(OptimizeAction::ExportWakeups(args)) => run_export_wakeups(args).await,
+        Some(OptimizeAction::ApplyDspy(args)) => run_apply_dspy(args).await,
     }
+}
+
+pub async fn run_export_wakeups(args: ExportWakeupsArgs) -> CliResult<()> {
+    let xvn_home = match args.xvn_home.as_deref() {
+        Some(p) => p.to_path_buf(),
+        None => crate::commands::home::resolve_xvn_home(None)
+            .map_err(|e| CliError::upstream(anyhow::anyhow!("resolve XVN_HOME: {e}")))?,
+    };
+    let store = FilesystemStore::new(strategy_store_dir(&xvn_home));
+    let strategy = store
+        .load(&args.strategy)
+        .await
+        .map_err(|e| CliError::not_found(anyhow::anyhow!("load strategy {}: {e}", args.strategy)))?;
+    let db_path = xvn_home.join("xvn.db");
+    let pool = open_and_migrate_db(&db_path).await?;
+    let cfg = load_ar_config(None)?;
+
+    let to_utc = |d: chrono::NaiveDate| {
+        chrono::DateTime::<Utc>::from_naive_utc_and_offset(
+            d.and_hms_opt(0, 0, 0).expect("valid midnight"),
+            Utc,
+        )
+    };
+
+    let (train_start, train_end, val_start, val_end, holdout_start, holdout_end) =
+        if let (Some(ts), Some(te), Some(vs), Some(ve), Some(hs), Some(he)) = (
+            args.train_start,
+            args.train_end,
+            args.val_start,
+            args.val_end,
+            args.holdout_start,
+            args.holdout_end,
+        ) {
+            (to_utc(ts), to_utc(te), to_utc(vs), to_utc(ve), to_utc(hs), to_utc(he))
+        } else {
+            // Default: carve train/val chronologically out of day_window, holdout from baseline_untouched_window.
+            let ds = to_utc(cfg.day_window.start);
+            let de = to_utc(cfg.day_window.end);
+            let total_secs = (de - ds).num_seconds().max(1);
+            let val_s = ds + chrono::Duration::seconds((total_secs * 2) / 3);
+            let hs = to_utc(cfg.baseline_untouched_window.start);
+            let he = to_utc(cfg.baseline_untouched_window.end);
+            (ds, val_s, val_s, de, hs, he)
+        };
+
+    let split = xvision_engine::autooptimizer::wakeup_cohort::WakeupSplitWindows {
+        train_start,
+        train_end,
+        val_start,
+        val_end,
+        holdout_start,
+        holdout_end,
+    };
+    let summary = xvision_engine::autooptimizer::wakeup_cohort::export_wakeup_cohort_from_db(
+        &pool,
+        &strategy,
+        &split,
+        args.fee_bps,
+        &args.out,
+    )
+    .await
+    .map_err(|e| CliError::usage(anyhow::anyhow!("export wakeups: {e}")))?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary)
+                .map_err(|e| CliError::upstream(anyhow::anyhow!("serialize export summary: {e}")))?
+        );
+    } else {
+        println!(
+            "Exported wakeup cohorts to {} (train={}, val={}, holdout={})",
+            summary.out_dir, summary.train_count, summary.val_count, summary.holdout_count
+        );
+    }
+    Ok(())
+}
+
+pub async fn run_apply_dspy(args: ApplyDspyArgs) -> CliResult<()> {
+    let xvn_home = match args.xvn_home.as_deref() {
+        Some(p) => p.to_path_buf(),
+        None => crate::commands::home::resolve_xvn_home(None)
+            .map_err(|e| CliError::upstream(anyhow::anyhow!("resolve XVN_HOME: {e}")))?,
+    };
+    let store = FilesystemStore::new(strategy_store_dir(&xvn_home));
+    let strategy = store
+        .load(&args.strategy)
+        .await
+        .map_err(|e| CliError::not_found(anyhow::anyhow!("load strategy {}: {e}", args.strategy)))?;
+    let artifact =
+        xvision_engine::autooptimizer::dspy_slot::CompiledVetoArtifact::load_from_path(
+            &args.artifact,
+        )
+        .map_err(|e| CliError::usage(anyhow::anyhow!("{e}")))?;
+
+    let cfg = load_ar_config(None)?;
+    let provider = args
+        .provider
+        .unwrap_or_else(|| cfg.mutator.provider.clone());
+    // Strip any litellm "provider/" prefix if the artifact came straight from DSPy CLI.
+    let stripped_model = artifact
+        .model
+        .rsplit_once('/')
+        .map(|(_, m)| m.to_string())
+        .unwrap_or_else(|| artifact.model.clone());
+    let model = args.model.unwrap_or(stripped_model);
+    let slot_cfg = artifact.into_slot_config(provider.clone(), Some(model.clone()), args.max_size_mult);
+
+    let mut augmented = strategy.clone();
+    {
+        let mech = augmented.mechanistic_config.as_mut().ok_or_else(|| {
+            CliError::usage(anyhow::anyhow!(
+                "strategy '{}' must have mechanistic_config to attach veto_slot",
+                args.strategy
+            ))
+        })?;
+        mech.veto_slot = Some(slot_cfg);
+    }
+
+    let holdout_start = args
+        .holdout_start
+        .unwrap_or(cfg.baseline_untouched_window.start);
+    let holdout_end = args
+        .holdout_end
+        .unwrap_or(cfg.baseline_untouched_window.end);
+    let holdout_window = xvision_engine::autooptimizer::DayWindow {
+        start: holdout_start,
+        end: holdout_end,
+    };
+    let holdout_scenario = synthesize_optimizer_day_scenario(
+        &holdout_window,
+        strategy.manifest.decision_cadence_minutes,
+        "apply-dspy-holdout",
+    );
+
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "operator".to_string());
+    let ctx = ApiContext::open(&xvn_home, Actor::Cli { user })
+        .await
+        .map_err(|e| CliError::upstream(anyhow::anyhow!("open ApiContext: {e}")))?;
+    let dispatch = build_dispatch(false, Some(&xvn_home), &provider, &model).await?;
+    let tester = CachedBacktestPaperTester::new(
+        ctx,
+        dispatch.dispatch,
+        Arc::new(ToolRegistry::default_with_builtins()),
+    );
+
+    let mut base_no_veto = strategy.clone();
+    if let Some(m) = base_no_veto.mechanistic_config.as_mut() {
+        m.veto_slot = None;
+    }
+    let baseline_metrics = tester
+        .run(&base_no_veto, &holdout_scenario)
+        .await
+        .map_err(|e| CliError::upstream(anyhow::anyhow!("baseline holdout backtest: {e}")))?;
+    let veto_metrics = tester
+        .run(&augmented, &holdout_scenario)
+        .await
+        .map_err(|e| CliError::upstream(anyhow::anyhow!("veto-slot holdout backtest: {e}")))?;
+
+    if args.accept {
+        store
+            .save(&augmented)
+            .await
+            .map_err(|e| CliError::upstream(anyhow::anyhow!("save updated strategy: {e}")))?;
+    }
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "strategy_id": args.strategy,
+                "accepted": args.accept,
+                "holdout_start": holdout_start,
+                "holdout_end": holdout_end,
+                "baseline": {
+                    "sharpe": baseline_metrics.sharpe,
+                    "total_return_pct": baseline_metrics.total_return_pct,
+                    "max_drawdown_pct": baseline_metrics.max_drawdown_pct,
+                    "n_trades": baseline_metrics.n_trades,
+                },
+                "with_dspy_veto": {
+                    "sharpe": veto_metrics.sharpe,
+                    "total_return_pct": veto_metrics.total_return_pct,
+                    "max_drawdown_pct": veto_metrics.max_drawdown_pct,
+                    "n_trades": veto_metrics.n_trades,
+                },
+            }))
+            .map_err(|e| CliError::upstream(anyhow::anyhow!("{e}")))?
+        );
+    } else {
+        println!(
+            "Holdout ({}..{}): baseline[trades={}, return={:.2}%, sharpe={:.2}, dd={:.2}%] vs dspy_veto[trades={}, return={:.2}%, sharpe={:.2}, dd={:.2}%]{}",
+            holdout_start,
+            holdout_end,
+            baseline_metrics.n_trades,
+            baseline_metrics.total_return_pct,
+            baseline_metrics.sharpe,
+            baseline_metrics.max_drawdown_pct,
+            veto_metrics.n_trades,
+            veto_metrics.total_return_pct,
+            veto_metrics.sharpe,
+            veto_metrics.max_drawdown_pct,
+            if args.accept { " [SAVED]" } else { "" },
+        );
+    }
+    Ok(())
+}
+
+pub async fn run_accept(args: AcceptArgs) -> CliResult<()> {
+    let xvn_home = match args.xvn_home.as_deref() {
+        Some(p) => p.to_path_buf(),
+        None => crate::commands::home::resolve_xvn_home(None)
+            .map_err(|e| CliError::upstream(anyhow::anyhow!("resolve XVN_HOME: {e}")))?,
+    };
+    let db_path = args.db.clone().unwrap_or_else(|| xvn_home.join("xvn.db"));
+    let pool = open_and_migrate_db(&db_path).await?;
+    let hash = resolve_experiment_hash(&pool, &args.experiment_hash).await?;
+    let accepted = xvision_engine::autooptimizer::accept_strategy_candidate(
+        &pool,
+        &xvn_home,
+        hash,
+        xvision_engine::autooptimizer::AcceptStrategyOptions {
+            strategy_id: args.strategy_id,
+            display_name: args.display_name,
+            accepted_by: args.accepted_by,
+        },
+    )
+    .await
+    .map_err(|e| CliError::upstream(anyhow::anyhow!("accept strategy candidate: {e}")))?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&accepted)
+                .map_err(|e| CliError::upstream(anyhow::anyhow!("serialize accepted strategy: {e}")))?
+        );
+    } else {
+        println!(
+            "Accepted candidate {} -> strategy {} (promoted hash {})",
+            accepted.source_bundle_hash,
+            accepted.strategy_id,
+            accepted.promoted_strategy_hash,
+        );
+    }
+    Ok(())
 }
 
 pub async fn run_grid_cmd(args: GridArgs) -> CliResult<()> {
@@ -607,22 +975,17 @@ pub async fn run_grid_cmd(args: GridArgs) -> CliResult<()> {
     let paper_tester_inner: Box<dyn PaperTestRunner> = if strategy.is_mechanistic() {
         Box::new(CachedBacktestPaperTester::new(ctx, metered_dispatch, tools))
     } else {
-        let cline_ctx = xvision_engine::api::eval::spawn_optimizer_cline_ctx(
+        let native_ctx = xvision_engine::api::eval::build_optimizer_native_ctx(
             &ctx,
             &cfg.mutator.provider,
             Arc::clone(&tools),
             xvision_engine::eval::run::RunMode::Backtest,
         )
         .await
-        .map_err(|e| CliError::upstream(anyhow::anyhow!("spawn optimizer Cline sidecar: {e}")))?
-        .ok_or_else(|| {
-            CliError::upstream(anyhow::anyhow!(
-                "grid evaluation requires the Cline sidecar: XVN_AGENTD_BIN is not configured"
-            ))
-        })?;
+        .map_err(|e| CliError::upstream(anyhow::anyhow!("configure trader provider: {e}")))?;
         Box::new(
             CachedBacktestPaperTester::new(ctx, metered_dispatch, tools)
-                .with_cline_runtime(xvision_core::config::AgentRuntime::Cline, Some(cline_ctx)),
+                .with_native_runtime(xvision_core::config::AgentRuntime::Native, Some(native_ctx)),
         )
     };
     let paper_tester: Arc<dyn PaperTestRunner> = Arc::new(BudgetCappedPaperTester::new_with_handle(
@@ -644,6 +1007,7 @@ pub async fn run_grid_cmd(args: GridArgs) -> CliResult<()> {
         baseline_scenario,
         parent_strategies,
         explicit_parent_hashes: vec![bundle_hash],
+        root_bundle_hash: Some(bundle_hash),
         objective: cfg.objective,
         regime_set: cfg.regime_set.clone(),
         scenario_pool: Vec::new(),
@@ -1149,28 +1513,18 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
                 tools,
             ))
         } else {
-            let sidecar_provider = args.provider.as_deref().unwrap_or(effective_mutator_provider);
-            let cline_ctx = xvision_engine::api::eval::spawn_optimizer_cline_ctx(
+            let trader_provider = args.provider.as_deref().unwrap_or(effective_mutator_provider);
+            let native_ctx = xvision_engine::api::eval::build_optimizer_native_ctx(
                 &ctx,
-                sidecar_provider,
+                trader_provider,
                 Arc::clone(&tools),
                 xvision_engine::eval::run::RunMode::Backtest,
             )
             .await
-            .map_err(|e| {
-                CliError::upstream(anyhow::anyhow!(
-                    "optimizer requires the Cline sidecar (WU-6): {e}"
-                ))
-            })?
-            .ok_or_else(|| {
-                CliError::upstream(anyhow::anyhow!(
-                    "optimizer requires the Cline sidecar (WU-6): \
-                         XVN_AGENTD_BIN must be set and the sidecar must be provisioned"
-                ))
-            })?;
+            .map_err(|e| CliError::upstream(anyhow::anyhow!("configure trader provider: {e}")))?;
             Box::new(
                 CachedBacktestPaperTester::new(ctx, Arc::clone(&metered_mutator), tools)
-                    .with_cline_runtime(xvision_core::config::AgentRuntime::Cline, Some(cline_ctx)),
+                    .with_native_runtime(xvision_core::config::AgentRuntime::Native, Some(native_ctx)),
             )
         }
     };
@@ -1183,7 +1537,8 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
     ));
 
     let mut parent_strategies = HashMap::new();
-    let mut explicit_parent_hashes = Vec::new();
+    let explicit_parent_hashes = Vec::new();
+    let mut root_bundle_hash = None;
     if let Some((bundle_hash, strategy)) = seed_parent {
         // B9: strategy already loaded above to derive scenario granularity; reuse it.
         let strategy_id = args.strategy.as_deref().expect("seed_parent implies --strategy");
@@ -1212,11 +1567,9 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
         .await
         .map_err(|e| CliError::usage(anyhow::anyhow!("{e}")))?;
         parent_strategies.insert(bundle_hash.to_hex(), strategy);
-        // Keep the seed strategy as the explicit cycle parent until auto-advance
-        // can hydrate Strategy payloads for every active lineage leaf. Selecting
-        // a lineage-only parent without a matching parent_strategies entry makes
-        // the cycle skip eval/mutation work entirely.
-        explicit_parent_hashes.push(bundle_hash);
+        // Scope parent selection to this strategy's lineage tree so multi-cycle
+        // sessions automatically hydrate and advance onto active winning children.
+        root_bundle_hash = Some(bundle_hash);
     }
 
     let gepa_strategy = parent_strategies.values().next().cloned();
@@ -1236,6 +1589,7 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
         baseline_scenario,
         parent_strategies,
         explicit_parent_hashes,
+        root_bundle_hash,
         objective: cfg.objective,
         regime_set: cfg.regime_set.clone(),
         scenario_pool,
@@ -1247,7 +1601,15 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
         max_consecutive_errors: args.max_consecutive_errors.unwrap_or(3),
     };
 
-    let parent_policy = ParentPolicy::RoundRobin;
+    let score_field = match cfg.objective {
+        xvision_engine::autooptimizer::gate::Objective::NetReturn
+        | xvision_engine::autooptimizer::gate::Objective::Consistency
+        | xvision_engine::autooptimizer::gate::Objective::TotalReturn => {
+            xvision_engine::autooptimizer::parent_policy::ScoreField::NetReturn
+        }
+        _ => xvision_engine::autooptimizer::parent_policy::ScoreField::Sharpe,
+    };
+    let parent_policy = ParentPolicy::TopK { k: 2, score_field };
 
     let cycles_label = if args.cycles == 0 {
         "until stopped (Ctrl-C / SIGTERM)".to_string()
@@ -1434,8 +1796,8 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
         args.budget,
         Vec::new(),
         cycle_config.max_consecutive_errors,
-        // Default: max_consecutive_zero_keep from CLI arg, or 3.
-        args.max_consecutive_zero_keep.or(Some(3)),
+        // Default: None (0 disables); never abort on early zero-keep streaks unless explicitly set.
+        args.max_consecutive_zero_keep.filter(|&n| n > 0),
         // Live cumulative spend so the --budget ceiling trips even on cycles
         // that errored after spending (the session-cumulative cost meter).
         Arc::new({
@@ -1454,6 +1816,7 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
                 let mut cc = base_cc.clone();
                 cc.sustained_no_pass_cycles = sustained_now;
                 let rot_idx = cycle_index_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cc.sabotage_seed = cc.sabotage_seed.wrapping_add(rot_idx as u64);
                 if !rotation_pool_ref.is_empty() {
                     let idx = (rot_idx as usize) % rotation_pool_ref.len();
                     let (day, baseline) = &rotation_pool_ref[idx];
@@ -3013,9 +3376,6 @@ async fn preflight_bar_coverage(
         .await
         .map_err(|e| CliError::upstream(anyhow::anyhow!("open ApiContext for bar preflight: {e}")))?;
 
-    // The eval adapter loads bars under this fixed data-source tag.
-    const DATA_SOURCE_TAG: &str = "alpaca-historical-v1";
-
     for asset in &assets {
         let asset_pair = asset.as_alpaca_pair(); // AssetSymbol: Copy
         for (label, scenario) in [("day", &day_scenario), ("baseline-untouched", &baseline_scenario)] {
@@ -3025,7 +3385,7 @@ async fn preflight_bar_coverage(
                 granularity,
                 scenario.time_window.start,
                 scenario.time_window.end,
-                DATA_SOURCE_TAG,
+                scenario.data_source.historical_tag(),
             )
             .await
             .map_err(|e| CliError::upstream(anyhow::anyhow!("bar coverage check: {e}")))?;
@@ -3054,9 +3414,10 @@ async fn preflight_bar_coverage(
                     "bars for {asset_pair} {gran} {start_d}..{end_d} ({label} window) are not \
                      fully cached locally.\nCovered:\n{covered}\nGap(s):\n{gaps}\nFix: \
                      `xvn bars fetch --asset {asset_pair} --granularity {gran} --from {start_d} \
-                     --to {end_d}` (or use a window fully contained in the local cache). The \
+                     --to {end_d}{}` (or use a window fully contained in the local cache). The \
                      optimizer fails fast here — before taking the cycle lock — so a missing \
-                     window can't strand the lock while the eval hangs on a fetch."
+                     window can't strand the lock while the eval hangs on a fetch.",
+                    super::bars::fetch_source_flag(&scenario.data_source)
                 )));
             }
         }
@@ -3523,10 +3884,6 @@ impl OptimizerLogTee {
         #[cfg(unix)]
         {
             let stderr_path = log_dir.join(format!("{session_id}.stderr.log"));
-            let stderr_file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&stderr_path)?;
 
             // Save the original stderr fd.
             let saved_stderr = unsafe { libc::dup(2) };
@@ -3553,9 +3910,15 @@ impl OptimizerLogTee {
                 libc::close(write_fd);
             }
 
+            // Duplicate saved_stderr so the reader thread and `Drop` own distinct fds.
+            let orig_stderr_fd = unsafe { libc::dup(saved_stderr) };
+            if orig_stderr_fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
             // Build reader file handles (owned by the reader thread).
             let reader = unsafe { std::fs::File::from_raw_fd(read_fd) };
-            let orig_stderr = unsafe { std::fs::File::from_raw_fd(saved_stderr) };
+            let orig_stderr = unsafe { std::fs::File::from_raw_fd(orig_stderr_fd) };
             let teed_stderr = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)

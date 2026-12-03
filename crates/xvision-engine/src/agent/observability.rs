@@ -258,6 +258,50 @@ fn unpriced_seen() -> &'static Mutex<HashSet<(String, String)>> {
 }
 
 impl ObsEmitter {
+    /// Publish the same decision span and payload as the sidecar event bridge.
+    pub async fn emit_decision_recorded(&self, action: &str, outcome: &str, payload: serde_json::Value) {
+        let id = fresh_span_id();
+        let body = payload.to_string();
+        let mut attrs = payload;
+        attrs["run_id"] = self.run_id.clone().into();
+        self.bus
+            .publish(RunEvent::SpanStarted(SpanStartedEvent {
+                span_id: id.clone(),
+                run_id: self.run_id.clone(),
+                parent_span_id: None,
+                kind: SpanKind::AgentDecision,
+                name: format!("decision {outcome}: {action}"),
+                started_at: Utc::now(),
+                otel_trace_id: None,
+                otel_span_id: None,
+                attributes_json: Some(attrs.to_string()),
+            }))
+            .await;
+        self.emit_engine_event("decision_recorded", Some(id.clone()), Some(body))
+            .await;
+        self.emit_span_finished_ok(&id).await;
+    }
+
+    pub(super) async fn emit_cancelled(&self, span_id: String, tool: bool) {
+        if tool {
+            self.bus
+                .publish(RunEvent::ToolCallCancelled(
+                    xvision_observability::ToolCallCancelledEvent {
+                        span_id: span_id.clone(),
+                        reason: Some("slot cancelled".into()),
+                    },
+                ))
+                .await;
+        }
+        self.bus
+            .publish(RunEvent::SpanFinished(SpanFinishedEvent {
+                span_id,
+                ended_at: Utc::now(),
+                status: SpanStatus::Cancelled,
+                error_json: None,
+            }))
+            .await;
+    }
     /// Construct an emitter bound to a specific run id. The eval
     /// executor calls this once per run and clones into per-slot
     /// `SlotInput`s.

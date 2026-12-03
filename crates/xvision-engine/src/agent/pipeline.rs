@@ -161,20 +161,12 @@ pub struct PipelineInputs<'a> {
     /// existing call site keeps working until its entry point is
     /// migrated to construct one of the two implementors.
     pub recorder: Option<&'a (dyn xvision_observability::Recorder + 'a)>,
-    /// Stage 1 (Cline runtime unification) — which runtime drives the
-    /// LLM-backed slots. `LlmDispatch` (the default) keeps the raw-reqwest
-    /// path; `Cline` routes Trader / Router slots through the sidecar, but
-    /// only when `cline` is `Some`. Every existing call site inherits
-    /// `LlmDispatch` via `Default` without code changes; the eval entry
-    /// point sets it from `RuntimeConfig.agent_runtime`.
+    /// Resolved runtime for the pipeline.
     pub runtime: xvision_core::config::AgentRuntime,
-    /// The live sidecar context, present only when the eval entry point
-    /// spawned a Cline client for this run. `None` keeps every dispatch on
-    /// `LlmDispatch`.
-    pub cline: Option<crate::agent::dispatch_capability::ClineDispatchCtx>,
+    pub native: Option<crate::agent::dispatch_capability::NativeDispatchCtx>,
     /// WS-17 parent: the `decision.model` span id the executor opened
     /// around this `run_pipeline` call (a child of the enclosing
-    /// `agent.decision` span). Threaded down into each Cline trader
+    /// `agent.decision` span). Threaded down into each native trader
     /// dispatch so the captured chain-of-thought `decision.reasoning` span
     /// nests under `decision.model` (which nests under `agent.decision`).
     /// `None` on call sites that don't own a decision-model span (e.g.
@@ -371,7 +363,7 @@ async fn run_pipeline_inner<'a>(input: PipelineInputs<'a>) -> anyhow::Result<Pip
 
     let trader = if let Some(slot) = &input.strategy.trader_slot {
         let max_tokens = default_max_tokens_for(slot);
-        let out = execute_slot(SlotInput {
+        let trader_input = SlotInput {
             slot,
             system_prompt: String::new(),
             upstream_inputs: accumulated.clone(),
@@ -387,16 +379,27 @@ async fn run_pipeline_inner<'a>(input: PipelineInputs<'a>) -> anyhow::Result<Pip
             scenario_start: None,
             source_window_start: None,
             source_window_end: None,
-            run_id: String::new(),
+            run_id: input.run_id.clone(),
             scenario_id: String::new(),
-            cycle_idx: 0,
+            cycle_idx: input.cycle_idx,
             catalog: catalog_for_slot(slot, &input.provider_catalogs),
             delta_briefing: false,
             prev_briefing: None,
             trace_name: Some("decision".to_string()),
             trace_attrs: input.trace_attrs.clone(),
-        })
-        .await?;
+        };
+        let out = match input.native.as_ref() {
+            Some(ctx) if !input.dispatch.bypasses_native_for_synthetic_baseline() => {
+                super::dispatch_capability::execute_native_slot(
+                    ctx,
+                    trader_input,
+                    None,
+                    input.model_call_span_id.clone(),
+                )
+                .await?
+            }
+            _ => execute_slot(trader_input).await?,
+        };
         total_in += out.input_tokens;
         total_out += out.output_tokens;
         Some(out)
@@ -582,13 +585,10 @@ async fn run_agent_pipeline<'a>(mut input: PipelineInputs<'a>) -> anyhow::Result
             continue;
         }
 
-        // `indicator-tool-wiring`: stamp the strategy's tool surface
-        // onto a per-iteration clone of the resolved slot when the slot
-        // itself carries no explicit tool list.
+        // `indicator-tool-wiring`: stamp the strategy's non-empty tool surface
+        // onto a per-iteration clone of the resolved slot.
         let mut slot_for_exec = resolved.slot.clone();
-        if slot_for_exec.allowed_tools.is_empty() && !strategy_tools.is_empty() {
-            slot_for_exec.allowed_tools = strategy_tools.clone();
-        }
+        apply_strategy_tools_override(&mut slot_for_exec, &strategy_tools);
 
         // Phase C — Filter cache lookup. If the cache has a fresh
         // signal for this `(strategy, role)`, the dispatcher's LLM
@@ -715,7 +715,7 @@ async fn run_agent_pipeline<'a>(mut input: PipelineInputs<'a>) -> anyhow::Result
                 activates: capability,
                 recorder: input.recorder,
                 runtime: input.runtime,
-                cline: input.cline.clone(),
+                native: input.native.clone(),
                 // WS-17: forward the executor's `decision.model` span id so
                 // the captured chain-of-thought nests under it.
                 model_call_span_id: input.model_call_span_id.clone(),
@@ -868,7 +868,7 @@ async fn run_agent_pipeline<'a>(mut input: PipelineInputs<'a>) -> anyhow::Result
                         agent_roles: &agent_roles,
                         recorder: input.recorder,
                         runtime: input.runtime,
-                        cline: input.cline.clone(),
+                        native: input.native.clone(),
                         // WS-17: forward the executor's `decision.model`
                         // span id (multi-filter re-fire of the trader).
                         model_call_span_id: input.model_call_span_id.clone(),
@@ -1771,6 +1771,12 @@ mod legacy_max_tokens_tests {
     }
 }
 
+fn apply_strategy_tools_override(slot: &mut LLMSlot, strategy_tools: &[String]) {
+    if !strategy_tools.is_empty() {
+        slot.allowed_tools = strategy_tools.to_vec();
+    }
+}
+
 #[cfg(test)]
 mod pipeline_validation_tests {
     use super::*;
@@ -1780,5 +1786,18 @@ mod pipeline_validation_tests {
         let error = validate_unique_roles(&["filter".into(), "filter".into()]);
         assert!(error.is_err());
         assert!(error.unwrap_err().to_string().contains("duplicate agent role"));
+    }
+
+    #[test]
+    fn strategy_tools_override_nonempty_slot_defaults() {
+        let mut slot = LLMSlot {
+            role: "trader".into(),
+            attested_with: "anthropic.claude-sonnet-4-6".into(),
+            allowed_tools: vec!["default.tool".into()],
+            provider: None,
+            model: None,
+        };
+        apply_strategy_tools_override(&mut slot, &["indicators.rsi".into(), "ohlcv".into()]);
+        assert_eq!(slot.allowed_tools, vec!["indicators.rsi", "ohlcv"]);
     }
 }

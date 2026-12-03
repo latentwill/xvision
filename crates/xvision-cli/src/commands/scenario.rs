@@ -15,12 +15,13 @@ use xvision_engine::api::scenario as api_scenario;
 use xvision_engine::api::{Actor, ApiContext, ApiError};
 use xvision_engine::eval::regime::derive_regime_labels;
 use xvision_engine::eval::scenario::{
-    AdjustmentMode, AssetClass, CalendarRef, Capital, DataSource, Fees, FillModel, LatencyModel,
+    AssetClass, CalendarRef, Capital, Fees, FillModel, LatencyModel,
     LimitOrderFill, MarketOrderFill, QuoteCurrency, ReplayMode, Scenario, ScenarioSource, SlippageModel,
     TimeWindow, Venue, VenueSettings,
 };
 use xvision_engine::eval::scenario_store;
 
+use super::bars::BarSource;
 use crate::exit::{CliError, CliResult, XvnExit};
 use crate::io::{print_json, print_json_compact};
 
@@ -149,15 +150,18 @@ pub struct CreateArgs {
     /// Window end date (YYYY-MM-DD, UTC midnight).
     #[arg(long)]
     pub to: NaiveDate,
-    /// Venue (only `alpaca` in v1).
-    #[arg(long, default_value = "alpaca")]
+    /// Historical bar source.
+    #[arg(long, value_enum, default_value_t = BarSource::Alpaca)]
+    pub data_source: BarSource,
+    /// Simulated execution venue (alpaca or aster). Defaults to the historical source.
+    #[arg(long, default_value_if("data_source", "aster", "aster"), default_value = "alpaca")]
     pub venue: String,
-    /// Maker fee in basis points.
-    #[arg(long, default_value_t = 10)]
-    pub fees_maker: u32,
-    /// Taker fee in basis points.
-    #[arg(long, default_value_t = 25)]
-    pub fees_taker: u32,
+    /// Maker fee in basis points (default: venue-specific).
+    #[arg(long = "maker-bps", visible_alias = "fees-maker")]
+    pub fees_maker: Option<u32>,
+    /// Taker fee in basis points (default: venue-specific).
+    #[arg(long = "taker-bps", visible_alias = "fees-taker")]
+    pub fees_taker: Option<u32>,
     /// Slippage model: `linear:<bps>` or `none`.
     #[arg(long, default_value = "linear:5")]
     pub slippage: String,
@@ -460,8 +464,9 @@ fn parse_source(s: &str) -> CliResult<ScenarioSource> {
 fn parse_venue(s: &str) -> CliResult<Venue> {
     match s.to_lowercase().as_str() {
         "alpaca" => Ok(Venue::Alpaca),
+        "aster" => Ok(Venue::Aster),
         other => Err(CliError::usage(anyhow::anyhow!(
-            "unknown venue '{other}'; only 'alpaca' is supported in v1"
+            "unknown venue '{other}'; expected alpaca or aster"
         ))),
     }
 }
@@ -531,6 +536,11 @@ async fn run_create(ctx: &ApiContext, a: CreateArgs) -> CliResult<()> {
 
     let slippage = parse_slippage(&a.slippage)?;
     let venue = parse_venue(&a.venue)?;
+    let defaults = match venue {
+        // Preserve the CLI's historical Alpaca schedule (engine default is 0/10).
+        Venue::Alpaca => Fees { maker_bps: 10, taker_bps: 25 },
+        Venue::Aster => venue.default_fees(),
+    };
 
     let req = api_scenario::CreateScenarioRequest {
         display_name: a.name,
@@ -555,8 +565,8 @@ async fn run_create(ctx: &ApiContext, a: CreateArgs) -> CliResult<()> {
         venue: VenueSettings {
             venue,
             fees: Fees {
-                maker_bps: a.fees_maker,
-                taker_bps: a.fees_taker,
+                maker_bps: a.fees_maker.unwrap_or(defaults.maker_bps),
+                taker_bps: a.fees_taker.unwrap_or(defaults.taker_bps),
             },
             slippage,
             latency: LatencyModel {
@@ -571,10 +581,7 @@ async fn run_create(ctx: &ApiContext, a: CreateArgs) -> CliResult<()> {
             borrow_bps_per_day: 5.0,
             overrides: Vec::new(),
         },
-        data_source: DataSource::AlpacaHistorical {
-            feed: None,
-            adjustment: AdjustmentMode::Raw,
-        },
+        data_source: a.data_source.data_source(),
         replay_mode: ReplayMode::Continuous,
         tags: a.tag,
         notes: a.notes,
@@ -1181,7 +1188,7 @@ async fn classify_one(ctx: &ApiContext, id: &str, force: bool, dry_run: bool) ->
         granularity,
         s.time_window.start,
         s.time_window.end,
-        "alpaca-historical-v1",
+        s.data_source.historical_tag(),
     );
 
     let bars = xvision_engine::eval::bars::load_bars(
@@ -1192,7 +1199,7 @@ async fn classify_one(ctx: &ApiContext, id: &str, force: bool, dry_run: bool) ->
             granularity,
             start: s.time_window.start,
             end: s.time_window.end,
-            data_source_tag: "alpaca-historical-v1".to_string(),
+            data_source_tag: s.data_source.historical_tag().into(),
         },
     )
     .await;
@@ -1200,7 +1207,8 @@ async fn classify_one(ctx: &ApiContext, id: &str, force: bool, dry_run: bool) ->
     let bars = match bars {
         Ok(b) => b,
         Err(e) => {
-            println!("skipped {id}: bars not available ({e}); run `xvn bars fetch` first");
+            println!("skipped {id}: bars not available ({e}); run `xvn bars fetch{}` first",
+                super::bars::fetch_source_flag(&s.data_source));
             return Ok(false);
         }
     };
@@ -1496,6 +1504,38 @@ async fn run_scenario_diff(ctx: &ApiContext, a: ScenarioDiffArgs) -> CliResult<(
 // deferred — it requires a new DB table (`scenario_sets`, `scenario_set_members`)
 // and a migration reservation.  See track #12 / a dedicated follow-up track.
 // Downstream callers pass `--scenarios sc_a,sc_b,...` directly for now.
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn create_persists_aster_source_and_respects_explicit_venue() {
+        let home = tempfile::tempdir().unwrap();
+        let ctx = open_ctx(Some(home.path().into())).await.unwrap();
+        for (name, flags, expected_venue, expected_fees) in [
+            ("native", &[][..], Venue::Aster, (1, 4)),
+            ("override", &["--venue", "alpaca"][..], Venue::Alpaca, (10, 25)),
+            ("maker", &["--maker-bps", "0"][..], Venue::Aster, (0, 4)),
+            ("taker", &["--taker-bps", "7"][..], Venue::Aster, (1, 7)),
+        ] {
+            let cli = crate::Cli::try_parse_from([
+                "xvn", "scenario", "create", "--name", name, "--from", "2025-10-01",
+                "--to", "2025-10-02", "--data-source", "aster",
+            ].into_iter().chain(flags.iter().copied())).unwrap();
+            let crate::Command::Scenario(ScenarioCmd { op: ScenarioOp::Create(args), .. }) = cli.command else {
+                panic!("expected scenario create");
+            };
+            run_create(&ctx, args).await.unwrap();
+            let scenario = api_scenario::list(&ctx, Default::default()).await.unwrap()
+                .into_iter().find(|s| s.display_name == name).unwrap();
+            assert_eq!(scenario.data_source.historical_tag(), "aster-historical-v1");
+            assert_eq!(scenario.venue.venue, expected_venue);
+            assert_eq!((scenario.venue.fees.maker_bps, scenario.venue.fees.taker_bps), expected_fees);
+        }
+    }
+}
 
 #[cfg(test)]
 pub mod get {

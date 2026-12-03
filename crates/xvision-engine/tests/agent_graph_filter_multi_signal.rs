@@ -11,15 +11,17 @@
 //! * Same fixture with `multi_fire_bar_threshold_minutes = 0` in
 //!   config: forces multi-fire on the 5m bar too. Confirms the knob.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::filter_dispatch::MultiFilterConfig;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::pipeline::{run_pipeline, FilterPipelineCtx, PipelineInputs, ResolvedAgentSlot};
@@ -27,12 +29,6 @@ use xvision_engine::agent::signal_cache::SignalCache;
 use xvision_engine::agents::Capability;
 use xvision_engine::strategies::agent_ref::AgentRef;
 use xvision_engine::strategies::manifest::{PublicManifest, RegimeFit};
-fn mock_agentd_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
 
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
@@ -44,44 +40,23 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock_cline(
-    trader_decisions: serde_json::Value,
-    record_path: &Path,
-) -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&serde_json::json!({
-            "decisionJsonByRole": {"trader": trader_decisions},
-            "recordStepsPath": record_path,
-        }))
-        .unwrap(),
-    )
-    .expect("write mock agentd cfg");
-    let client = AgentClient::spawn(&mock_agentd_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx(trader_decisions: serde_json::Value, record_path: &Path) -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(trader_decisions),
+            Some(record_path.to_path_buf()),
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 fn recorded_trader_calls(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| line.contains("::trader::"))
-        .count()
+    std::fs::read_to_string(path).unwrap_or_default().lines().count()
 }
 
 use xvision_engine::strategies::risk::RiskPreset;
@@ -319,11 +294,10 @@ async fn short_bar_coalesces_both_filter_signals_into_one_trader_call() {
     ));
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         serde_json::json!(r#"{"action":"hold","conviction":0.1,"justification":"r"}"#),
         &record_path,
-    )
-    .await;
+    );
     let tools = Arc::new(ToolRegistry::default_with_builtins());
     let mut cache = SignalCache::new();
     let t0 = Utc.with_ymd_and_hms(2026, 5, 22, 9, 30, 0).unwrap();
@@ -353,8 +327,8 @@ async fn short_bar_coalesces_both_filter_signals_into_one_trader_call() {
         }),
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -389,15 +363,14 @@ async fn long_bar_multi_fires_trader_per_emitting_filter() {
     let t0 = Utc.with_ymd_and_hms(2026, 5, 22, 9, 30, 0).unwrap();
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         serde_json::json!([
             r#"{"action":"hold","conviction":0.1,"justification":"both"}"#,
             r#"{"action":"hold","conviction":0.1,"justification":"regime_only"}"#,
             r#"{"action":"hold","conviction":0.1,"justification":"vol_only"}"#,
         ]),
         &record_path,
-    )
-    .await;
+    );
 
     let outs = run_pipeline(PipelineInputs {
         strategy: &strategy,
@@ -424,8 +397,8 @@ async fn long_bar_multi_fires_trader_per_emitting_filter() {
         }),
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await
@@ -463,15 +436,14 @@ async fn threshold_zero_forces_multi_fire_on_short_bars() {
     let t0 = Utc.with_ymd_and_hms(2026, 5, 22, 9, 30, 0).unwrap();
     let record_dir = TempDir::new().expect("record dir");
     let record_path = record_dir.path().join("steps.jsonl");
-    let (cline, _agentd_dir) = spawn_mock_cline(
+    let cline = native_fixture_ctx(
         serde_json::json!([
             r#"{"action":"hold","conviction":0.1,"justification":"both"}"#,
             r#"{"action":"hold","conviction":0.1,"justification":"regime_only"}"#,
             r#"{"action":"hold","conviction":0.1,"justification":"vol_only"}"#,
         ]),
         &record_path,
-    )
-    .await;
+    );
 
     run_pipeline(PipelineInputs {
         strategy: &strategy,
@@ -500,8 +472,8 @@ async fn threshold_zero_forces_multi_fire_on_short_bars() {
         }),
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await

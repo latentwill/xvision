@@ -68,6 +68,9 @@
 // 33. POST   /api/settings/brokers/alpaca             settings::brokers::set_alpaca
 // 34. DELETE /api/settings/brokers/alpaca             settings::brokers::delete_alpaca
 // 35. POST   /api/settings/brokers/alpaca/test-conn   settings::brokers::test_alpaca
+// 35a. POST   /api/settings/brokers/aster              settings::brokers::set_aster
+// 35b. DELETE /api/settings/brokers/aster              settings::brokers::delete_aster
+// 35c. POST   /api/settings/brokers/aster/test         settings::brokers::test_aster
 // 36. PUT    /api/settings/observability              settings::observability::put
 // 36b. PUT   /api/settings/data-tools                settings::data_tools::put
 // 37. POST   /api/settings/providers                  settings::providers::add
@@ -206,7 +209,7 @@ use xvision_engine::strategies_folder::MAX_IMPORT_BYTES;
 
 use crate::auth::require_auth::require_auth_middleware;
 use crate::auth::session;
-use crate::auth::{auth_middleware, AuthState};
+use crate::auth::{auth_middleware, host_guard_middleware, AuthState, HostGuard, ALLOWED_HOSTS_ENV};
 use crate::routes::{
     agent_runs, agents, assets as assets_route, assets_refresh as assets_refresh_route,
     autooptimizer as autooptimizer_route, autooptimizer_cycle, autoresearch as autoresearch_route, bars,
@@ -822,8 +825,12 @@ fn mutating_router(state: AppState) -> Router {
             axum::routing::get(autooptimizer_cycle::get_strategy_origin_diff),
         )
         .route(
+            "/api/optimizer/strategy/:hash/accept",
+            axum::routing::post(autooptimizer_cycle::accept_optimizer_strategy),
+        )
+        .route(
             "/api/optimizer/strategy/:hash/promote",
-            axum::routing::post(autooptimizer_cycle::promote_strategy),
+            axum::routing::post(autooptimizer_cycle::accept_optimizer_strategy),
         )
         // F29: retire a cycle-produced candidate (move its lineage node to
         // Rejected) — dashboard parity for the former `optimizer retire` affordance.
@@ -885,6 +892,11 @@ fn mutating_router(state: AppState) -> Router {
             "/api/settings/brokers/hyperliquid",
             post(settings::brokers::set_hyperliquid).delete(settings::brokers::delete_hyperliquid),
         )
+        .route(
+            "/api/settings/brokers/aster",
+            post(settings::brokers::set_aster).delete(settings::brokers::delete_aster),
+        )
+        .route("/api/settings/brokers/aster/test", post(settings::brokers::test_aster))
         .route(
             "/api/settings/brokers/orderly",
             post(settings::brokers::set_orderly).delete(settings::brokers::delete_orderly),
@@ -1075,6 +1087,12 @@ pub fn wrap_with_auth(router: Router, auth: AuthState) -> Router {
     router.layer(axum::middleware::from_fn_with_state(auth, auth_middleware))
 }
 
+/// Wrap a router with the `Host` allowlist + same-origin guard. Apply it
+/// last (outermost) so it runs before the auth layers.
+pub fn wrap_with_host_guard(router: Router, guard: HostGuard) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(guard, host_guard_middleware))
+}
+
 pub async fn serve(
     addr: SocketAddr,
     state: AppState,
@@ -1145,17 +1163,45 @@ pub async fn serve(
     // a session is already running. The JoinHandle is intentionally dropped —
     // the ticker lives for the full process lifetime.
     {
-        let ticker_pool = state.pool.clone();
+        let ticker_state = state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                if let Err(e) = xvision_engine::autooptimizer::scheduler::tick_schedules(&ticker_pool).await {
-                    tracing::warn!(
-                        error = %e,
-                        "autooptimizer schedule ticker error",
-                    );
+                match xvision_engine::autooptimizer::scheduler::tick_schedules_and_collect(
+                    &ticker_state.pool,
+                )
+                .await
+                {
+                    Ok(fired) => {
+                        for (session_id, sched) in fired {
+                            let mut body: crate::routes::autooptimizer_cycle::StartCycleBody =
+                                serde_json::from_str(&sched.config_json).unwrap_or_default();
+                            body.strategy_id = Some(sched.strategy_id.clone());
+                            if let Err(e) =
+                                crate::routes::autooptimizer_cycle::spawn_existing_session_run(
+                                    ticker_state.clone(),
+                                    session_id,
+                                    body,
+                                    true,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %e,
+                                    strategy_id = %sched.strategy_id,
+                                    "autooptimizer scheduled launch failed"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "autooptimizer schedule ticker error",
+                        );
+                    }
                 }
             }
         });
@@ -1236,7 +1282,21 @@ pub async fn serve(
         tracing::info!(%addr, "xvision-dashboard auth gate inactive (no token configured)");
     }
 
-    let app = wrap_with_auth(build_router(state), auth);
+    let state = state.with_cli_devmode(crate::cli_jobs::allowlist::resolve_devmode(
+        crate::cli_jobs::allowlist::devmode_requested(),
+        &addr,
+    ));
+
+    let host_guard = HostGuard::from_env(&addr);
+    if !addr.ip().is_loopback() && !host_guard.has_extra_hosts() {
+        tracing::warn!(
+            %addr,
+            "only localhost names are accepted in the Host header; set {ALLOWED_HOSTS_ENV} \
+             to the host names you browse to (comma-separated)",
+        );
+    }
+
+    let app = wrap_with_host_guard(wrap_with_auth(build_router(state), auth), host_guard);
     tracing::info!(%addr, "xvision-dashboard listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;

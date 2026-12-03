@@ -4,16 +4,16 @@
 //! `RunStore::finalize`, which the cancel/fail paths never reach — so all
 //! cancelled and failed runs in the live DB had NULL metrics.
 
-use std::path::PathBuf;
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::Arc;
 
 use chrono::{Duration, TimeZone, Utc};
 use sqlx::sqlite::SqlitePoolOptions;
-use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
 use xvision_core::market::Ohlcv;
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::MockDispatch;
 use xvision_engine::agent::pipeline::ResolvedAgentSlot;
 use xvision_engine::eval::executor::{Executor, RunExecutor};
@@ -55,39 +55,25 @@ async fn fresh_store() -> RunStore {
     }
     RunStore::new(pool)
 }
-async fn spawn_mock_cline() -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let socket = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        br#"{"decisionJson":"{\"action\":\"hold\",\"conviction\":0.0,\"justification\":\"capture test\"}"}"#,
-    )
-    .expect("write mock sidecar config");
-    let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js");
-    let client = AgentClient::spawn(&bin, &socket)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: ProviderEntry {
+fn native_fixture_ctx() -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(native_fixture::HOLD),
+            None,
+        )),
+        ..NativeDispatchCtx::new(
+            ProviderEntry {
                 name: "anthropic".into(),
                 kind: ProviderKind::Anthropic,
                 base_url: String::new(),
                 api_key_env: "K".into(),
                 enabled_models: vec!["claude-sonnet-4-6".into()],
             },
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: RunMode::Backtest,
-        },
-        dir,
-    )
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 fn test_bars(count: usize) -> Vec<Ohlcv> {
@@ -221,7 +207,7 @@ async fn cancelled_run_persists_partial_metrics_not_null() {
     store.create(&run).await.unwrap();
 
     let agent_slots = vec![resolved_trader_slot()];
-    let (cline, _sidecar) = spawn_mock_cline().await;
+    let cline = native_fixture_ctx();
 
     // Observe persisted decisions and cancel after the third completed one.
     // This keeps the cancellation trigger independent of the retired
@@ -249,7 +235,7 @@ async fn cancelled_run_persists_partial_metrics_not_null() {
     });
 
     let result = Executor::with_bars(bars)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline))
+        .with_native_runtime(AgentRuntime::Native, Some(cline))
         .run(
             &mut run,
             &strategy,

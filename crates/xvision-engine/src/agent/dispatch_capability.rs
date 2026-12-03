@@ -34,8 +34,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use xvision_core::trading::AssetSymbol;
 
-// SlotInput and execute_slot were removed in WU-6 (LlmDispatch trader retirement).
-use crate::agent::execute_cline::{execute_slot_cline, ClineSlotInput};
+use crate::agent::trajectory_recording::RunRecording;
+use crate::agent::execute::{
+    execute_slot, execute_slot_native, NativeSlotInput, NativeToolExecutor, SlotInput, TrajectoryMode,
+};
+use crate::agent::genai_dispatch::{GenaiStreamDispatch, StreamLlmDispatch};
 use crate::agent::llm::{LlmDispatch, LlmResponse, ResponseSchema};
 use crate::agent::memory_recorder::MemoryRecorder;
 use crate::agent::nano_dispatch::{
@@ -46,50 +49,64 @@ use crate::agent::pipeline::ResolvedAgentSlot;
 use crate::agents::Capability;
 use crate::strategies::slot::LLMSlot;
 use crate::tools::ToolRegistry;
-use xvision_agent_client::AgentClient;
+use std::sync::atomic::AtomicBool;
 use xvision_core::config::{AgentRuntime, ProviderEntry};
 use xvision_core::providers::Catalog;
+use xvision_observability::trajectory::{key::RecordingId, store::TrajectoryStore};
 use xvision_observability::Recorder;
 
-/// The Cline sidecar context for a capability dispatch: the live sidecar
-/// client plus the provider identity + key required to start a Cline run.
-/// Threaded from `PipelineInputs` so the dispatcher stays oblivious to how
-/// the client was spawned. `None` means no sidecar — which since WU-6 is
-/// a hard error for the trader (see `execute_slot_for_runtime`).
+/// Per-run provider, tool-policy and trajectory state shared by native slots.
 #[derive(Clone)]
-pub struct ClineDispatchCtx {
-    /// The shared, already-spawned sidecar client (one per run).
-    pub client: Arc<AgentClient>,
-    /// Resolved provider config for the run's provider. Mapped to a Cline
-    /// gateway selection per slot via `map_provider`.
+pub struct NativeDispatchCtx {
     pub provider_entry: ProviderEntry,
-    /// API key for the provider, resolved from its env var by the eval
-    /// entry point. `None`/empty for keyless local endpoints.
     pub api_key: Option<String>,
-    /// §2-B: the `slot_role` the recording was keyed by at
-    /// `begin_recording`, when this run is recording a trajectory.
-    ///
-    /// `Some` ⇒ recording is on: the dispatcher sets `StartRunParams.record
-    /// = true` and stamps THIS exact `slot_role` so frames are keyed to the
-    /// recording's `TrajectoryKey.slot_role` (footgun c — read_frames filters
-    /// on slot_role, so a mismatch silently hides frames). The recording was
-    /// minted in `spawn_cline_ctx` against the same role.
-    ///
-    /// `None` ⇒ no recording (live/backtest default): `record = false`,
-    /// `slot_role = None` — byte-identical to the pre-§2-B path.
-    pub recording_slot_role: Option<String>,
-    /// Multi-asset (B4) tool-asset guard. When `Some`, the sidecar callback
-    /// dispatcher reads this value to validate that tool calls reference the
-    /// current decision asset. Updated by the executor per decision cycle.
-    /// `None` for single-asset and non-sidecar runs.
-    pub tool_asset_guard: Option<std::sync::Arc<tokio::sync::RwLock<Option<String>>>>,
-    /// Simulated-clock anchor write handle, shared with `ToolRegistryDispatch`.
-    /// The executor writes the current decision's timestamp here each cycle
-    /// (Task 1.4). `None` for non-sidecar runs.
-    pub as_of_guard: Option<std::sync::Arc<tokio::sync::RwLock<Option<chrono::DateTime<chrono::Utc>>>>>,
-    /// The run's mode — used to filter `allowed_tools` by forward-only policy
-    /// before advertising to the sidecar (Task 1.6).
+    pub stream_dispatch: Option<Arc<dyn StreamLlmDispatch>>,
+    pub tool_executor: Option<Arc<dyn NativeToolExecutor>>,
+    pub recording: Option<RunRecording>,
+    pub recording_persist_failed: Arc<AtomicBool>,
+    pub replay: Option<(Arc<TrajectoryStore>, RecordingId)>,
+    pub tool_asset_guard: Option<Arc<tokio::sync::RwLock<Option<String>>>>,
+    pub as_of_guard: Option<Arc<tokio::sync::RwLock<Option<DateTime<Utc>>>>>,
     pub run_mode: crate::eval::run::RunMode,
+}
+
+impl NativeDispatchCtx {
+    pub fn new(
+        provider_entry: ProviderEntry,
+        api_key: Option<String>,
+        run_mode: crate::eval::run::RunMode,
+    ) -> Self {
+        Self {
+            provider_entry,
+            api_key,
+            run_mode,
+            stream_dispatch: None,
+            tool_executor: None,
+            recording: None,
+            recording_persist_failed: Default::default(),
+            replay: None,
+            tool_asset_guard: None,
+            as_of_guard: None,
+        }
+    }
+
+    fn trajectory(&self, role: &str) -> TrajectoryMode {
+        if let Some((store, recording_id)) = &self.replay {
+            TrajectoryMode::Replay {
+                store: store.clone(),
+                recording_id: recording_id.clone(),
+            }
+        } else if let Some(rec) = self.recording.as_ref().filter(|rec| rec.slot_role == role) {
+            TrajectoryMode::Record {
+                store: rec.store.clone(),
+                recording_id: rec.recording_id.clone(),
+                slot_role: rec.slot_role.clone(),
+                persist_failed: self.recording_persist_failed.clone(),
+            }
+        } else {
+            TrajectoryMode::Live
+        }
+    }
 }
 
 /// Scope at which a `FilterSignal` is meaningful. First-class so cross-asset
@@ -212,7 +229,7 @@ pub struct DispatchInput<'a> {
     pub max_tokens: Option<u32>,
     /// QA30: optional per-step wall-clock budget for the Cline runtime.
     /// `None` means no enforcement. Plumbed through to
-    /// `ClineSlotInput.max_wall_ms`. The dispatch input field is opt-in
+    /// `NativeSlotInput.max_wall_ms`. The dispatch input field is opt-in
     /// at every layer above — pipeline default is `None`.
     pub max_wall_ms: Option<u32>,
     pub temperature: Option<f64>,
@@ -262,16 +279,13 @@ pub struct DispatchInput<'a> {
     /// without code changes. Phase D's pipeline + executor wiring sets
     /// this explicitly.
     pub recorder: Option<&'a dyn Recorder>,
-    /// Agent runtime selector. Always `AgentRuntime::Cline` since WU-6
-    /// retired `LlmDispatch`. Retained on the struct for call-site
-    /// compatibility; `should_use_cline` now only checks `cline.is_some()`.
+    /// Resolved runtime for this pipeline.
     pub runtime: AgentRuntime,
-    /// The live sidecar context, spawned by the eval entry point for this run.
-    /// Since WU-6, the trader hard-errors if this is `None`. See [`ClineDispatchCtx`].
-    pub cline: Option<ClineDispatchCtx>,
+    /// Run-scoped context for native Trader and Router slots.
+    pub native: Option<NativeDispatchCtx>,
     /// WS-17 parent: the `decision.model` span id the executor opened
     /// around the enclosing `run_pipeline` call. Forwarded into
-    /// `ClineSlotInput.model_call_span_id` so the captured
+    /// `NativeSlotInput.model_call_span_id` so the captured
     /// `decision.reasoning` span nests under `decision.model`. `None`
     /// keeps the reasoning span top-level (rehearsal / non-eval paths).
     pub model_call_span_id: Option<String>,
@@ -613,146 +627,102 @@ impl DispatchInput<'_> {
     }
 }
 
-/// True when this dispatch has a live Cline sidecar context wired.
-/// Since WU-6 retired `LlmDispatch`, the Cline path is mandatory for the
-/// trader; `cline` being `None` is now an error rather than a silent fallback.
-fn should_use_cline(input: &DispatchInput<'_>) -> bool {
-    input.cline.is_some()
-}
-
-/// Build the Cline idempotency `run_id` (item 2) for a slot invocation.
-/// The default shape is `{eval_run_id}::{role}::cycle{cycle_idx}`. Pipeline
-/// paths that invoke the same slot more than once in one decision cycle append
-/// a stable suffix so the sidecar dedups retries of each logical invocation
-/// without treating sibling invocations as duplicates.
-fn cline_run_id(input: &DispatchInput<'_>) -> String {
-    let base = if input.run_id.is_empty() {
-        input.scenario_id.as_str()
-    } else {
-        input.run_id.as_str()
-    };
-    let mut run_id = format!("{base}::{}::cycle{}", input.resolved.role, input.cycle_idx);
-    if let Some(suffix) = input.invocation_suffix.as_deref().filter(|s| !s.is_empty()) {
-        run_id.push_str("::");
-        run_id.push_str(suffix);
-    }
-    run_id
-}
-
-/// Run the slot's LLM call through the Cline sidecar. Since WU-6 retired
-/// `LlmDispatch`, the Cline path is the ONLY trader runtime. If no
-/// `ClineDispatchCtx` is wired, this is a hard error — never a silent fallback.
 async fn execute_slot_for_runtime(
-    input: &DispatchInput<'_>,
+    input: DispatchInput<'_>,
     response_schema: ResponseSchema,
 ) -> anyhow::Result<LlmResponse> {
-    if should_use_cline(input) {
-        let ctx = input.cline.as_ref().expect("should_use_cline checked Some");
-        let run_id = cline_run_id(input);
-        // §2-B: enable recording for this slot ONLY when the run minted a
-        // recording AND the recording's slot_role matches THIS slot's role.
-        // The recording is keyed per (cycle/run, slot_role); the persister
-        // appends frames at the envelope's (slot_role, step_index,
-        // frame_index), so stamping the matching role keeps frames readable
-        // on replay (footgun c). A slot whose role differs from the
-        // recording's role is not recorded (record=false) — never silently
-        // mis-keyed.
-        let record_slot_role = ctx
-            .recording_slot_role
-            .as_deref()
-            .filter(|r| *r == input.slot.role.as_str())
-            .map(str::to_string);
-        return execute_slot_cline(ClineSlotInput {
-            slot: input.slot,
-            provider_entry: &ctx.provider_entry,
-            api_key: ctx.api_key.clone(),
-            system_prompt: input.system_prompt.clone(),
-            upstream_inputs: input.upstream_inputs.clone(),
-            response_schema,
-            allowed_tools: crate::tools::signal_policy::filter_tools_for_mode(
-                &input.slot.allowed_tools,
-                ctx.run_mode,
-            ),
-            max_tokens: input.max_tokens,
-            max_wall_ms: input.max_wall_ms,
-            run_id,
-            cline_client: ctx.client.clone(),
-            // Eval/live dispatch always records; replay is driven from the
-            // dedicated CLI record/replay entry points (Stage 3 Task 8),
-            // not the per-cycle pipeline dispatch.
-            trajectory_mode: crate::agent::execute_cline::TrajectoryMode::Record,
-            record_slot_role,
-            // F5: thread the parent-run emitter so the failure path can
-            // correct the child `agent_runs` row status (see
-            // `ClineSlotInput::obs` field docs).
-            obs: input.obs.clone(),
-            // WS-17 (reasoning capture): the executor opens a `decision.model`
-            // span around `run_pipeline` (child of the `agent.decision`
-            // span) and threads its id down to here, so the captured
-            // `<think>` chain-of-thought emits as a `decision.reasoning`
-            // span nested under `decision.model`. `None` (rehearsal /
-            // non-eval call sites that don't own a decision-model span)
-            // keeps the reasoning span top-level — it still reaches the
-            // trace.
-            model_call_span_id: input.model_call_span_id.clone(),
-            // Do not classify model ids here. Cline's SDK owns provider
-            // reasoning defaults from its catalog and parses reasoning chunks
-            // at the protocol layer. The engine only preserves an explicit
-            // future operator override; today there is no override field, so
-            // omit the hint and let the sidecar resolve provider behavior.
-            reasoning_effort: None,
-        })
-        .await;
+    let synthetic = input.dispatch.bypasses_native_for_synthetic_baseline();
+    let slot = SlotInput {
+        dispatch: input.dispatch,
+        slot: input.slot,
+        system_prompt: input.system_prompt,
+        upstream_inputs: input.upstream_inputs,
+        tools: input.tools,
+        response_schema: Some(response_schema),
+        max_tokens: input.max_tokens,
+        temperature: input.temperature,
+        obs: input.obs,
+        memory: input.memory,
+        memory_mode: input.memory_mode,
+        agent_id: input.agent_id,
+        scenario_start: input.scenario_start,
+        source_window_start: input.source_window_start,
+        source_window_end: input.source_window_end,
+        run_id: input.run_id,
+        scenario_id: input.scenario_id,
+        cycle_idx: input.cycle_idx,
+        catalog: input.catalog,
+        delta_briefing: input.delta_briefing,
+        prev_briefing: input.prev_briefing,
+        trace_name: input.trace_name,
+        trace_attrs: input.trace_attrs,
+    };
+    if synthetic {
+        return execute_slot(slot).await;
     }
+    let ctx = input
+        .native
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing native runtime for slot {}", input.slot.role))?;
+    execute_native_slot(ctx, slot, input.max_wall_ms, input.model_call_span_id).await
+}
 
-    // WU-6: LlmDispatch was retired. A slot dispatched without a Cline
-    // context is a programmer error — the sidecar must be spawned before
-    // the pipeline is entered.
-    anyhow::bail!(
-        "trader requires the Cline sidecar (WU-6: LlmDispatch was retired); \
-         ensure XVN_AGENTD_BIN is set and spawn_cline_ctx was called before \
-         entering the pipeline (slot role: {})",
-        input.slot.role
-    )
+pub(super) async fn execute_native_slot(
+    ctx: &NativeDispatchCtx,
+    slot: SlotInput<'_>,
+    max_wall_ms: Option<u32>,
+    model_call_span_id: Option<String>,
+) -> anyhow::Result<LlmResponse> {
+    let stream_dispatch = match &ctx.stream_dispatch {
+        Some(dispatch) => dispatch.clone(),
+        None => Arc::new(GenaiStreamDispatch::new(
+            &ctx.provider_entry,
+            ctx.api_key.as_deref(),
+        )?),
+    };
+    execute_slot_native(NativeSlotInput {
+        stream_dispatch,
+        max_wall_ms,
+        model_call_span_id,
+        allowed_tools: crate::tools::signal_policy::filter_tools_for_mode(
+            &slot.slot.allowed_tools,
+            ctx.run_mode,
+        ),
+        tool_executor: ctx.tool_executor.clone(),
+        max_input_tokens: None,
+        reasoning_effort: None,
+        trajectory_mode: ctx.trajectory(slot.slot.role.as_str()),
+        decision_context: Some(slot.upstream_inputs.clone()),
+        slot: slot.slot,
+        system_prompt: slot.system_prompt,
+        upstream_inputs: slot.upstream_inputs,
+        tools: slot.tools,
+        response_schema: slot.response_schema,
+        max_tokens: slot.max_tokens,
+        temperature: slot.temperature,
+        obs: slot.obs,
+        memory: slot.memory,
+        memory_mode: slot.memory_mode,
+        agent_id: slot.agent_id,
+        scenario_start: slot.scenario_start,
+        source_window_start: slot.source_window_start,
+        source_window_end: slot.source_window_end,
+        run_id: slot.run_id,
+        scenario_id: slot.scenario_id,
+        cycle_idx: slot.cycle_idx,
+        catalog: slot.catalog,
+        delta_briefing: slot.delta_briefing,
+        prev_briefing: slot.prev_briefing,
+        trace_name: slot.trace_name,
+        trace_attrs: slot.trace_attrs,
+    })
+    .await
 }
 
 /// Trader handler. The surrounding pipeline handles the `noop_skip`
 /// short-circuit before reaching this seam, so the LLM call is unconditional.
-/// Since WU-6, the call always routes through the Cline sidecar.
 async fn dispatch_trader(input: DispatchInput<'_>) -> anyhow::Result<DispatchOutcome> {
-    let resp = execute_slot_for_runtime(&input, ResponseSchema::trader_output()).await?;
-    if let (Some(recorder), Some(source_window_start), Some(source_window_end)) = (
-        input.memory.as_ref(),
-        input.source_window_start,
-        input.source_window_end,
-    ) {
-        let text = resp.text();
-        let action = serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("action")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string)
-            });
-        if !matches!(action.as_deref(), Some("hold") | Some("flat")) && !text.is_empty() {
-            if let Err(error) = recorder
-                .record(
-                    input.memory_mode,
-                    &input.agent_id,
-                    &text,
-                    input.run_id.clone(),
-                    input.scenario_id.clone(),
-                    input.cycle_idx,
-                    source_window_start,
-                    source_window_end,
-                )
-                .await
-            {
-                tracing::warn!(%error, role = %input.resolved.role, "Cline memory write failed");
-            }
-        }
-    }
+    let resp = execute_slot_for_runtime(input, ResponseSchema::trader_output()).await?;
     let input_tokens = resp.input_tokens;
     let output_tokens = resp.output_tokens;
     Ok(DispatchOutcome {
@@ -774,11 +744,12 @@ async fn dispatch_trader(input: DispatchInput<'_>) -> anyhow::Result<DispatchOut
 async fn dispatch_router(input: DispatchInput<'_>) -> anyhow::Result<DispatchOutcome> {
     let current_index = input.current_index;
     let total_agents = input.total_agents;
-    let resp = execute_slot_for_runtime(&input, router_response_schema()).await?;
+    let agent_roles = input.agent_roles;
+    let resp = execute_slot_for_runtime(input, router_response_schema()).await?;
 
     let input_tokens = resp.input_tokens;
     let output_tokens = resp.output_tokens;
-    let selection = parse_router_response(&resp, current_index, total_agents, input.agent_roles)?;
+    let selection = parse_router_response(&resp, current_index, total_agents, agent_roles)?;
     Ok(DispatchOutcome {
         output: AgentOutput::Router(selection),
         input_tokens,

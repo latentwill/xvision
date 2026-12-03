@@ -17,6 +17,7 @@ use xvision_core::config::{AgentRuntime, ProviderKind};
 use xvision_engine::agent::llm::{AnthropicDispatch, LlmDispatch, OpenaiCompatDispatch};
 use xvision_engine::api::memory;
 use xvision_engine::autooptimizer::{
+    accept_strategy_candidate,
     blob_store::BlobStore,
     config::AutoOptimizerConfig,
     content_hash::ContentHash,
@@ -28,6 +29,7 @@ use xvision_engine::autooptimizer::{
     gate::GateVerdict,
     judge::Judge,
     lineage::{LineageNode, LineageStatus, LineageStore},
+    load_acceptance_by_strategy_id,
     metering_dispatch::{load_metering_catalogs_for_provider, CostMeteringDispatch, CycleMeter},
     mutator::Mutator,
     parent_policy::ParentPolicy,
@@ -35,7 +37,12 @@ use xvision_engine::autooptimizer::{
     preflight::preflight_trader_provider,
     preflight_cycle,
     progress::CycleProgressEvent,
-    scenario_synthesis::{synthesize_baseline_untouched_scenario, synthesize_optimizer_day_scenario},
+    scenario_synthesis::{
+        generate_scenario_rotation_pool, synthesize_baseline_untouched_scenario,
+        synthesize_optimizer_day_scenario,
+    },
+    session::{create_session_with_id, run_session, CycleRunOutcome},
+    AcceptStrategyOptions, AcceptedStrategy,
 };
 use xvision_engine::eval::scenario::Scenario;
 use xvision_engine::strategies::store::{strategy_store_dir, FilesystemStore, StrategyStore};
@@ -69,6 +76,9 @@ pub struct StartCycleBody {
     /// Overrides `experiments_per_cycle` from autooptimizer.toml; omit for the
     /// configured value. Mirrors the CLI `--experiments-per-cycle`.
     pub experiments_per_cycle: Option<u32>,
+    /// Number of optimization cycles to run in this session (defaults to 5; 0 = unlimited).
+    #[serde(default)]
+    pub cycles: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -172,11 +182,18 @@ fn event_ids(ev: &CycleProgressEvent) -> (String, Option<String>) {
 /// `autooptimizer_session_state` (plus `cycle:`-prefixed keys), so "" rows
 /// would be deleted on the next prune, silently breaking cycle replay.
 /// Substitute the stable fallback key `cycle:<cycle_id>` instead.
-async fn persist_progress_event(pool: &sqlx::SqlitePool, ev: &CycleProgressEvent) {
+async fn persist_progress_event_with_fallback(
+    pool: &sqlx::SqlitePool,
+    ev: &CycleProgressEvent,
+    fallback_session_id: Option<&str>,
+) {
     use crate::sse::autooptimizer_labels::event_kind;
     let (session_id, cycle_id) = event_ids(ev);
     let session_key = if session_id.is_empty() {
-        format!("cycle:{}", cycle_id.as_deref().unwrap_or("unknown"))
+        match fallback_session_id {
+            Some(fallback) if !fallback.is_empty() => fallback.to_string(),
+            _ => format!("cycle:{}", cycle_id.as_deref().unwrap_or("unknown")),
+        }
     } else {
         session_id
     };
@@ -188,11 +205,16 @@ async fn persist_progress_event(pool: &sqlx::SqlitePool, ev: &CycleProgressEvent
     }
 }
 
+#[cfg(test)]
+async fn persist_progress_event(pool: &sqlx::SqlitePool, ev: &CycleProgressEvent) {
+    persist_progress_event_with_fallback(pool, ev, None).await;
+}
+
 pub async fn start_cycle(
     State(state): State<AppState>,
     Json(body): Json<StartCycleBody>,
 ) -> Result<(StatusCode, Json<StartCycleResponse>), DashboardError> {
-    start_cycle_inner(state, body, false).await
+    start_cycle_inner(state, body, false, None).await
 }
 
 /// Canonical automated optimizer launch entrypoint. Unlike the manual back-compat
@@ -202,13 +224,27 @@ pub async fn start_optimizer_run(
     State(state): State<AppState>,
     Json(body): Json<StartCycleBody>,
 ) -> Result<(StatusCode, Json<StartCycleResponse>), DashboardError> {
-    start_cycle_inner(state, body, true).await
+    start_cycle_inner(state, body, true, None).await
+}
+
+/// Launch a background multi-cycle optimizer run bound to an already-created
+/// `autooptimizer_session_state` row (used by `POST /api/autooptimizer/sessions`
+/// and the 60s schedule ticker).
+pub(crate) async fn spawn_existing_session_run(
+    state: AppState,
+    session_id: String,
+    body: StartCycleBody,
+    force_dspy_enabled: bool,
+) -> Result<StartCycleResponse, DashboardError> {
+    let (_, Json(resp)) = start_cycle_inner(state, body, force_dspy_enabled, Some(session_id)).await?;
+    Ok(resp)
 }
 
 async fn start_cycle_inner(
     state: AppState,
     body: StartCycleBody,
     force_dspy_enabled: bool,
+    existing_session_id: Option<String>,
 ) -> Result<(StatusCode, Json<StartCycleResponse>), DashboardError> {
     let mut cfg = load_optimizer_config()?;
     if force_dspy_enabled {
@@ -382,7 +418,7 @@ async fn start_cycle_inner(
             msg: e.message,
         })?;
 
-    let sidecar_provider = strategy
+    let trader_provider = strategy
         .trader_slot
         .as_ref()
         .and_then(|s| s.provider.as_deref())
@@ -391,7 +427,7 @@ async fn start_cycle_inner(
     let gepa_strategy = strategy.clone();
     let mut parent_strategies = HashMap::new();
     parent_strategies.insert(bundle_hash.to_hex(), strategy);
-    let explicit_parent_hashes = vec![bundle_hash];
+    let explicit_parent_hashes = Vec::new();
     let cycle_config = build_cycle_config(
         &cfg,
         &judge,
@@ -400,15 +436,20 @@ async fn start_cycle_inner(
         scenario_pool,
         parent_strategies,
         explicit_parent_hashes,
+        Some(bundle_hash),
     );
     let tx = state.autooptimizer_tx.clone();
     let cycle_blob_store = BlobStore::new(state.xvn_home.join("lineage").join("blobs"));
     let api_ctx = state.api_context();
-    // F35: generate the cycle id up-front so a background ticker can persist the
-    // running cost/tokens INCREMENTALLY under it. Previously the cost was written
-    // once at cycle end, so a killed/crashed UI cycle (the runaway-token case)
-    // recorded $0.00 — the operator's "cost shows $0.00" report. With an upfront
-    // id + ticker, partial spend survives an interrupt.
+    let cycles_target = body.cycles.unwrap_or(5);
+    let (session_mode, cycles_planned): (&str, Option<i64>) = match cycles_target {
+        0 => ("n_experiments", None),
+        n => ("n_experiments", Some(n as i64)),
+    };
+    let (session_id, created_new_session) = match existing_session_id {
+        Some(sid) => (sid, false),
+        None => (ulid::Ulid::new().to_string(), true),
+    };
     let cycle_id = ulid::Ulid::new().to_string();
     // F34: serialize cycles per workspace (cross-process via the shared DB lock).
     // Refuse to launch if a CLI or dashboard cycle is already running, instead of
@@ -474,39 +515,46 @@ async fn start_cycle_inner(
     // DSPy in-loop bridge: it is built inside the spawned task after the paper
     // tester exists, so GEPA real evaluation shares that exact runner and its
     // budget meter.
-    // WU-6: the Cline sidecar is mandatory for the trader (LlmDispatch retired).
-    // The sidecar dispatches TRADER LLM calls; mutator+judge use separate dispatch.
-    // sidecar_provider was resolved from the strategy before it was moved.
-    let cline_ctx = xvision_engine::api::eval::spawn_optimizer_cline_ctx(
-        &api_ctx,
-        &sidecar_provider,
-        Arc::new(ToolRegistry::default_with_builtins()),
-        xvision_engine::eval::run::RunMode::Backtest,
-    )
-    .await
-    .map_err(|e| DashboardError::Validation {
-        field: "sidecar".to_string(),
-        msg: format!(
-            "optimizer requires the Cline sidecar (WU-6: LlmDispatch was retired): {e} \
-             — ensure XVN_AGENTD_BIN is set and the sidecar is provisioned"
-        ),
-    })?
-    .ok_or_else(|| DashboardError::Validation {
-        field: "sidecar".to_string(),
-        msg: "optimizer requires the Cline sidecar (WU-6): XVN_AGENTD_BIN must be set \
-              and the sidecar must be provisioned"
-            .to_string(),
-    })?;
+    let tools = Arc::new(ToolRegistry::default_with_builtins());
+    let native_ctx = if gepa_strategy.is_mechanistic() {
+        None
+    } else {
+        Some(
+            xvision_engine::api::eval::build_optimizer_native_ctx(
+                &api_ctx,
+                &trader_provider,
+                tools.clone(),
+                xvision_engine::eval::run::RunMode::Backtest,
+            )
+            .await
+            .map_err(|e| DashboardError::Validation {
+                field: "provider".into(),
+                msg: e.to_string(),
+            })?,
+        )
+    };
+    if created_new_session {
+        if let Err(e) = create_session_with_id(
+            &pool,
+            &session_id,
+            &strategy_id,
+            "{}",
+            session_mode,
+            cycles_planned,
+        )
+        .await
+        {
+            tracing::debug!(error = %e, session_id = %session_id, "dashboard create_session_with_id best-effort skipped");
+        }
+    }
+    let response_session_id = session_id.clone();
+    let session_mode_owned = session_mode.to_string();
     tokio::spawn(async move {
         // The production paper tester: real cached-backtest Executor, metered at
         // the dispatch boundary, with the shared per-cycle meter feeding both the
         // (currently unbounded) budget gate and the persisted cost summary.
-        let cached = CachedBacktestPaperTester::new(
-            api_ctx,
-            backtest_dispatch,
-            Arc::new(ToolRegistry::default_with_builtins()),
-        )
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline_ctx));
+        let cached = CachedBacktestPaperTester::new(api_ctx, backtest_dispatch, tools)
+            .with_native_runtime(AgentRuntime::Native, native_ctx);
         // F28: enforce the operator-set budget ceiling. Once the metered
         // paper-test cost reaches `budget_cap`, the cycle stops before launching
         // another backtest (no cap → f64::INFINITY). This is the guard against the
@@ -572,80 +620,179 @@ async fn start_cycle_inner(
             None
         };
 
-        // F35: incremental cost/token persistence. Every 10s, snapshot the shared
-        // meter into `cycle_cost` under the known cycle id so the panel shows
-        // climbing spend during the run and a killed cycle keeps its partial cost.
-        let ticker_pool = pool.clone();
-        let ticker_meter = Arc::clone(&meter);
-        let ticker_cycle_id = cycle_id.clone();
-        let ticker = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let totals = *ticker_meter.lock().expect("meter mutex poisoned");
-                let _ = persist_cycle_cost(&ticker_pool, &ticker_cycle_id, &totals, &Utc::now().to_rfc3339())
-                    .await;
+        let score_field = match cfg.objective {
+            xvision_engine::autooptimizer::gate::Objective::NetReturn
+            | xvision_engine::autooptimizer::gate::Objective::Consistency
+            | xvision_engine::autooptimizer::gate::Objective::TotalReturn => {
+                xvision_engine::autooptimizer::parent_policy::ScoreField::NetReturn
             }
-        });
+            _ => xvision_engine::autooptimizer::parent_policy::ScoreField::Sharpe,
+        };
+        let parent_policy = ParentPolicy::TopK { k: 2, score_field };
+        let rotation_pool: Vec<(Scenario, Scenario)> = generate_scenario_rotation_pool(
+            &cfg.scenario_rotation,
+            strategy_cadence_minutes_from_config(&cycle_config),
+            cfg.day_window.start,
+            cfg.baseline_untouched_window.end,
+            "dashboard",
+        )
+        .unwrap_or_default();
 
-        // Persist cycle events best-effort via an unbounded channel so the
-        // sync progress callback never blocks. The persister task drains the
-        // receiver; dropping `persist_tx` (end of `run_cycle`) signals it to exit.
+        let sustained = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let cycle_index = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let last_persisted_meter = Arc::new(Mutex::new(CycleMeter::default()));
+        let active_cycle_id_lock = cycle_id.clone();
+
         let (persist_tx, mut persist_rx) =
             tokio::sync::mpsc::unbounded_channel::<CycleProgressEvent>();
         let persist_pool = pool.clone();
-        tokio::spawn(async move {
+        let persist_session_id = session_id.clone();
+        let persist_task = tokio::spawn(async move {
             while let Some(ev) = persist_rx.recv().await {
-                persist_progress_event(&persist_pool, &ev).await;
+                persist_progress_event_with_fallback(
+                    &persist_pool,
+                    &ev,
+                    Some(persist_session_id.as_str()),
+                )
+                .await;
             }
         });
-        let result = run_cycle(
+
+        let pool_ref = &pool;
+        let sbs_ref = &cycle_blob_store;
+        let cfg_ref = &cfg;
+        let base_cc = &cycle_config;
+        let pp_ref = &parent_policy;
+        let mutator_ref = &mutator;
+        let judge_ref = &judge;
+        let paper_ref = paper_tester.as_ref();
+        let dspy_ref = cycle_dspy_ctx.as_ref();
+        let opt_mem_ref = cycle_memory.as_deref();
+        let meter_ref = &meter;
+        let last_persisted_ref = &last_persisted_meter;
+        let sustained_ref = &sustained;
+        let cycle_index_ref = &cycle_index;
+        let rotation_pool_ref = &rotation_pool;
+        let cancel_ref = &cancel_flag;
+        let pause_ref = &pause_flag;
+        let tx_ref = &tx;
+        let persist_tx_ref = &persist_tx;
+
+        let session_result = run_session(
             &pool,
-            &cycle_blob_store,
-            &cfg,
-            &cycle_config,
-            &ParentPolicy::RoundRobin,
-            &mutator,
-            &judge,
-            paper_tester.as_ref(),
-            move |ev| {
-                let _ = persist_tx.send(ev.clone());
-                let _ = tx.send(ev);
+            &session_id,
+            &session_mode_owned,
+            cycles_planned,
+            body.budget_usd,
+            Vec::new(),
+            cycle_config.max_consecutive_errors,
+            None,
+            Arc::new({
+                let m = Arc::clone(&meter);
+                move || m.lock().map(|g| g.spent_usd).unwrap_or(0.0)
+            }),
+            Arc::clone(&cancel_flag),
+            Arc::clone(&pause_flag),
+            move || {
+                let rot_idx = cycle_index_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let this_cycle_id = if rot_idx == 0 {
+                    active_cycle_id_lock.clone()
+                } else {
+                    ulid::Ulid::new().to_string()
+                };
+                async move {
+                    let sustained_now = sustained_ref.load(std::sync::atomic::Ordering::Relaxed);
+                    let mut cc = base_cc.clone();
+                    cc.sustained_no_pass_cycles = sustained_now;
+                    cc.sabotage_seed = cc.sabotage_seed.wrapping_add(rot_idx);
+                    if !rotation_pool_ref.is_empty() {
+                        let idx = (rot_idx as usize) % rotation_pool_ref.len();
+                        let (day, baseline) = &rotation_pool_ref[idx];
+                        cc.day_scenario = day.clone();
+                        cc.baseline_scenario = baseline.clone();
+                    }
+                    let progress_tx = persist_tx_ref.clone();
+                    let ws_tx = tx_ref.clone();
+                    let result = run_cycle(
+                        pool_ref,
+                        sbs_ref,
+                        cfg_ref,
+                        &cc,
+                        pp_ref,
+                        mutator_ref,
+                        judge_ref,
+                        paper_ref,
+                        move |ev| {
+                            let _ = progress_tx.send(ev.clone());
+                            let _ = ws_tx.send(ev);
+                        },
+                        dspy_ref,
+                        opt_mem_ref,
+                        Some(this_cycle_id.clone()),
+                        Some(Arc::clone(cancel_ref)),
+                        Some(Arc::clone(pause_ref)),
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("run_cycle: {e}"))?;
+
+                    let outcome = if !result.active_nodes.is_empty() {
+                        "kept"
+                    } else if !result.suspect_nodes.is_empty() {
+                        "suspect"
+                    } else if result.rejected_nodes.is_empty() && result.errored_count > 0 {
+                        "errored"
+                    } else {
+                        "dropped"
+                    };
+                    let new_sustained = if result.active_nodes.is_empty() {
+                        sustained_now + 1
+                    } else {
+                        0
+                    };
+                    sustained_ref.store(new_sustained, std::sync::atomic::Ordering::Relaxed);
+
+                    let totals = *meter_ref.lock().expect("meter mutex poisoned");
+                    let delta = {
+                        let mut prev = last_persisted_ref.lock().expect("meter prev poisoned");
+                        let d = CycleMeter {
+                            input_tokens: totals.input_tokens.saturating_sub(prev.input_tokens),
+                            output_tokens: totals.output_tokens.saturating_sub(prev.output_tokens),
+                            spent_usd: (totals.spent_usd - prev.spent_usd).max(0.0),
+                            unpriced_calls: totals.unpriced_calls.saturating_sub(prev.unpriced_calls),
+                        };
+                        *prev = totals;
+                        d
+                    };
+                    if let Err(e) = persist_cycle_cost(
+                        pool_ref,
+                        &result.cycle_id,
+                        &delta,
+                        &Utc::now().to_rfc3339(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(error = %e, "persist optimizer cycle cost failed");
+                    }
+                    let _ = paper_ref;
+                    Ok(CycleRunOutcome {
+                        outcome: outcome.to_string(),
+                        cum_cost_usd: totals.spent_usd,
+                        sustained_no_pass_cycles: new_sustained,
+                    })
+                }
             },
-            // DSPy in-loop: `Some` when the effective config has
-            // `dspy_enabled = true` and the memory store opened successfully.
-            cycle_dspy_ctx.as_ref(),
-            // Cortex memory: optimizer recall/record (default ON, config-backed).
-            cycle_memory.as_deref(),
-            Some(cycle_id.clone()),
-            Some(cancel_flag),
-            // P4: cooperative pause flag so `POST /cycles/:id/pause` can suspend
-            // and `POST /cycles/:id/resume` can continue.
-            Some(pause_flag),
         )
         .await;
-        // Stop the ticker; we persist the final totals below.
-        ticker.abort();
-        // F28: drop the cancel flag now the cycle is finished.
+
+        drop(persist_tx);
+        let _ = persist_task.await;
         state_for_dereg.autooptimizer_deregister_cancel(&cycle_id);
-        // P4: drop the pause flag now the cycle is finished.
         state_for_dereg.autooptimizer_deregister_pause(&cycle_id);
-        // Stop the heartbeat ticker and drop the heartbeat entry.
         heartbeat.abort();
         state_for_dereg.autooptimizer_deregister_heartbeat(&cycle_id);
-        // F34: release the workspace cycle lock so the next cycle can run.
         let _ = xvision_engine::autooptimizer::run_lock::release(&pool, &cycle_id).await;
-        // F23/F26/F35: persist the FINAL per-cycle tokens + cost so the panel and
-        // `GET /api/autooptimizer/cycles/:id` show real spend after the run.
-        // Best-effort — a failure here must not mask the completed cycle. Keyed by
-        // the upfront `cycle_id` so this lands even if `run_cycle` errored.
-        let totals = *meter.lock().expect("meter mutex poisoned");
-        if let Err(e) = persist_cycle_cost(&pool, &cycle_id, &totals, &Utc::now().to_rfc3339()).await {
-            tracing::warn!(error = %e, "persist optimizer cycle cost failed");
-        }
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "optimizer cycle failed");
+        if let Err(e) = session_result {
+            tracing::warn!(error = %e, session_id = %session_id, "optimizer session failed");
         }
     });
     Ok((
@@ -653,9 +800,18 @@ async fn start_cycle_inner(
         Json(StartCycleResponse {
             started: true,
             message: "Optimizer run started. Watch the Live tab for progress.".into(),
-            session_id: None,
+            session_id: Some(response_session_id),
         }),
     ))
+}
+
+fn strategy_cadence_minutes_from_config(cycle_config: &CycleConfig) -> u32 {
+    cycle_config
+        .parent_strategies
+        .values()
+        .next()
+        .map(|s| s.manifest.decision_cadence_minutes)
+        .unwrap_or(60)
 }
 
 /// F28: `POST /api/autooptimizer/cycles/:cycle_id/cancel` — request cancellation
@@ -908,6 +1064,7 @@ pub(super) fn build_cycle_config(
     scenario_pool: Vec<(Scenario, Scenario)>,
     parent_strategies: HashMap<String, Strategy>,
     explicit_parent_hashes: Vec<ContentHash>,
+    root_bundle_hash: Option<ContentHash>,
 ) -> CycleConfig {
     CycleConfig {
         num_parents: if explicit_parent_hashes.is_empty() {
@@ -925,6 +1082,7 @@ pub(super) fn build_cycle_config(
         baseline_scenario,
         parent_strategies,
         explicit_parent_hashes,
+        root_bundle_hash,
         objective: cfg.objective,
         regime_set: cfg.regime_set.clone(),
         scenario_pool,
@@ -982,6 +1140,39 @@ pub(super) async fn load_strategy_parent(
             DashboardError::Internal(anyhow::anyhow!("load strategy '{strategy_id}': {e}"))
         }
     })?;
+    if let Some(accepted) = load_acceptance_by_strategy_id(&lineage.pool, strategy_id)
+        .await
+        .map_err(DashboardError::Internal)?
+    {
+        let source_hash = ContentHash::from_hex(&accepted.source_bundle_hash).map_err(|e| {
+            DashboardError::Internal(anyhow::anyhow!(
+                "accepted strategy '{strategy_id}' stores invalid source hash: {e}"
+            ))
+        })?;
+        match lineage
+            .get(&source_hash)
+            .await
+            .map_err(DashboardError::Internal)?
+        {
+            Some(node) if node.status == LineageStatus::Active => return Ok((source_hash, strategy)),
+            Some(node) => {
+                return Err(DashboardError::Validation {
+                    field: "strategy_id".into(),
+                    msg: format!(
+                        "accepted optimizer strategy '{strategy_id}' resolves to inactive lineage node {} ({})",
+                        source_hash.to_hex(),
+                        node.status.as_str()
+                    ),
+                });
+            }
+            None => {
+                return Err(DashboardError::NotFound(format!(
+                    "accepted optimizer strategy '{strategy_id}' source {} not found in lineage",
+                    source_hash.to_hex()
+                )));
+            }
+        }
+    }
     let strategy_json = serde_json::to_value(&strategy)
         .map_err(|e| DashboardError::Internal(anyhow::anyhow!("serialize strategy '{strategy_id}': {e}")))?;
     let bundle_hash = blobs
@@ -1355,6 +1546,7 @@ mod tests {
             Vec::new(),
             HashMap::new(),
             Vec::new(),
+            None,
         );
 
         assert_eq!(cycle.judge_provider, "ollama");
@@ -1623,57 +1815,28 @@ pub async fn get_strategy_origin_diff(
     }))
 }
 
-#[derive(Serialize)]
-pub struct PromoteStrategyResponse {
-    pub strategy_id: String,
-}
-
-/// POST /api/optimizer/strategy/:hash/promote
-/// Saves a blob-store strategy to the filesystem strategies folder.
-/// Idempotent: if a strategy with this candidate_id already exists, returns its id.
-pub async fn promote_strategy(
+/// POST /api/optimizer/strategy/:hash/accept
+/// Accepts an active, passing optimizer candidate and saves it to the filesystem
+/// strategies folder with durable provenance back to the source candidate hash.
+pub async fn accept_optimizer_strategy(
     State(state): State<AppState>,
     Path(hash): Path<String>,
-) -> Result<Json<PromoteStrategyResponse>, DashboardError> {
+) -> Result<Json<AcceptedStrategy>, DashboardError> {
     let content_hash = ContentHash::from_hex(&hash)
         .map_err(|e| DashboardError::Internal(anyhow::anyhow!("invalid hash {hash}: {e}")))?;
-    let blob_dir = state.xvn_home.join("lineage").join("blobs");
-    let blobs = BlobStore::new(blob_dir);
-    let strategy_json = blobs
-        .get_json(&content_hash)
-        .await
-        .map_err(|_| DashboardError::NotFound(format!("strategy {hash} not in blob store")))?;
+    let accepted = accept_strategy_candidate(
+        &state.pool,
+        &state.xvn_home,
+        content_hash,
+        AcceptStrategyOptions::default(),
+    )
+    .await
+    .map_err(|e| DashboardError::Validation {
+        field: "hash".into(),
+        msg: e.to_string(),
+    })?;
 
-    let mut strategy: Strategy = serde_json::from_value(strategy_json)
-        .map_err(|e| DashboardError::Internal(anyhow::anyhow!("deserialize strategy: {e}")))?;
-
-    // Stable candidate id from the first 8 chars of the hash.
-    let hash_prefix = &hash[..hash.len().min(8)];
-    let candidate_id = format!("opt-{hash_prefix}");
-    let display_name = format!("optimizer-candidate-{hash_prefix}");
-
-    let store_dir = strategy_store_dir(&state.xvn_home);
-    let store = FilesystemStore::new(store_dir);
-
-    // Idempotency: return existing id if already promoted.
-    if store.load(&candidate_id).await.is_ok() {
-        return Ok(Json(PromoteStrategyResponse {
-            strategy_id: candidate_id,
-        }));
-    }
-
-    // Stamp the strategy with the candidate id and display name.
-    strategy.manifest.id = candidate_id.clone();
-    strategy.manifest.display_name = display_name;
-
-    store
-        .save(&strategy)
-        .await
-        .map_err(|e| DashboardError::Internal(anyhow::anyhow!("save promoted strategy: {e}")))?;
-
-    Ok(Json(PromoteStrategyResponse {
-        strategy_id: candidate_id,
-    }))
+    Ok(Json(accepted))
 }
 
 /// One row from `autooptimizer_events`, returned by the cycle-replay endpoint.

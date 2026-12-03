@@ -71,14 +71,13 @@ impl PreFlight {
 // Gate 1 — wallet connectivity
 // ---------------------------------------------------------------------------
 
-/// Resolve broker credentials for `broker_creds_ref` and attempt connection.
-/// Returns the account balance in USD on success (0.0 for v1 lightweight check).
-async fn check_wallet(xvn_home: &Path, broker_creds_ref: &str) -> Result<f64, PreFlightError> {
+/// Verify credential presence. No venue balance is probed here.
+async fn check_wallet(xvn_home: &Path, broker_creds_ref: &str) -> Result<(), PreFlightError> {
     match broker_creds_ref {
         "alpaca" => match brokers::resolve_alpaca_credentials(xvn_home).await {
             Ok(creds) => {
-                eprintln!("  wallet: alpaca connected (source: {})", creds.source);
-                Ok(0.0)
+                eprintln!("  wallet: alpaca credentials found (source: {})", creds.source);
+                Ok(())
             }
             Err(e) => Err(PreFlightError::Wallet(format!(
                 "alpaca credentials not configured: {e}\n\
@@ -89,7 +88,7 @@ async fn check_wallet(xvn_home: &Path, broker_creds_ref: &str) -> Result<f64, Pr
         "byreal" => match brokers::resolve_byreal_credentials(xvn_home).await {
             Ok(Some(_)) => {
                 eprintln!("  wallet: byreal credentials found");
-                Ok(0.0)
+                Ok(())
             }
             Ok(None) => Err(PreFlightError::Wallet(
                 "byreal credentials not configured.\n\
@@ -102,7 +101,7 @@ async fn check_wallet(xvn_home: &Path, broker_creds_ref: &str) -> Result<f64, Pr
             match brokers::resolve_orderly_credentials(xvn_home).await {
                 Ok(Some(_)) => {
                     eprintln!("  wallet: orderly credentials found");
-                    Ok(0.0)
+                    Ok(())
                 }
                 Ok(None) => Err(PreFlightError::Wallet(
                     "orderly credentials not configured.\n\
@@ -115,7 +114,7 @@ async fn check_wallet(xvn_home: &Path, broker_creds_ref: &str) -> Result<f64, Pr
         "hyperliquid" => match brokers::resolve_hyperliquid_credentials(xvn_home).await {
             Ok(Some(_)) => {
                 eprintln!("  wallet: hyperliquid credentials found");
-                Ok(0.0)
+                Ok(())
             }
             Ok(None) => Err(PreFlightError::Wallet(
                 "hyperliquid credentials not configured.\n\
@@ -126,10 +125,21 @@ async fn check_wallet(xvn_home: &Path, broker_creds_ref: &str) -> Result<f64, Pr
                 "hyperliquid credentials error: {e}"
             ))),
         },
+        "aster" => {
+            let fix = "Fix: open Settings → Brokers or set ASTER_API_KEY, ASTER_ACCOUNT_ADDRESS and ASTER_NETWORK.";
+            match brokers::resolve_aster_credentials(xvn_home).await {
+                Ok(Some(_)) => {
+                    eprintln!("  wallet: aster credentials found");
+                    Ok(())
+                }
+                Ok(None) => Err(PreFlightError::Wallet(format!("aster credentials not configured.\n{fix}"))),
+                Err(e) => Err(PreFlightError::Wallet(format!("aster credentials error: {e}\n{fix}"))),
+            }
+        }
         "degen_arena" => match brokers::resolve_degen_arena_credentials(xvn_home).await {
             Ok(Some(_)) => {
                 eprintln!("  wallet: degen arena credentials found");
-                Ok(0.0)
+                Ok(())
             }
             Ok(None) => Err(PreFlightError::Wallet(
                 "degen arena credentials not configured.\n\
@@ -142,7 +152,7 @@ async fn check_wallet(xvn_home: &Path, broker_creds_ref: &str) -> Result<f64, Pr
         },
         other => {
             eprintln!("  warning: unknown broker_creds_ref '{other}' — connectivity check skipped");
-            Ok(0.0)
+            Ok(())
         }
     }
 }
@@ -155,22 +165,6 @@ async fn check_pause(xvn_home: &Path, network_is_mainnet: bool) -> Result<(), Pr
     live_guard::check_not_paused(xvn_home, network_is_mainnet)
         .await
         .map_err(|e| PreFlightError::Paused(format!("{e:#}")))
-}
-
-// ---------------------------------------------------------------------------
-// Gate 3 — balance display (info only)
-// ---------------------------------------------------------------------------
-
-fn display_balance(balance_usd: f64, capital: f64) {
-    eprintln!("  wallet balance: ${balance_usd:.2} USD");
-    if balance_usd < capital && balance_usd > 0.0 {
-        eprintln!(
-            "  warning: balance (${balance_usd:.2}) is less than capital \
-             (${capital:.2}). Trades may fail due to insufficient funds."
-        );
-    } else if balance_usd <= 0.0 {
-        eprintln!("  warning: balance is $0.00. Ensure the account is funded.");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +350,7 @@ pub async fn run_preflight(ctx: &ApiContext, args: &LiveArgs, _live_config: &Liv
     eprintln!("Pre-flight checks (7 gates)...");
 
     // Gate 1: wallet connectivity
-    let balance = check_wallet(&ctx.xvn_home, &args.venue)
+    check_wallet(&ctx.xvn_home, &args.venue)
         .await
         .map_err(|e| CliError {
             exit: XvnExit::Upstream,
@@ -372,7 +366,7 @@ pub async fn run_preflight(ctx: &ApiContext, args: &LiveArgs, _live_config: &Liv
         })?;
 
     // Gate 3: balance display (info only)
-    display_balance(balance, args.capital);
+    eprintln!("  wallet balance: not probed; verify available funds before trading.");
 
     // Gate 4: risk profile
     let strategy_max_dd = check_risk_profile(&ctx.xvn_home, &args.strategy, args.max_drawdown)
@@ -425,6 +419,17 @@ pub async fn run_preflight(ctx: &ApiContext, args: &LiveArgs, _live_config: &Liv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn aster_wallet_rejects_unreadable_store_with_setup_hint() {
+        let home = tempfile::tempdir().unwrap();
+        // A directory in place of the store is a read error, independent of operator env vars.
+        std::fs::create_dir_all(home.path().join("secrets/brokers.toml")).unwrap();
+        let err = check_wallet(home.path(), "aster").await.unwrap_err().to_string();
+        assert!(err.contains("Settings → Brokers"), "{err}");
+        assert!(err.contains("ASTER_API_KEY") && err.contains("ASTER_ACCOUNT_ADDRESS")
+            && err.contains("ASTER_NETWORK"), "{err}");
+    }
 
     #[test]
     fn budget_override_rejects_negative_strategy_drawdown() {

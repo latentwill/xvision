@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use xvision_agent_client::protocol::{SideEffectLevel, ToolDescriptor};
 use xvision_data::elfa::{ElfaClient, ElfaError};
+use xvision_observability::{SideEffectLevel, ToolDescriptor};
 
 use crate::tools::signal_policy::signal_unavailable;
 use crate::tools::{Tool, ToolName};
@@ -201,10 +201,7 @@ mod tests {
     async fn smart_mentions_name_and_descriptor() {
         let t = ElfaSmartMentionsTool::for_test("http://unused".into());
         assert_eq!(t.name().as_str(), "elfa_smart_mentions");
-        assert_eq!(
-            t.descriptor().side_effect_level,
-            xvision_agent_client::protocol::SideEffectLevel::ExternalRead
-        );
+        assert_eq!(t.descriptor().side_effect_level, SideEffectLevel::ExternalRead);
     }
 
     #[tokio::test]

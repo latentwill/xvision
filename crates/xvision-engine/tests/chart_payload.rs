@@ -423,6 +423,7 @@ async fn build_scenario_preview_validates_dates_and_assets() {
             to: "2024-02-10".into(),
             granularity: "1h".into(),
             baseline: None,
+            data_source: None,
         },
     )
     .await
@@ -438,6 +439,7 @@ async fn build_scenario_preview_validates_dates_and_assets() {
             to: "2024-02-03".into(),
             granularity: "1h".into(),
             baseline: None,
+            data_source: None,
         },
     )
     .await
@@ -453,6 +455,7 @@ async fn build_scenario_preview_validates_dates_and_assets() {
             to: "2024-02-10".into(),
             granularity: "banana".into(),
             baseline: None,
+            data_source: None,
         },
     )
     .await
@@ -468,6 +471,7 @@ async fn build_scenario_preview_validates_dates_and_assets() {
             to: "2024-02-10".into(),
             granularity: "1h".into(),
             baseline: None,
+            data_source: None,
         },
     )
     .await
@@ -490,6 +494,7 @@ async fn build_scenario_preview_uncached_returns_not_cached_status() {
             to: "2024-02-10".into(),
             granularity: "1h".into(),
             baseline: Some(true),
+            data_source: None,
         },
     )
     .await
@@ -513,6 +518,54 @@ async fn build_scenario_preview_uncached_returns_not_cached_status() {
     // Cache key should be deterministic — re-running with the same inputs
     // must produce the same key.
     assert!(!payload.cache_key.is_empty());
+}
+
+#[tokio::test]
+async fn aster_preview_never_uses_cached_spot_bars() {
+    use xvision_engine::api::chart::{build_scenario_preview, PreviewQuery};
+    use xvision_engine::eval::bars::{compute_cache_key, ASTER_HISTORICAL_DATA_SOURCE_TAG};
+    let ctx = test_ctx().await;
+    let start = chrono::Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+    let end = start + chrono::Duration::days(1);
+    let key = |tag| compute_cache_key("ASTER/USD", xvision_data::alpaca::BarGranularity::Hour1, start, end, tag);
+    let query = || PreviewQuery {
+        asset: "ASTER/USD".into(), from: "2025-01-01".into(), to: "2025-01-02".into(),
+        granularity: "1h".into(), baseline: None, data_source: Some("aster".into()),
+    };
+    seed_cached_bars(&ctx, &key("alpaca-historical-v1"), "ASTER/USD", 24).await;
+    let preview = build_scenario_preview(&ctx, query()).await.unwrap();
+    assert!(preview.bars.is_empty());
+    assert_eq!(preview.cache_key, key(ASTER_HISTORICAL_DATA_SOURCE_TAG));
+    seed_cached_bars(&ctx, &preview.cache_key, "ASTER/USD", 24).await;
+    sqlx::query("UPDATE bars_cache SET data_source = ? WHERE cache_key = ?")
+        .bind(ASTER_HISTORICAL_DATA_SOURCE_TAG).bind(preview.cache_key).execute(&ctx.db).await.unwrap();
+    let preview = build_scenario_preview(&ctx, query()).await.unwrap();
+    assert_eq!(preview.bars.len(), 24);
+    assert_eq!(preview.bars[0].close, 101.0);
+}
+
+#[tokio::test]
+async fn forward_aster_chart_requires_its_recorded_candles() {
+    use xvision_engine::api::chart::build_run_payload;
+    let ctx = test_ctx().await;
+    let store = RunStore::new(ctx.db.clone());
+    let mut run = Run::new_queued("chart-test".into(), String::new(), RunMode::Forward);
+    run.live_config = Some(serde_json::from_value(serde_json::json!({
+        "strategy_id":"chart-test","display_name":"test",
+        "assets":[{"class":"Crypto","symbol":"ETH/USD","venue_symbol":"ETHUSDC"}],
+        "capital":{"initial":1000.0,"currency":"USD"},"broker_creds_ref":"aster","stop_policy":{"bar_limit":10}
+    })).unwrap());
+    store.create(&run).await.unwrap();
+    let decision = hold_decision_for_asset(&run.id, "ETHUSDC");
+    store.record_decision(&decision).await.unwrap();
+    let start = decision.timestamp;
+    let key = xvision_engine::eval::bars::compute_cache_key("ETH/USD", xvision_data::alpaca::BarGranularity::Hour1,
+        start, start + chrono::Duration::hours(1), "alpaca-historical-v1");
+    seed_cached_bars(&ctx, &key, "ETH/USD", 1).await;
+    assert!(build_run_payload(&ctx, &run.id).await.unwrap().bars.is_empty());
+    store.record_bar(&run.id, "ETHUSDC", 0, start, 5., 7., 4., 6., 1.).await.unwrap();
+    let payload = build_run_payload(&ctx, &run.id).await.unwrap();
+    assert_eq!(payload.bars[0].close, 6.);
 }
 
 // ── include-set payload variants (pulse chart views) ────────────────────────

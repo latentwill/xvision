@@ -1,0 +1,41 @@
+# gitleaks config for xvision (public repo). Extends the built-in rules.
+#   Working tree: gitleaks dir . --config .gitleaks.toml --redact
+#   History:      gitleaks git . --config .gitleaks.toml --redact
+# Keep every allowlist narrow: a value, or a rule limited to one file. Never
+# allowlist a whole directory.
+title = "xvision"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public Anvil/Hardhat dev private keys (accounts #0-#2 of the default test mnemonic). Never fund their addresses on a real chain."
+regexes = [
+  '''(?i)^(0x)?(ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80|59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d|5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a)$''',
+]
+
+[[allowlists]]
+description = "EVM addresses (20 bytes) are public: contract, token and wallet addresses"
+targetRules = ["generic-api-key"]
+regexes = ['''^0x[0-9a-fA-F]{40}$''']
+
+[[allowlists]]
+description = "Synthetic secrets in the redactor tests (their purpose is to feed fake keys to the redactor)"
+targetRules = ["generic-api-key", "jwt"]
+paths = [
+  '''^crates/xvision-dashboard/src/redact\.rs$''',
+  '''^crates/xvision-dashboard/tests/redact_channels\.rs$''',
+  '''^crates/xvision-observability/src/redactor\.rs$''',
+  '''^crates/xvision-observability/tests/tool_call_emit\.rs$''',
+  '''^frontend/web/src/routes/settings/brokers\.test\.tsx$''',
+]
+
+[[allowlists]]
+description = "Strategy config key paths (key: \"mechanistic.close_policies.0.pct\") that the generic rule mistakes for keys"
+targetRules = ["generic-api-key"]
+regexes = ['''^mechanistic\.[a-z0-9_.]+$''']
+
+[[allowlists]]
+description = "Scenario cache_key fixture that the generic rule mistakes for a key"
+targetRules = ["generic-api-key"]
+paths = ['''^crates/xvision-engine/tests/autooptimizer_scenario_synthesis\.rs$''']

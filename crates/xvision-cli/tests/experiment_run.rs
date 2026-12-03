@@ -3,6 +3,9 @@
 //! Tests exercise `run_experiment` (the testable orchestrator) against the
 //! same in-memory ApiContext scaffold used by `eval_batch_run.rs`.
 
+#[path = "support/native_provider.rs"]
+mod native_provider;
+
 use std::sync::Arc;
 
 use sqlx::sqlite::SqlitePoolOptions;
@@ -26,7 +29,7 @@ use xvision_cli::commands::experiment_run::{run_experiment, ExperimentRunRequest
 
 /// Build an in-memory ApiContext with the full engine schema so the integration
 /// test tracks production migrations.
-async fn ctx_with_experiment_tables() -> (ApiContext, tempfile::TempDir) {
+async fn ctx_with_experiment_tables() -> (ApiContext, tempfile::TempDir, wiremock::MockServer) {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -40,53 +43,7 @@ async fn ctx_with_experiment_tables() -> (ApiContext, tempfile::TempDir) {
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("strategies")).unwrap();
-    std::fs::create_dir_all(dir.path().join("config")).unwrap();
-    std::fs::write(
-        dir.path().join("config").join("default.toml"),
-        r#"
-[runtime]
-mode = "backtest"
-executor = "alpaca"
-random_seed = 42
-
-[[providers]]
-name = "openai"
-kind = "openai-compat"
-base_url = "https://api.openai.com/v1"
-api_key_env = "XVN_EXPERIMENT_MOCK_KEY"
-enabled_models = ["gpt-4.1-mini"]
-
-[trader]
-model_path = "models/x.gguf"
-temperature = 0.0
-forward_paper_temperature = 0.4
-max_tokens = 512
-[trader.vectors]
-enabled = false
-config = "off"
-
-[backtest]
-step = 24
-horizon = 16
-bootstrap_resamples = 1000
-bootstrap_block_size = 8
-
-[paths]
-data_root = "data"
-vectors = "vectors"
-probes = "probes"
-sqlite_url = "sqlite://xvision.db"
-"#,
-    )
-    .map(|_| {
-        std::env::set_var(
-            "XVN_AGENTD_BIN",
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../xvision-engine/tests/fixtures/mock_agentd.js"),
-        )
-    })
-    .unwrap();
-    std::env::set_var("XVN_EXPERIMENT_MOCK_KEY", "test-key");
+    let server = native_provider::install(dir.path(), "openai", &["gpt-4.1-mini"]).await;
     let ctx = ApiContext::new(
         pool,
         Actor::Cli {
@@ -95,7 +52,7 @@ sqlite_url = "sqlite://xvision.db"
         dir.path().to_path_buf(),
     );
     seed_experiment_scenario(&ctx).await;
-    (ctx, dir)
+    (ctx, dir, server)
 }
 
 #[allow(deprecated)]
@@ -124,7 +81,7 @@ async fn save_test_strategy(ctx: &ApiContext, strategy_id: &str) {
                 name: "main".into(),
                 provider: "openai".into(),
                 model: "gpt-4.1-mini".into(),
-                system_prompt: "Use the supplied OHLCV context, risk limits, and scenario metadata to produce a disciplined trading decision. Explain position sizing, invalidation, and risk controls before choosing an action.".into(),
+                system_prompt: native_provider::TRADER_PROMPT.into(),
                 skill_ids: vec![],
                 max_tokens: Some(1024),
                 max_wall_ms: None,
@@ -201,7 +158,7 @@ fn hold_dispatch() -> Arc<dyn LlmDispatch> {
 /// launches a batch, binds the batch to the experiment, and writes result_json.
 #[tokio::test]
 async fn experiment_run_creates_experiment_binds_batch_writes_result() {
-    let (ctx, _d) = ctx_with_experiment_tables().await;
+    let (ctx, _d, _provider) = ctx_with_experiment_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01EXPTEST000000000000000001";
@@ -269,7 +226,7 @@ async fn experiment_run_creates_experiment_binds_batch_writes_result() {
 /// result_json shape: profitable_count, best_scenario, worst_scenario, runs array.
 #[tokio::test]
 async fn experiment_run_result_json_has_expected_shape() {
-    let (ctx, _d) = ctx_with_experiment_tables().await;
+    let (ctx, _d, _provider) = ctx_with_experiment_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01EXPTEST000000000000000002";
@@ -334,7 +291,7 @@ async fn experiment_run_result_json_has_expected_shape() {
 /// when --compare is not set.
 #[tokio::test]
 async fn experiment_run_json_output_shape() {
-    let (ctx, _d) = ctx_with_experiment_tables().await;
+    let (ctx, _d, _provider) = ctx_with_experiment_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01EXPTEST000000000000000003";
@@ -392,7 +349,7 @@ async fn experiment_run_json_output_shape() {
 /// This verifies the round-trip through the store.
 #[tokio::test]
 async fn experiment_run_db_row_has_result_json_populated() {
-    let (ctx, _d) = ctx_with_experiment_tables().await;
+    let (ctx, _d, _provider) = ctx_with_experiment_tables().await;
     ensure_test_fixture("scenario-flash-crash-2024-08").unwrap();
 
     let strategy_id = "01EXPTEST000000000000000004";

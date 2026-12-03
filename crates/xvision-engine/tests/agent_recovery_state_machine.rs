@@ -31,7 +31,10 @@ use xvision_engine::agent::observability::ObsEmitter;
 use xvision_engine::agent::recovery::MAX_TOOL_RETRIES_PER_PAIR;
 use xvision_engine::strategies::slot::LLMSlot;
 use xvision_engine::tools::{Tool, ToolName, ToolRegistry};
-use xvision_observability::{AgentRunRecorder, NoopRecorder, RunEvent, RunEventBus, SpanKind, SpanStatus};
+use xvision_observability::{
+    AgentRunRecorder, NoopRecorder, RunEvent, RunEventBus, SideEffectLevel, SpanKind, SpanStatus,
+    ToolDescriptor,
+};
 
 fn slot() -> LLMSlot {
     LLMSlot {
@@ -49,15 +52,15 @@ fn slot() -> LLMSlot {
 /// block-list keys on.
 struct AlwaysFailsTool;
 
-fn failing_tool_descriptor(description: &str) -> xvision_agent_client::protocol::ToolDescriptor {
-    xvision_agent_client::protocol::ToolDescriptor {
+fn failing_tool_descriptor(description: &str) -> ToolDescriptor {
+    ToolDescriptor {
         name: "always_fails".to_string(),
         version: "1".to_string(),
         description: description.to_string(),
         input_schema: serde_json::json!({ "type": "object" }),
         output_schema: serde_json::json!({ "type": "object" }),
         timeout_ms: 1_000,
-        side_effect_level: xvision_agent_client::protocol::SideEffectLevel::ReadOnly,
+        side_effect_level: SideEffectLevel::ReadOnly,
         requires_approval: false,
     }
 }
@@ -70,7 +73,7 @@ impl Tool for AlwaysFailsTool {
     fn description(&self) -> &'static str {
         "test-only tool that always errors with a stable message"
     }
-    fn descriptor(&self) -> xvision_agent_client::protocol::ToolDescriptor {
+    fn descriptor(&self) -> ToolDescriptor {
         failing_tool_descriptor(self.description())
     }
     async fn invoke(&self, _input: serde_json::Value) -> anyhow::Result<serde_json::Value> {
@@ -90,7 +93,7 @@ impl Tool for CountingAlwaysFailsTool {
     fn description(&self) -> &'static str {
         "test-only tool that always errors and counts invocations"
     }
-    fn descriptor(&self) -> xvision_agent_client::protocol::ToolDescriptor {
+    fn descriptor(&self) -> ToolDescriptor {
         failing_tool_descriptor(self.description())
     }
     async fn invoke(&self, _input: serde_json::Value) -> anyhow::Result<serde_json::Value> {

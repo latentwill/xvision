@@ -954,7 +954,8 @@ mod tests {
                     name: "main".into(),
                     provider: "openai".into(),
                     model: "gpt-4o".into(),
-                    system_prompt: "Test prompt.".into(),
+                    system_prompt: "You are a dedicated trading agent bound to a single strategy. Use the supplied OHLCV context, risk limits, and scenario metadata to produce a disciplined decision. Explain position sizing, invalidation, and risk controls before choosing an action. Avoid placeholders and keep the response grounded in active market data."
+                        .into(),
                     skill_ids: vec![],
                     max_tokens: None,
                     max_wall_ms: None,
@@ -1106,7 +1107,6 @@ mod tests {
         use crate::agents::AgentSlot;
 
         let (ctx, _dir) = fresh_ctx().await;
-
         let agent = create(
             &ctx,
             CreateAgentRequest {
@@ -1117,7 +1117,8 @@ mod tests {
                     name: "main".into(),
                     provider: "openai".into(),
                     model: "gpt-4o".into(),
-                    system_prompt: "Test prompt.".into(),
+                    system_prompt: "You are a standalone trading agent not currently referenced by any strategy. Use the supplied OHLCV context, risk limits, and scenario metadata to produce a disciplined decision. Explain position sizing, invalidation, and risk controls before choosing an action. Avoid placeholders and keep the response grounded in active market data."
+                        .into(),
                     skill_ids: vec![],
                     max_tokens: None,
                     max_wall_ms: None,

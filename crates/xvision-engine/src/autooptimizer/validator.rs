@@ -269,12 +269,11 @@ fn is_integer_param_key(key: &str) -> bool {
         || k.contains("lookback")
         || k.contains("window")
         || k.ends_with("_bars")
-        // mechanistic TimeExit bar count: `mechanistic.close_policies.<i>.bars`.
-        // A dotted-path leaf, so `_bars` (above) does not catch it — it must be a
-        // positive integer just like the underscore forms.
         || k.ends_with(".bars")
         || k.ends_with("_minutes")
         || k.ends_with("_trades")
+        || k == "risk.max_concurrent_positions"
+        || k == "max_concurrent_positions"
         || k.contains("cadence")
         || k.starts_with("ema_")
         || k.starts_with("sma_")
@@ -305,7 +304,53 @@ fn validate_param_after_value(
                 format!("Param '{key}' must be a positive integer."),
                 format!("params[{idx}].after"),
             ));
+            return;
         }
+    }
+    let Some(num) = after.as_f64() else {
+        errors.push(ValidationError::with_path(
+            "invalid_param_value",
+            format!("Param '{key}' after-value must be a finite number."),
+            format!("params[{idx}].after"),
+        ));
+        return;
+    };
+    if !num.is_finite() {
+        errors.push(ValidationError::with_path(
+            "invalid_param_value",
+            format!("Param '{key}' after-value must be finite."),
+            format!("params[{idx}].after"),
+        ));
+        return;
+    }
+    let field = key.strip_prefix("risk.").unwrap_or(key);
+    let range_err = match field {
+        "risk_pct_per_trade" if !(num > 0.0 && num <= 0.25) => {
+            Some("risk_pct_per_trade must be in (0.0, 0.25]")
+        }
+        "stop_loss_atr_multiple" if !(0.5..=10.0).contains(&num) => {
+            Some("stop_loss_atr_multiple must be in [0.5, 10.0]")
+        }
+        "max_concurrent_positions" if !(1.0..=20.0).contains(&num) => {
+            Some("max_concurrent_positions must be in 1..=20")
+        }
+        "max_position_pct_nav" if !(num > 0.0 && num <= 1.0) => {
+            Some("max_position_pct_nav must be in (0.0, 1.0]")
+        }
+        _ if key.starts_with("mechanistic.") && key.ends_with(".pct") && !(num > 0.0 && num <= 100.0) => {
+            Some("mechanistic close policy .pct must be in (0.0, 100.0]")
+        }
+        _ if key.starts_with("mechanistic.") && key.ends_with(".usd") && !(num > 0.0) => {
+            Some("mechanistic close policy .usd must be > 0.0")
+        }
+        _ => None,
+    };
+    if let Some(msg) = range_err {
+        errors.push(ValidationError::with_path(
+            "invalid_param_value",
+            format!("Param '{key}' invalid: {msg} (got {num})."),
+            format!("params[{idx}].after"),
+        ));
     }
 }
 
@@ -476,9 +521,10 @@ pub(crate) const FILTER_U32_WINDOW_OPS: &[&str] = &[
 /// (`above_for`, `within_pct`, …); otherwise `None`. Only parameterized
 /// operators ever produce an `op.*` tunable path.
 fn filter_op_param_suffix(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("conditions.")?;
-    let tail = rest.split_once('.').map(|(_, t)| t)?; // drop the index
-    let suffix = tail.strip_prefix("op.")?;
+    if !path.starts_with("conditions.") {
+        return None;
+    }
+    let (_, suffix) = path.rsplit_once(".op.")?;
     if suffix == "within_pct" || FILTER_U32_WINDOW_OPS.contains(&suffix) {
         Some(suffix)
     } else {

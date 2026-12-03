@@ -21,8 +21,8 @@ use xvision_engine::autooptimizer::blob_store::BlobStore;
 use xvision_engine::autooptimizer::config::AutoOptimizerConfig;
 use xvision_engine::autooptimizer::content_hash::ContentHash;
 use xvision_engine::autooptimizer::cycle::{run_cycle, CycleConfig};
-use xvision_engine::autooptimizer::eval_adapter::StubPaperTester;
-use xvision_engine::autooptimizer::gate::GateVerdict;
+use xvision_engine::autooptimizer::eval_adapter::{PaperTestRunner, StubPaperTester};
+use xvision_engine::autooptimizer::gate::{GateVerdict, Objective};
 use xvision_engine::autooptimizer::judge::Judge;
 use xvision_engine::autooptimizer::lineage::{LineageNode, LineageStatus, LineageStore};
 use xvision_engine::autooptimizer::mutator::Mutator;
@@ -350,6 +350,7 @@ async fn run_cycle_smoke() {
             baseline_scenario,
             parent_strategies,
             explicit_parent_hashes: Vec::new(),
+            root_bundle_hash: None,
             objective: Default::default(),
             regime_set: vec![],
             scenario_pool: vec![],
@@ -469,6 +470,7 @@ async fn run_cycle_errors_when_selected_parent_strategy_missing() {
             baseline_scenario: make_scenario("baseline-missing-parent-strategy", 2025, 2026),
             parent_strategies: HashMap::new(),
             explicit_parent_hashes: Vec::new(),
+            root_bundle_hash: None,
             objective: Default::default(),
             regime_set: vec![],
             scenario_pool: vec![],
@@ -623,6 +625,7 @@ async fn run_cycle_keeps_improving_risk_param_candidate() {
             baseline_scenario,
             parent_strategies,
             explicit_parent_hashes: Vec::new(),
+            root_bundle_hash: None,
             objective: Default::default(),
             regime_set: vec![],
             scenario_pool: vec![],
@@ -786,6 +789,7 @@ async fn run_cycle_scenario_pool_round_robin_keeps_parent_child_comparable() {
             baseline_scenario,
             parent_strategies,
             explicit_parent_hashes: Vec::new(),
+            root_bundle_hash: None,
             objective: Default::default(),
             regime_set: vec![],
             scenario_pool: pool_pairs,
@@ -949,6 +953,7 @@ async fn run_cycle_scenario_pool_cache_distinguishes_same_day_different_baseline
             baseline_scenario,
             parent_strategies,
             explicit_parent_hashes: Vec::new(),
+            root_bundle_hash: None,
             objective: Default::default(),
             regime_set: vec![],
             scenario_pool: pool_pairs,
@@ -997,6 +1002,178 @@ async fn run_cycle_scenario_pool_cache_distinguishes_same_day_different_baseline
         parent_scenarios.contains("pool1-base"),
         "parent must be evaluated on second sampled baseline even though the day id is shared; \
          calls={calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn multi_cycle_hydrates_children_from_blob_store_and_reaches_depth_two() {
+    let pool = fresh_pool().await;
+    let mut strategy = make_strategy();
+    strategy.risk.risk_pct_per_trade = 0.01;
+    let seed_json = serde_json::to_value(&strategy).expect("strategy serialises");
+    let seed_hash = ContentHash::of_json(&seed_json);
+
+    let blob_dir = TempDir::new().expect("create temp blob dir");
+    let blob_store = BlobStore::new(blob_dir.path().join("blobs"));
+    blob_store.put_json(&seed_json).await.expect("write seed blob");
+
+    LineageStore::new(pool.clone())
+        .insert(&LineageNode {
+            bundle_hash: seed_hash,
+            parent_hash: None,
+            gate_verdict: GateVerdict::Pass,
+            status: LineageStatus::Active,
+            cycle_id: None,
+            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            diversity_score: None,
+            mutation_diff_json: None,
+            seed: None,
+            data_window_json: None,
+            objective: None,
+        })
+        .await
+        .expect("insert root lineage node");
+
+    // Cycle 1 proposes risk_pct_per_trade=0.02 -> Gen 1
+    // Cycle 2 hydrates Gen 1 from blob_store (NOT parent_strategies!) and proposes 0.03 -> Gen 2
+    let diff1 = serde_json::json!({
+        "kind": "param",
+        "prose": [],
+        "params": [{"key": "risk.risk_pct_per_trade", "before": 0.01, "after": 0.02}],
+        "tools": {"added": [], "removed": []},
+        "rationale": "gen 1 sizing increase"
+    })
+    .to_string();
+    let diff2 = serde_json::json!({
+        "kind": "param",
+        "prose": [],
+        "params": [{"key": "risk.risk_pct_per_trade", "before": 0.02, "after": 0.03}],
+        "tools": {"added": [], "removed": []},
+        "rationale": "gen 2 sizing increase"
+    })
+    .to_string();
+    let judge_ok = serde_json::json!({"findings": []}).to_string();
+
+    let mutator_dispatch = Arc::new(MockDispatch::sequence(vec![
+        mock_text(diff1),
+        mock_text(diff2),
+    ]));
+    let judge_dispatch = Arc::new(MockDispatch::sequence(vec![
+        mock_text(judge_ok.clone()),
+        mock_text(judge_ok),
+    ]));
+    let mutator = Mutator {
+        provider: "mock".into(),
+        model: "mock-model".into(),
+        dispatch: mutator_dispatch,
+        max_retries: 0,
+    };
+    let judge = Judge {
+        dispatch: judge_dispatch,
+        provider: "mock".into(),
+        model: "mock-model".into(),
+    };
+
+    struct SharpeByRiskPct;
+    #[async_trait::async_trait]
+    impl PaperTestRunner for SharpeByRiskPct {
+        async fn run(&self, s: &Strategy, _scen: &Scenario) -> anyhow::Result<MetricsSummary> {
+            let score = s.risk.risk_pct_per_trade * 100.0;
+            Ok(MetricsSummary {
+                sharpe: score,
+                total_return_pct: score * 2.0,
+                realized_pnl_pct: score * 2.0,
+                max_drawdown_pct: -2.0,
+                n_trades: 12,
+                n_decisions: 24,
+                ..MetricsSummary::default()
+            })
+        }
+    }
+
+    let ar_config = AutoOptimizerConfig {
+        min_improvement: 0.05,
+        holdout_min_improvement: 0.0,
+        min_realized_return_ratio: 0.0,
+        ..AutoOptimizerConfig::default()
+    };
+    let mut parent_strategies = HashMap::new();
+    parent_strategies.insert(seed_hash.to_hex(), strategy);
+
+    let cycle_config = CycleConfig {
+        num_parents: 1,
+        mutations_per_parent: 1,
+        sabotage_seed: 42,
+        judge_provider: "mock".into(),
+        judge_model: "mock-model".into(),
+        prompt_version: "v1".into(),
+        sustained_no_pass_cycles: 0,
+        day_scenario: make_scenario("day-multigen", 2024, 2025),
+        baseline_scenario: make_scenario("base-multigen", 2025, 2026),
+        parent_strategies,
+        explicit_parent_hashes: Vec::new(),
+        root_bundle_hash: Some(seed_hash),
+        objective: Objective::Sharpe,
+        regime_set: vec![],
+        scenario_pool: vec![],
+        max_output_tokens: None,
+        max_consecutive_errors: 3,
+        min_pool_win_fraction: 0.5,
+        noise_floor_min_delta: 0.0,
+        simplicity_penalty: 0.0,
+        simplicity_equal_tolerance: 1e-9,
+    };
+    let policy = ParentPolicy::TopK {
+        k: 1,
+        score_field: xvision_engine::autooptimizer::parent_policy::ScoreField::Sharpe,
+    };
+
+    let res1 = run_cycle(
+        &pool,
+        &blob_store,
+        &ar_config,
+        &cycle_config,
+        &policy,
+        &mutator,
+        &judge,
+        &SharpeByRiskPct,
+        |_| {},
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("cycle 1 succeeds");
+    assert_eq!(res1.active_nodes.len(), 1);
+    let gen1 = &res1.active_nodes[0];
+    assert_eq!(gen1.parent_hash, Some(seed_hash));
+
+    let res2 = run_cycle(
+        &pool,
+        &blob_store,
+        &ar_config,
+        &cycle_config,
+        &policy,
+        &mutator,
+        &judge,
+        &SharpeByRiskPct,
+        |_| {},
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("cycle 2 hydrates gen1 from blob store and succeeds");
+    assert_eq!(res2.active_nodes.len(), 1);
+    let gen2 = &res2.active_nodes[0];
+    assert_eq!(
+        gen2.parent_hash,
+        Some(gen1.bundle_hash),
+        "Gen 2 must descend from Gen 1 (not reset to Gen 0)"
     );
 }
 

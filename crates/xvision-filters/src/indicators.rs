@@ -115,12 +115,112 @@ impl Bar {
     }
 }
 
+/// Supported closed-bar higher-timeframe aggregation buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HtfBucket {
+    H4,
+    H8,
+    D1,
+    W1,
+}
+
+impl HtfBucket {
+    pub fn from_timeframe(tf: &str) -> Option<Self> {
+        match tf.trim().to_ascii_lowercase().as_str() {
+            "4h" | "h4" | "240m" => Some(Self::H4),
+            "8h" | "h8" | "480m" => Some(Self::H8),
+            "1d" | "d1" | "1day" | "1440m" => Some(Self::D1),
+            "1w" | "w1" | "1week" => Some(Self::W1),
+            _ => None,
+        }
+    }
+
+    pub fn bucket_id(self, ts: DateTime<Utc>) -> i64 {
+        let secs = ts.timestamp();
+        match self {
+            Self::H4 => secs.div_euclid(4 * 3_600),
+            Self::H8 => secs.div_euclid(8 * 3_600),
+            Self::D1 => secs.div_euclid(86_400),
+            // 1970-01-01 was Thursday; +3 days aligns Monday to bucket boundary 0.
+            Self::W1 => (secs + 3 * 86_400).div_euclid(7 * 86_400),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HtfBucketEngine {
+    bucket: HtfBucket,
+    current_bucket_id: Option<i64>,
+    in_progress: Option<Bar>,
+    engine: IndicatorEngine,
+}
+
+impl HtfBucketEngine {
+    fn new(bucket: HtfBucket, base_refs: &[IndicatorRef]) -> Self {
+        Self {
+            bucket,
+            current_bucket_id: None,
+            in_progress: None,
+            engine: IndicatorEngine::new(base_refs.iter()),
+        }
+    }
+
+    /// Accumulate a base bar into the in-progress HTF bar. Only pushes a
+    /// COMPLETED HTF bar into `self.engine` when a strictly newer bucket begins,
+    /// guaranteeing zero intrabar lookahead.
+    fn push(&mut self, bar: &Bar) {
+        let Some(ts) = bar.timestamp else {
+            return;
+        };
+        let bid = self.bucket.bucket_id(ts);
+        match self.current_bucket_id {
+            None => {
+                self.current_bucket_id = Some(bid);
+                self.in_progress = Some(*bar);
+            }
+            Some(prev_bid) if bid == prev_bid => {
+                if let Some(cur) = self.in_progress.as_mut() {
+                    cur.high = cur.high.max(bar.high);
+                    cur.low = cur.low.min(bar.low);
+                    cur.close = bar.close;
+                    cur.volume += bar.volume;
+                    cur.timestamp = bar.timestamp;
+                    if bar.funding_rate.is_some() {
+                        cur.funding_rate = bar.funding_rate;
+                    }
+                    if bar.open_interest.is_some() {
+                        cur.open_interest = bar.open_interest;
+                    }
+                    if bar.mark_price.is_some() {
+                        cur.mark_price = bar.mark_price;
+                    }
+                    if bar.mark_index_basis.is_some() {
+                        cur.mark_index_basis = bar.mark_index_basis;
+                    }
+                    if bar.long_short_ratio.is_some() {
+                        cur.long_short_ratio = bar.long_short_ratio;
+                    }
+                }
+            }
+            Some(prev_bid) if bid > prev_bid => {
+                if let Some(completed) = self.in_progress.take() {
+                    self.engine.push(&completed);
+                }
+                self.current_bucket_id = Some(bid);
+                self.in_progress = Some(*bar);
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 /// Key uniquely identifying an indicator instance fed by the engine.
-/// Two refs with the same `(name, period)` share state.
+/// Two refs with the same `(name, period, timeframe)` share state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IndicatorKey {
     pub name: IndicatorName,
     pub period: u32,
+    pub timeframe: Option<HtfBucket>,
 }
 
 impl IndicatorKey {
@@ -129,6 +229,10 @@ impl IndicatorKey {
             name: r.name,
             // Close is periodless; we normalize to period=0 for keying.
             period: r.period.unwrap_or(0),
+            timeframe: r
+                .timeframe
+                .as_ref()
+                .and_then(|tf| HtfBucket::from_timeframe(tf.as_str())),
         }
     }
 }
@@ -139,6 +243,7 @@ impl IndicatorKey {
 #[derive(Debug)]
 pub struct IndicatorEngine {
     instances: HashMap<IndicatorKey, Instance>,
+    htf_engines: HashMap<HtfBucket, HtfBucketEngine>,
     bars_seen: u64,
     last_open: Option<f64>,
     last_high: Option<f64>,
@@ -197,7 +302,16 @@ impl IndicatorEngine {
         I: IntoIterator<Item = &'a IndicatorRef>,
     {
         let mut instances: HashMap<IndicatorKey, Instance> = HashMap::new();
+        let mut htf_groups: HashMap<HtfBucket, Vec<IndicatorRef>> = HashMap::new();
         for r in refs {
+            if let Some(tf) = &r.timeframe {
+                if let Some(bucket) = HtfBucket::from_timeframe(tf.as_str()) {
+                    let mut base_ref = r.clone();
+                    base_ref.timeframe = None;
+                    htf_groups.entry(bucket).or_default().push(base_ref);
+                }
+                continue;
+            }
             let key = IndicatorKey::from_ref(r);
             if instances.contains_key(&key) {
                 continue;
@@ -308,8 +422,13 @@ impl IndicatorEngine {
             };
             instances.insert(key, inst);
         }
+        let htf_engines = htf_groups
+            .into_iter()
+            .map(|(bucket, base_refs)| (bucket, HtfBucketEngine::new(bucket, &base_refs)))
+            .collect();
         Self {
             instances,
+            htf_engines,
             bars_seen: 0,
             last_open: None,
             last_high: None,
@@ -392,6 +511,9 @@ impl IndicatorEngine {
             self.last_long_short_ratio = bar.long_short_ratio;
         }
         self.calendar.push(bar);
+        for htf in self.htf_engines.values_mut() {
+            htf.push(bar);
+        }
         self.bars_seen += 1;
     }
 
@@ -399,6 +521,13 @@ impl IndicatorEngine {
     /// instance is still warming up. `Close` always returns the latest
     /// close once at least one bar has been pushed.
     pub fn value(&self, r: &IndicatorRef) -> Option<f64> {
+        if let Some(tf) = &r.timeframe {
+            let bucket = HtfBucket::from_timeframe(tf.as_str())?;
+            let htf = self.htf_engines.get(&bucket)?;
+            let mut base_ref = r.clone();
+            base_ref.timeframe = None;
+            return htf.engine.value(&base_ref);
+        }
         match r.name {
             IndicatorName::Open => return self.last_open,
             IndicatorName::High => return self.last_high,
@@ -2097,11 +2226,7 @@ mod tests {
     }
 
     fn periodless(name: IndicatorName) -> IndicatorRef {
-        IndicatorRef {
-            name,
-            period: None,
-            bar_offset: None,
-        }
+        IndicatorRef::periodless(name)
     }
 
     #[test]
@@ -2346,121 +2471,145 @@ mod tests {
             IndicatorRef {
                 name: IndicatorName::Tenkan,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::Kijun,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::SenkouA,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::SenkouB,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::Chikou,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::CloudTop,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::CloudBottom,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::CloudThickness,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevDayOpen,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevDayHigh,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevDayLow,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevDayClose,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevWeekHigh,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevWeekLow,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevWeekClose,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PremarketHigh,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PremarketLow,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::GapPct,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::GapUp,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::GapDown,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::MacdLine,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::MacdSignal,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::MacdHist,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::Obv,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
         ];
@@ -2489,21 +2638,25 @@ mod tests {
             IndicatorRef {
                 name: IndicatorName::PrevMonthOpen,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevMonthHigh,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevMonthLow,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
             IndicatorRef {
                 name: IndicatorName::PrevMonthClose,
                 period: None,
+                timeframe: None,
                 bar_offset: None,
             },
         ];
@@ -2871,5 +3024,54 @@ mod tests {
         let ts = Utc.with_ymd_and_hms(2025, 1, 4, 0, 0, 0).unwrap();
         state.push(4.0, Some(ts));
         assert_eq!(state.value(), Some(2.0));
+    }
+
+    #[test]
+    fn htf_dsl_roundtrip_and_rejects_nested_prefix() {
+        for tok in ["h4_ema_50", "h8_rsi_14", "d1_sma_20", "w1_close", "d1_supertrend_10_30"] {
+            let parsed = IndicatorRef::parse_dsl(tok).expect("htf token must parse");
+            assert!(parsed.timeframe.is_some());
+            assert_eq!(parsed.to_dsl(), tok);
+        }
+        assert!(IndicatorRef::parse_dsl("h4_d1_ema_20").is_err());
+        let prev_day = IndicatorRef::parse_dsl("prev_day_close").unwrap();
+        assert_eq!(prev_day.timeframe, None);
+        assert_eq!(prev_day.to_dsl(), "prev_day_close");
+    }
+
+    #[test]
+    fn htf_engine_aggregates_only_completed_buckets_without_intrabar_lookahead() {
+        let h4_sma2 = IndicatorRef::parse_dsl("h4_sma_2").unwrap();
+        let h4_ema2 = IndicatorRef::parse_dsl("h4_ema_2").unwrap();
+        let h4_close = IndicatorRef::parse_dsl("h4_close").unwrap();
+        let refs = [&h4_sma2, &h4_ema2, &h4_close];
+        let mut engine = IndicatorEngine::new(refs.iter().copied());
+
+        let t0 = Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).unwrap();
+        // Bucket 0 (00:00..03:00): 4 hourly bars closing 10, 11, 12, 13 -> bucket 0 close = 13.
+        for (h, c) in [(0, 10.0), (1, 11.0), (2, 12.0), (3, 13.0)] {
+            engine.push(&Bar::with_timestamp(c, c + 1.0, c - 1.0, c, 100.0, t0 + chrono::Duration::hours(h)));
+            assert_eq!(engine.value(&h4_close), None, "bucket 0 still open at hour {h}");
+        }
+
+        // Entering bucket 1 at 04:00 closes bucket 0 (close=13), without closing bucket 1 yet.
+        engine.push(&Bar::with_timestamp(20.0, 21.0, 19.0, 20.0, 100.0, t0 + chrono::Duration::hours(4)));
+        assert_eq!(engine.value(&h4_close), Some(13.0));
+        assert_eq!(engine.value(&h4_sma2), None, "sma_2 needs 2 completed 4h buckets");
+        let ema_after_b0 = engine.value(&h4_ema2).expect("ema_2 seeds on bucket 0");
+
+        // Push 05:00..07:00 still inside bucket 1 -> h4_close & h4_ema2 must stay frozen (no intrabar leak).
+        for (h, c) in [(5, 50.0), (6, 60.0), (7, 25.0)] {
+            engine.push(&Bar::with_timestamp(c, c + 1.0, c - 1.0, c, 100.0, t0 + chrono::Duration::hours(h)));
+            assert_eq!(engine.value(&h4_close), Some(13.0), "bucket 1 close must not leak at hour {h}");
+            assert_eq!(engine.value(&h4_sma2), None, "sma_2 must still be None during bucket 1");
+            assert_eq!(engine.value(&h4_ema2), Some(ema_after_b0));
+        }
+
+        // Entering bucket 2 at 08:00 closes bucket 1 (close=25). Now 2 completed 4h bars: [13, 25], SMA2 = 19.0.
+        engine.push(&Bar::with_timestamp(30.0, 31.0, 29.0, 30.0, 100.0, t0 + chrono::Duration::hours(8)));
+        assert_eq!(engine.value(&h4_close), Some(25.0));
+        assert_eq!(engine.value(&h4_sma2), Some(19.0));
+        assert!(engine.value(&h4_ema2).unwrap() > ema_after_b0);
     }
 }

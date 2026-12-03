@@ -59,7 +59,7 @@ pub async fn check(ctx: &ApiContext) -> ApiResult<HealthReport> {
     probes.push(probe_data_dir(ctx));
     probes.push(probe_db(ctx).await);
     probes.push(probe_strategies(ctx));
-    probes.push(probe_agent_sidecar().await);
+    probes.push(probe_agent_runtime());
     probes.push(probe_provider_active(ctx).await);
 
     Ok(HealthReport {
@@ -142,36 +142,12 @@ fn probe_strategies(ctx: &ApiContext) -> Probe {
         },
     }
 }
-/// Check that the Cline sidecar (xvision-agentd) binary is reachable.
-/// Reads `XVN_AGENTD_BIN` from the environment and verifies the file
-/// exists. If the env var is unset, the probe returns Degraded with a
-/// hint to set it — eval runs will fail without it.
-async fn probe_agent_sidecar() -> Probe {
-    match std::env::var("XVN_AGENTD_BIN") {
-        Ok(path) if !path.trim().is_empty() => {
-            let p = std::path::Path::new(&path);
-            if p.exists() {
-                Probe {
-                    name: "agent_sidecar".into(),
-                    status: HealthStatus::Ok,
-                    detail: Some(path),
-                    latency_ms: None,
-                }
-            } else {
-                Probe {
-                    name: "agent_sidecar".into(),
-                    status: HealthStatus::Degraded,
-                    detail: Some(format!("XVN_AGENTD_BIN={path} but file not found")),
-                    latency_ms: None,
-                }
-            }
-        }
-        _ => Probe {
-            name: "agent_sidecar".into(),
-            status: HealthStatus::Degraded,
-            detail: Some("XVN_AGENTD_BIN not set — eval runs require the Cline sidecar".into()),
-            latency_ms: None,
-        },
+fn probe_agent_runtime() -> Probe {
+    Probe {
+        name: "agent_runtime".into(),
+        status: HealthStatus::Ok,
+        detail: Some("in-process rust-genai".into()),
+        latency_ms: None,
     }
 }
 
@@ -244,23 +220,17 @@ mod tests {
         (ctx, dir)
     }
 
-    /// Spec G.2 (v1 gaps Track G): a fresh `xvn_home` with the migrations
-    /// applied passes every probe — `data_dir` exists (we just created it),
-    /// `db` answers `SELECT 1`, `strategies` is absent and that's reported as
-    /// the empty-but-ok shape. The `agent_sidecar` probe degrades on a fresh
-    /// home because `XVN_AGENTD_BIN` is unset in tests (WU-6: eval runs
-    /// require the Cline sidecar), so the aggregate rolls up to `Degraded`.
     #[tokio::test]
-    async fn check_reports_degraded_without_sidecar_on_fresh_xvn_home() {
+    async fn check_reports_only_missing_providers_on_fresh_home() {
         let (ctx, _dir) = fresh_ctx().await;
         let report = check(&ctx).await.unwrap();
         assert_eq!(report.status, HealthStatus::Degraded);
         assert_eq!(report.probes.len(), 5);
         for p in &report.probes {
             match p.name.as_str() {
-                "agent_sidecar" => {
-                    assert_eq!(p.status, HealthStatus::Degraded);
-                    assert!(p.detail.as_deref().unwrap_or("").contains("XVN_AGENTD_BIN"));
+                "agent_runtime" => {
+                    assert_eq!(p.status, HealthStatus::Ok);
+                    assert_eq!(p.detail.as_deref(), Some("in-process rust-genai"));
                 }
                 // Fresh home has no configured provider.
                 "providers" => assert_eq!(p.status, HealthStatus::Degraded),

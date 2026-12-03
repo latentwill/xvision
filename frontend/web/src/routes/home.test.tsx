@@ -419,6 +419,10 @@ describe("HomeRoute", () => {
         note: null,
         credentials: [],
       },
+      aster: {
+        name: "Aster", kind: "aster", credentials: [], configured: false,
+        stored: false, stored_key_id_suffix: null, base_url: null, note: null,
+      },
     });
 
     renderRoute();

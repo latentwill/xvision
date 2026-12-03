@@ -6,6 +6,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Factor by which the child's worst drawdown may exceed the parent's before rejection.
 const DRAWDOWN_DETERIORATION_FACTOR: f64 = 1.5;
 
+/// Minimum parent drawdown baseline (in %) used when computing the drawdown
+/// ceiling so a 0%-drawdown (e.g. 0-trade or cash) parent never creates an
+/// impossible 0.0% drawdown ceiling.
+pub const MIN_DRAWDOWN_BASELINE_PCT: f64 = 5.0;
+
 /// Tolerance applied to boundary comparisons.
 /// Prevents identical inputs from flipping at the threshold due to FP rounding.
 const CMP_EPS: f64 = 1e-9;
@@ -196,6 +201,12 @@ pub struct GateInput {
     /// paper gains but negligible actual fills. 0.0 = disabled (default).
     #[serde(default)]
     pub min_realized_return_ratio: f64,
+    /// When true (parent executed fewer than `min_window_trades`), evaluate the
+    /// candidate in low-trade rescue mode: accept children that increase trade
+    /// count into measurable territory with bounded drawdown instead of
+    /// demanding delta over a 0-trade parent.
+    #[serde(default)]
+    pub low_trade_rescue: bool,
 }
 
 impl<'de> Deserialize<'de> for GateInput {
@@ -222,6 +233,8 @@ impl<'de> Deserialize<'de> for GateInput {
             min_trade_retention_ratio: f64,
             #[serde(default)]
             min_realized_return_ratio: f64,
+            #[serde(default)]
+            low_trade_rescue: bool,
         }
 
         let wire = GateInputWire::deserialize(deserializer)?;
@@ -237,6 +250,7 @@ impl<'de> Deserialize<'de> for GateInput {
             child_n_trades: wire.child_n_trades,
             min_trade_retention_ratio: wire.min_trade_retention_ratio,
             min_realized_return_ratio: wire.min_realized_return_ratio,
+            low_trade_rescue: wire.low_trade_rescue,
         })
     }
 }
@@ -273,35 +287,125 @@ impl GateVerdict {
     }
 }
 
+/// Check whether `input` fails any non-objective safety or integrity guard
+/// (non-finite metrics, trade retention, drawdown deterioration, realized return).
+/// Used by simplicity rescue so a simpler candidate can rescue an objective
+/// miss without bypassing safety limits.
+pub fn has_safety_failure(input: &GateInput) -> bool {
+    let obj = input.objective;
+    let delta_day =
+        obj.oriented_value(&input.child_day_metrics) - obj.oriented_value(&input.parent_day_metrics);
+    let delta_untouched = obj.oriented_value(&input.child_untouched_metrics)
+        - obj.oriented_value(&input.parent_untouched_metrics);
+    if !input.min_improvement.is_finite()
+        || !input.holdout_min_improvement.is_finite()
+        || !delta_day.is_finite()
+        || !delta_untouched.is_finite()
+        || !input.child_day_metrics.max_drawdown_pct.is_finite()
+        || !input.child_untouched_metrics.max_drawdown_pct.is_finite()
+        || !input.child_day_metrics.total_return_pct.is_finite()
+        || !input.child_day_metrics.realized_pnl_pct.is_finite()
+    {
+        return true;
+    }
+    if input.parent_n_trades != 0 || input.child_n_trades != 0 {
+        let required = (input.parent_n_trades as f64 * input.min_trade_retention_ratio)
+            .floor() as u32;
+        if input.child_n_trades < required.max(1) {
+            return true;
+        }
+    }
+    if obj != Objective::MaxDrawdown {
+        let parent_worst = input
+            .parent_day_metrics
+            .max_drawdown_pct
+            .abs()
+            .max(input.parent_untouched_metrics.max_drawdown_pct.abs());
+        let child_worst = input
+            .child_day_metrics
+            .max_drawdown_pct
+            .abs()
+            .max(input.child_untouched_metrics.max_drawdown_pct.abs());
+        let dd_ceiling = parent_worst.max(MIN_DRAWDOWN_BASELINE_PCT) * DRAWDOWN_DETERIORATION_FACTOR;
+        if child_worst > dd_ceiling + CMP_EPS {
+            return true;
+        }
+    }
+    if input.min_realized_return_ratio > 0.0 {
+        let child_rr = input.child_day_metrics.realized_pnl_pct;
+        let child_tr = input.child_day_metrics.total_return_pct;
+        if child_tr > CMP_EPS {
+            let ratio = child_rr / child_tr;
+            if ratio < input.min_realized_return_ratio - CMP_EPS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Passes only when all five hold:
 /// 1. Child retains enough trades (≥ max(1, floor(parent × ratio))) — sentinel-skipped when both counts are 0
 /// 2. Δ score (day window)       ≥ `min_improvement`
 /// 3. Δ score (untouched window) ≥ `holdout_min_improvement`
-/// 4. Child worst drawdown       ≤ parent worst drawdown × 1.5
+/// 4. Child worst drawdown       ≤ max(parent worst, 5%) × 1.5
 /// 5. Realized return ratio      ≥ `min_realized_return_ratio` — skipped when total return ≤ 0 or ratio is 0.0 (disabled)
 ///
 pub fn evaluate(input: &GateInput) -> GateVerdict {
-    debug_assert!(
-        input.min_improvement.is_finite(),
-        "min_improvement must be finite"
-    );
-
-    // F24: evaluate the operator-selected objective on BOTH windows (the
-    // held-out discipline is preserved — a candidate must improve on the day
-    // window AND the untouched window, each against its own threshold).
-    // `oriented_value` makes larger always better.
     let obj = input.objective;
     let delta_day =
         obj.oriented_value(&input.child_day_metrics) - obj.oriented_value(&input.parent_day_metrics);
     let delta_untouched = obj.oriented_value(&input.child_untouched_metrics)
         - obj.oriented_value(&input.parent_untouched_metrics);
 
-    // Min-trades gate: prevent 0-trade degenerate strategies from gaming
-    // Sharpe. A child with 0 trades gets Sharpe 0.0, which beats any
-    // negative-Sharpe parent. Skip when both parent and child counts are 0
-    // (sentinel for backward compatibility and parent-baseline evaluations).
-    // Check runs first; all three checks (trades, delta, drawdown) run
-    // regardless of earlier failures per the B16 pattern.
+    if !input.min_improvement.is_finite()
+        || !input.holdout_min_improvement.is_finite()
+        || !delta_day.is_finite()
+        || !delta_untouched.is_finite()
+        || !input.child_day_metrics.max_drawdown_pct.is_finite()
+        || !input.child_untouched_metrics.max_drawdown_pct.is_finite()
+        || !input.child_day_metrics.total_return_pct.is_finite()
+        || !input.child_day_metrics.realized_pnl_pct.is_finite()
+    {
+        return GateVerdict::Fail {
+            reason: "non-finite metric or threshold encountered in gate evaluation".to_string(),
+        };
+    }
+
+    if input.low_trade_rescue {
+        let mut rescue_failures = Vec::new();
+        let required_trades = (input.parent_n_trades.saturating_add(1)).max(2);
+        if input.child_n_trades < required_trades {
+            rescue_failures.push(format!(
+                "low-trade rescue: child executed {} trade(s), need >= {} to recover from parent's {}",
+                input.child_n_trades, required_trades, input.parent_n_trades
+            ));
+        }
+        let parent_worst = input
+            .parent_day_metrics
+            .max_drawdown_pct
+            .abs()
+            .max(input.parent_untouched_metrics.max_drawdown_pct.abs());
+        let child_worst = input
+            .child_day_metrics
+            .max_drawdown_pct
+            .abs()
+            .max(input.child_untouched_metrics.max_drawdown_pct.abs());
+        let dd_ceiling = parent_worst.max(10.0) * DRAWDOWN_DETERIORATION_FACTOR;
+        if child_worst > dd_ceiling + CMP_EPS {
+            rescue_failures.push(format!(
+                "low-trade rescue: max drawdown {child_worst:.4}% exceeds rescue ceiling {dd_ceiling:.4}%"
+            ));
+        }
+        return if rescue_failures.is_empty() {
+            GateVerdict::Pass
+        } else {
+            GateVerdict::Fail {
+                reason: rescue_failures.join("; "),
+            }
+        };
+    }
+
     let mut failures: Vec<String> = Vec::new();
 
     if input.parent_n_trades != 0 || input.child_n_trades != 0 {
@@ -317,13 +421,6 @@ pub fn evaluate(input: &GateInput) -> GateVerdict {
             ));
         }
     }
-
-    // B16: evaluate EVERY condition before returning so the rejection reason
-    // surfaces all failing checks, not just the first. A near-miss on the
-    // untouched (holdout) window must stay visible even when the day window is
-    // the one that tripped the gate. Order is deterministic: trades, day,
-    // untouched, drawdown — so the reason string is byte-stable for identical
-    // inputs.
 
     let day_failed = delta_day < input.min_improvement - CMP_EPS;
     if day_failed {
@@ -344,8 +441,6 @@ pub fn evaluate(input: &GateInput) -> GateVerdict {
             input.holdout_min_improvement
         ));
     } else if day_failed {
-        // The day check failed but the holdout passed: surface the holdout delta
-        // anyway so a holdout near-miss (or near-pass) is never invisible.
         failures.push(format!(
             "baseline-untouched-score ({}) improved by {delta_untouched:.6} \
              (cleared the {:.6} holdout minimum)",
@@ -354,9 +449,6 @@ pub fn evaluate(input: &GateInput) -> GateVerdict {
         ));
     }
 
-    // Non-objective risk guard: don't let drawdown blow up while optimizing some
-    // OTHER axis. Skipped when the objective IS drawdown (it's already the thing
-    // being checked, and the guard would double-count / conflict).
     if obj != Objective::MaxDrawdown {
         let parent_worst = input
             .parent_day_metrics
@@ -368,19 +460,17 @@ pub fn evaluate(input: &GateInput) -> GateVerdict {
             .max_drawdown_pct
             .abs()
             .max(input.child_untouched_metrics.max_drawdown_pct.abs());
+        let dd_ceiling = parent_worst.max(MIN_DRAWDOWN_BASELINE_PCT) * DRAWDOWN_DETERIORATION_FACTOR;
 
-        if child_worst > parent_worst * DRAWDOWN_DETERIORATION_FACTOR + CMP_EPS {
+        if child_worst > dd_ceiling + CMP_EPS {
             failures.push(format!(
                 "max drawdown deteriorated: candidate worst {child_worst:.4}% exceeds \
-                 {DRAWDOWN_DETERIORATION_FACTOR}× parent worst {parent_worst:.4}%"
+                 {DRAWDOWN_DETERIORATION_FACTOR}× baseline {baseline:.4}%",
+                baseline = parent_worst.max(MIN_DRAWDOWN_BASELINE_PCT),
             ));
         }
     }
 
-    // Realized-return ratio guard: prevent strategies with strong mark-to-market
-    // but negligible booked profit. Uses day-window metrics (in-sample). Skips
-    // when total return ≤ 0 (ratio is mathematically meaningless) or when
-    // min_realized_return_ratio is 0.0 (disabled).
     if input.min_realized_return_ratio > 0.0 {
         let child_rr = input.child_day_metrics.realized_pnl_pct;
         let child_tr = input.child_day_metrics.total_return_pct;
@@ -423,7 +513,8 @@ pub fn check_dimension_simplicity(diff: &MutationDiff) -> GateVerdict {
         + diff.prose.len()
         + diff.tools.added.len()
         + diff.tools.removed.len()
-        + diff.filter.len();
+        + diff.filter.len()
+        + usize::from(diff.create_filter.is_some());
     if total > MAX_TOTAL_CHANGES {
         GateVerdict::Fail {
             reason: format!(

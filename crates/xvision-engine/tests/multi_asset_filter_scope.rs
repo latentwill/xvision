@@ -23,6 +23,9 @@
 //! bars (via `with_asset_bars`), mirroring the integration harness from
 //! `multi_asset_backtest.rs`.
 
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,11 +35,10 @@ use chrono::{Duration, TimeZone, Utc};
 use serde_json::json;
 use sqlx::sqlite::SqlitePoolOptions;
 use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
 use xvision_core::market::Ohlcv;
 use xvision_core::trading::AssetSymbol;
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::llm::{ContentBlock, LlmDispatch, LlmRequest, LlmResponse, StopReason};
 use xvision_engine::agent::signal_cache::{SignalCache, SignalCacheKey};
 use xvision_engine::agents::Capability;
@@ -53,43 +55,21 @@ use xvision_engine::strategies::risk::RiskPreset;
 use xvision_engine::strategies::{PipelineDef, PipelineKind, Strategy};
 use xvision_engine::tools::ToolRegistry;
 
-fn mock_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
-
-async fn spawn_recording_mock() -> (ClineDispatchCtx, TempDir, PathBuf) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    let steps_path = dir.path().join("agentd.steps.jsonl");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&json!({
-            "decisionJson": r#"{"action":"hold","conviction":0.1,"justification":"filter-scope-test"}"#,
-            "recordStepsPath": steps_path,
-        }))
-        .unwrap(),
-    )
-    .expect("write mock sidecar config");
-    let client = AgentClient::spawn(&mock_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar (is `node` on PATH?)");
-
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-        steps_path,
-    )
+fn native_fixture_ctx() -> (NativeDispatchCtx, TempDir, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let steps_path = dir.path().join("requests.jsonl");
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(native_fixture::HOLD),
+            Some(steps_path.to_path_buf()),
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    (ctx, dir, steps_path)
 }
 
 fn anthropic_entry() -> ProviderEntry {
@@ -467,7 +447,7 @@ async fn cache_holds_four_distinct_entries_for_two_filters_two_assets() {
     let slots = resolved_slots();
     let dispatch = PerAssetFilterDispatch::new();
     let tools = Arc::new(ToolRegistry::default_with_builtins());
-    let (cline, _sidecar_dir, steps_path) = spawn_recording_mock().await;
+    let (cline, _sidecar_dir, steps_path) = native_fixture_ctx();
 
     // Shared per-run cache — the same object the executor owns.
     let mut cache = SignalCache::new();
@@ -526,8 +506,8 @@ async fn cache_holds_four_distinct_entries_for_two_filters_two_assets() {
                 scope: SignalScope::Asset(asset_sym),
             }),
             recorder: None,
-            runtime: AgentRuntime::Cline,
-            cline: Some(cline.clone()),
+            runtime: AgentRuntime::Native,
+            native: Some(cline.clone()),
             model_call_span_id: None,
         })
         .await
@@ -616,7 +596,7 @@ async fn backtest_executor_per_asset_filter_signals_do_not_bleed() {
     let strategy = two_filter_multi_asset_strategy();
     let slots = resolved_slots();
     let dispatch = PerAssetFilterDispatch::new();
-    let (cline, _sidecar_dir, steps_path) = spawn_recording_mock().await;
+    let (cline, _sidecar_dir, steps_path) = native_fixture_ctx();
 
     let mut run = Run::new_queued(
         strategy.manifest.id.clone(),
@@ -633,7 +613,7 @@ async fn backtest_executor_per_asset_filter_signals_do_not_bleed() {
 
     let executor = Executor::new()
         .with_asset_bars(asset_bars)
-        .with_cline_runtime(AgentRuntime::Cline, Some(cline));
+        .with_native_runtime(AgentRuntime::Native, Some(cline));
 
     executor
         .run(

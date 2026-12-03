@@ -60,6 +60,7 @@ function brokers(over: Partial<BrokersReport> = {}): BrokersReport {
     byreal_spot: broker({ name: "Byreal Spot", kind: "byreal_spot", configured: false }),
     degen_arena: broker({ name: "Degen Arena", kind: "degen_arena", configured: false }),
     hyperliquid: broker({ name: "Hyperliquid", kind: "hyperliquid", configured: false }),
+    aster: broker({ name: "Aster", kind: "aster", configured: false, stored: false, stored_key_id_suffix: null, base_url: null, note: null }),
     ...over,
   };
 }

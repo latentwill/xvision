@@ -1,0 +1,129 @@
+{
+  "manifest": {
+    "id": "donchian_di_regime-6h",
+    "display_name": "Donchian-DI Regime (6h)",
+    "plain_summary": "Donchian-DI with softer ADX gate (>20) + rangebound-cancellation: only trades when ADX trend exists.",
+    "creator": "@latentwill",
+    "template": "donchian_di_regime",
+    "regime_fit": [
+      "trending_bull",
+      "trending_bear"
+    ],
+    "asset_universe": [
+      "BTC/USD",
+      "ETH/USD",
+      "SOL/USD"
+    ],
+    "decision_cadence_minutes": 360,
+    "attested_with": [
+      "groq.qwen/qwen3.8-27b"
+    ],
+    "required_tools": [
+      "ohlcv",
+      "submit_decision"
+    ],
+    "risk_preset_or_config": "balanced",
+    "published_at": null,
+    "min_warmup_bars": null,
+    "color": null,
+    "execution_mode": "per_asset",
+    "capital_mode": "pooled",
+    "timeframe_requirements": {
+      "auxiliary": []
+    }
+  },
+  "hypothesis": null,
+  "agents": [
+    {
+      "agent_id": "01M16YV14900MBJ8T7BVES22YE",
+      "role": "trader",
+      "activates": "trader",
+      "prompt": "",
+      "model_override": null,
+      "checkpoint": null,
+      "veto": null
+    }
+  ],
+  "pipeline": {
+    "kind": "single"
+  },
+  "regime_slot": null,
+  "trader_slot": null,
+  "risk": {
+    "risk_pct_per_trade": 0.015,
+    "max_concurrent_positions": 2,
+    "max_leverage": 3.0,
+    "stop_loss_atr_multiple": 2.0,
+    "daily_loss_kill_pct": 0.05,
+    "max_position_pct_nav": 20.0,
+    "max_funding_pay_8h": 0.0,
+    "min_liq_distance_pct": 0.0,
+    "max_total_exposure_pct": 150.0,
+    "max_drawdown_usd": 0.0,
+    "max_drawdown_pct": null
+  },
+  "activation_mode": "filter_gated",
+  "filter": {
+    "id": "01FILTERDONCHIANDIREGIME6H",
+    "strategy_id": "donchian_di_regime-6h",
+    "asset_scope": [
+      "BTC/USD",
+      "ETH/USD",
+      "SOL/USD"
+    ],
+    "cooldown_bars": 16,
+    "wake_when_in_position": "on_invalidation_or_target_only",
+    "scan_cadence": "bar_close",
+    "agent_context_template": "compact_trade_context_v1",
+    "display_name": "Donchian-DI Regime 6h",
+    "timeframe": "6h",
+    "conditions": {
+      "all": [
+        {
+          "lhs": "close",
+          "op": "crossed_above_3",
+          "rhs": "donchian_upper_40"
+        },
+        {
+          "lhs": "di_plus_14",
+          "op": "above_for_3",
+          "rhs": "di_minus_14"
+        },
+        {
+          "lhs": "adx_14",
+          "op": ">",
+          "rhs": 20
+        },
+        {
+          "lhs": "rvol_20",
+          "op": ">",
+          "rhs": 1.2
+        }
+      ]
+    },
+    "fire": {
+      "reason": "donchian_di_regime_breakout",
+      "priority": 0.82,
+      "tags": [
+        "trend",
+        "breakout",
+        "di-confirmed",
+        "regime-filter"
+      ],
+      "context": [
+        "close",
+        "donchian_upper_40",
+        "di_plus_14",
+        "di_minus_14",
+        "adx_14",
+        "rvol_20",
+        "atr_pct_14"
+      ]
+    }
+  },
+  "acknowledge_no_filter": false,
+  "decision_mode": "agentic",
+  "mechanistic_config": null,
+  "briefing_indicators": [],
+  "tunable_bounds": []
+}

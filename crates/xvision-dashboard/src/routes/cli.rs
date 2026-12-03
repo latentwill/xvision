@@ -4,7 +4,7 @@ use axum::extract::{Json, Path, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use serde::{Deserialize, Serialize};
 
-use crate::cli_jobs::allowlist::{check_argv_with_env, AllowlistDecision};
+use crate::cli_jobs::allowlist::{check_argv_with_devmode, AllowlistDecision};
 use crate::cli_jobs::runner::{CliJobEvent, DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS};
 use crate::cli_jobs::store::CliJobStore;
 use crate::error::DashboardError;
@@ -31,7 +31,7 @@ pub async fn create(
     State(state): State<AppState>,
     Json(body): Json<CreateCliJobReq>,
 ) -> Result<Json<CreateCliJobResp>, DashboardError> {
-    validate_create_body(&body)?;
+    validate_create_body(&body, state.cli_devmode())?;
 
     let store = CliJobStore::new(state.pool.clone());
     let job = store
@@ -219,7 +219,7 @@ pub async fn events(
     ))
 }
 
-fn validate_create_body(body: &CreateCliJobReq) -> Result<(), DashboardError> {
+fn validate_create_body(body: &CreateCliJobReq, devmode: bool) -> Result<(), DashboardError> {
     if body.argv.is_empty() {
         return Err(DashboardError::Validation {
             field: "argv".into(),
@@ -229,10 +229,10 @@ fn validate_create_body(body: &CreateCliJobReq) -> Result<(), DashboardError> {
 
     // Remote CLI policy: typed argv only, an explicit supported-command list,
     // and a small hard denylist for server/live-trading commands. Normal
-    // operator/eval commands work without any dev-mode flag. Setting
-    // XVN_DASHBOARD_CLI_DEVMODE turns this into a full bypass (trusted dev
-    // nodes only — see allowlist::check_argv_with_env).
-    if let AllowlistDecision::Reject(msg) = check_argv_with_env(&body.argv) {
+    // operator/eval commands work without any dev-mode flag. Dev mode
+    // (XVN_DASHBOARD_CLI_DEVMODE on a loopback bind) turns this into a full
+    // bypass — see allowlist::resolve_devmode.
+    if let AllowlistDecision::Reject(msg) = check_argv_with_devmode(&body.argv, devmode) {
         return Err(DashboardError::Validation {
             field: "argv".into(),
             msg,

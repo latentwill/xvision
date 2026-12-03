@@ -7,15 +7,21 @@
 //! 1. Reads the operator-chosen dashboard password hash from the
 //!    `dashboard_auth` table.
 //! 2. If no password is set (hash is NULL), all requests pass through.
-//! 3. If a password IS set, the request must present it via
-//!    `Authorization: Bearer <password>`, the `x-xvision-token` header,
-//!    or the `xvn_dashboard_password` cookie.
-//! 4. On failure returns `{"error": "unauthenticated"}` with HTTP 401.
+//! 3. If a password IS set, the request must present either the signed
+//!    `xvn_dashboard_login` cookie that `POST /api/auth/login` sets, or the
+//!    password itself via `Authorization: Bearer <password>` or the
+//!    `x-xvision-token` header (for API clients). The password is never
+//!    accepted in the query string, where it would leak into logs.
+//! 4. On failure returns `{"error": "unauthenticated"}` with HTTP 401, or
+//!    HTTP 429 after too many failed password attempts from one IP.
 //!
 //! ## Loopback exemption
 //!
 //! Requests from a loopback IP (127.0.0.1, ::1) are allowed through
-//! without a password. This preserves frictionless local dev.
+//! without a password. This preserves frictionless local dev. A loopback
+//! request that carries a proxy forwarding header (`X-Forwarded-For`,
+//! `Forwarded`, `X-Real-IP`) is NOT exempt: it came through a reverse proxy
+//! on this host, so the real client may be anywhere.
 //!
 //! ## Usage in `server.rs`
 //!
@@ -41,53 +47,17 @@ use axum::{
 };
 use sqlx::SqlitePool;
 
-use super::gate::{AUTH_TOKEN_HEADER, AUTH_TOKEN_QUERY_PARAM};
-use super::session::hash_token;
+use super::gate::AUTH_TOKEN_HEADER;
+use super::host_guard::is_trusted_loopback;
+use super::password::{self, LOGIN_COOKIE_NAME, THROTTLE};
 
-/// Cookie name for the dashboard password (set after a successful header/query
-/// bootstrap so the browser doesn't need to re-send the password on every
-/// request). Named to avoid collision with the legacy session cookie.
-const PASSWORD_COOKIE_NAME: &str = "xvn_dashboard_password";
-
-// ---------------------------------------------------------------------------
-// Password hash helpers
-// ---------------------------------------------------------------------------
-
-/// Hash a plaintext password with SHA-256 (hex-encoded).
-/// Uses the same `hash_token` digest as sessions.
-fn hash_password(plaintext: &str) -> String {
-    hash_token(plaintext)
-}
-
-/// Verify a plaintext candidate against the stored hash.
-fn verify_password(plaintext: &str, hash: &str) -> bool {
-    let candidate = hash_password(plaintext);
-    // Simple comparison — the hash values are hex strings, and the
-    // candidate is produced locally. For a local dashboard, timing
-    // attacks on the password are not a practical concern.
-    candidate == hash
-}
-async fn get_password_hash(pool: &SqlitePool) -> Option<String> {
+/// Read the stored password hash. `None` means no password is set.
+pub async fn get_password_hash(pool: &SqlitePool) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>("SELECT password_hash FROM dashboard_auth WHERE id = 1")
         .fetch_one(pool)
         .await
         .ok()
         .flatten()
-}
-
-pub async fn verify_configured_dashboard_password(
-    pool: &SqlitePool,
-    headers: &HeaderMap,
-    query: Option<&str>,
-) -> bool {
-    let Some(stored_hash) = get_password_hash(pool).await else {
-        return false;
-    };
-    let candidate = extract_bearer_token(headers)
-        .or_else(|| extract_header_token(headers, AUTH_TOKEN_HEADER))
-        .or_else(|| extract_cookie_token(headers, PASSWORD_COOKIE_NAME))
-        .or_else(|| extract_query_token(query, AUTH_TOKEN_QUERY_PARAM));
-    matches!(candidate, Some(token) if verify_password(&token, &stored_hash))
 }
 
 // ---------------------------------------------------------------------------
@@ -106,9 +76,9 @@ pub async fn require_auth_middleware(
     let path = request.uri().path().to_string();
     let method = request.method().to_string();
 
-    // Always exempt loopback.
+    // Exempt direct loopback requests (not ones relayed by a local proxy).
     if let Some(ConnectInfo(peer)) = &peer_opt {
-        if peer.ip().is_loopback() {
+        if is_trusted_loopback(peer.ip(), request.headers()) {
             return next.run(request).await;
         }
     }
@@ -122,31 +92,46 @@ pub async fn require_auth_middleware(
 
     let headers = request.headers();
 
-    // Try each channel: Bearer, custom header, cookie, query.
-    let candidate = extract_bearer_token(headers)
-        .or_else(|| extract_header_token(headers, AUTH_TOKEN_HEADER))
-        .or_else(|| extract_cookie_token(headers, PASSWORD_COOKIE_NAME))
-        .or_else(|| extract_query_token(request.uri().query(), AUTH_TOKEN_QUERY_PARAM));
-
-    match candidate {
-        Some(token) if verify_password(&token, &stored_hash) => {
-            // Set the password cookie on success so the browser can use
-            // it for subsequent requests without re-sending the header.
-            let mut resp = next.run(request).await;
-            set_password_cookie(&mut resp, &token);
-            resp
-        }
-        _ => {
-            // Log the rejection.
-            tracing::warn!(
-                path = %path,
-                method = %method,
-                peer = ?peer_opt.map(|ci| ci.0.to_string()),
-                "require_auth: rejected (password mismatch or missing)"
-            );
-            unauthenticated()
-        }
+    // Browser path: the signed login cookie. Cheap, no password hashing.
+    if extract_cookie_token(headers, LOGIN_COOKIE_NAME)
+        .is_some_and(|cookie| password::login_cookie_valid(&cookie, &stored_hash))
+    {
+        return next.run(request).await;
     }
+
+    // API path: the password in a header. Try every header that is present,
+    // because `x-xvision-token` may carry the outer gate's token instead.
+    let candidates: Vec<String> = [
+        extract_bearer_token(headers),
+        extract_header_token(headers, AUTH_TOKEN_HEADER),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !candidates.is_empty() {
+        let ip = peer_opt.as_ref().map(|ci| ci.0.ip());
+        if THROTTLE.blocked(ip) {
+            return too_many_attempts();
+        }
+        for candidate in &candidates {
+            if password::verify_and_upgrade(&pool, candidate, &stored_hash)
+                .await
+                .is_some()
+            {
+                THROTTLE.record_success(ip);
+                return next.run(request).await;
+            }
+        }
+        THROTTLE.record_failure(ip);
+    }
+
+    tracing::warn!(
+        path = %path,
+        method = %method,
+        peer = ?peer_opt.map(|ci| ci.0.to_string()),
+        "require_auth: rejected (password mismatch or missing)"
+    );
+    unauthenticated()
 }
 
 // ---------------------------------------------------------------------------
@@ -173,29 +158,16 @@ fn extract_cookie_token(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn extract_query_token(query: Option<&str>, param: &str) -> Option<String> {
-    let query = query?;
-    for part in query.split('&') {
-        let kv = part.trim();
-        if let Some(value) = kv.strip_prefix(&format!("{param}=")) {
-            let decoded = urlencoding::decode(value).ok()?;
-            return Some(decoded.into_owned());
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn set_password_cookie(response: &mut Response, token: &str) {
-    let encoded = urlencoding::encode(token);
-    let cookie_value =
-        format!("{PASSWORD_COOKIE_NAME}={encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400");
-    if let Ok(value) = cookie_value.parse() {
-        response.headers_mut().insert(header::SET_COOKIE, value);
-    }
+pub(crate) fn too_many_attempts() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        axum::Json(serde_json::json!({"error": "too_many_attempts"})),
+    )
+        .into_response()
 }
 
 fn unauthenticated() -> Response {

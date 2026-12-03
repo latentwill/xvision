@@ -253,6 +253,71 @@ pub async fn load_gate_record(pool: &SqlitePool, bundle_hash: &str) -> Result<Op
     }))
 }
 
+/// Load recent gate records for any of the given candidate/lineage bundle hashes,
+/// ordered newest first. Used to surface structured cross-cycle feedback directly
+/// in the mutator prompt.
+pub async fn load_recent_gate_records_for_hashes(
+    pool: &SqlitePool,
+    hashes: &[crate::autooptimizer::content_hash::ContentHash],
+    limit: usize,
+) -> Result<Vec<GateRecordRow>> {
+    if hashes.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat("?")
+        .take(hashes.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT bundle_hash, parent_day_score, child_day_score, \
+         parent_holdout_score, child_holdout_score, \
+         gate_epsilon, holdout_epsilon, delta_day, delta_holdout, drawdown_ratio, \
+         verdict, reason, rationale, \
+         edge_over_random, parent_edge, edge_delta, \
+         parent_n_trades, child_n_trades, min_trade_retention_ratio, \
+         parent_realized_return_ratio, child_realized_return_ratio, gate_min_realized_return_ratio, created_at \
+         FROM autooptimizer_gate_records \
+         WHERE bundle_hash IN ({placeholders}) \
+         ORDER BY created_at DESC LIMIT ?"
+    );
+    let mut query = sqlx::query(&sql);
+    for h in hashes {
+        query = query.bind(h.to_hex());
+    }
+    query = query.bind(limit as i64);
+    let rows = query.fetch_all(pool).await?;
+    use sqlx::Row;
+    rows.into_iter()
+        .map(|row| {
+            Ok(GateRecordRow {
+                bundle_hash: row.try_get("bundle_hash")?,
+                parent_day_score: row.try_get("parent_day_score")?,
+                child_day_score: row.try_get("child_day_score")?,
+                parent_holdout_score: row.try_get("parent_holdout_score")?,
+                child_holdout_score: row.try_get("child_holdout_score")?,
+                gate_epsilon: row.try_get("gate_epsilon")?,
+                holdout_epsilon: row.try_get("holdout_epsilon")?,
+                delta_day: row.try_get("delta_day")?,
+                delta_holdout: row.try_get("delta_holdout")?,
+                drawdown_ratio: row.try_get("drawdown_ratio")?,
+                verdict: row.try_get("verdict")?,
+                reason: row.try_get("reason")?,
+                rationale: row.try_get("rationale")?,
+                edge_over_random: row.try_get("edge_over_random")?,
+                parent_edge: row.try_get("parent_edge")?,
+                edge_delta: row.try_get("edge_delta")?,
+                parent_n_trades: row.try_get("parent_n_trades").ok(),
+                child_n_trades: row.try_get("child_n_trades").ok(),
+                min_trade_retention_ratio: row.try_get("min_trade_retention_ratio").ok(),
+                parent_realized_return_ratio: row.try_get("parent_realized_return_ratio").ok(),
+                child_realized_return_ratio: row.try_get("child_realized_return_ratio").ok(),
+                gate_min_realized_return_ratio: row.try_get("gate_min_realized_return_ratio").ok(),
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Schema helper (used by tests that don't go through ApiContext::open)
 // ---------------------------------------------------------------------------

@@ -78,6 +78,10 @@ async fn pool_with_migration() -> SqlitePool {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query(include_str!("../migrations/071_decisions_delayed.sql"))
+        .execute(&pool)
+        .await
+        .unwrap();
     pool
 }
 
@@ -396,4 +400,60 @@ async fn paper_pnl_realized_long_then_close() {
             i + 2
         );
     }
+}
+
+#[tokio::test]
+async fn terminal_open_position_pnl_is_not_double_counted_in_total_return() {
+    let long_resp = || LlmResponse {
+        content: vec![ContentBlock::Text {
+            text: r#"{"action":"long_open","conviction":0.8,"justification":"open and hold to end"}"#.into(),
+        }],
+        stop_reason: StopReason::EndTurn,
+        input_tokens: 1,
+        output_tokens: 1,
+    };
+    let hold_resp = || LlmResponse {
+        content: vec![ContentBlock::Text {
+            text: r#"{"action":"hold","conviction":0.0,"justification":"keep open"}"#.into(),
+        }],
+        stop_reason: StopReason::EndTurn,
+        input_tokens: 1,
+        output_tokens: 1,
+    };
+
+    let responses = vec![long_resp(), hold_resp(), hold_resp(), hold_resp()];
+    let pool = pool_with_migration().await;
+    let store = RunStore::new(pool);
+    let initial_balance = 100_000.0_f64;
+    let strategy = minimal_strategy();
+    let scenario = short_scenario();
+    let bars = pnl_bars(&scenario);
+    let executor = Executor::backtest(bars);
+    let mut run = Run::new_queued("f01-test-hash".into(), scenario.id.clone(), RunMode::Backtest);
+    store.create(&run).await.unwrap();
+    let dispatch: Arc<dyn LlmDispatch> = Arc::new(MockDispatch::sequence(responses));
+    let tools = Arc::new(ToolRegistry::empty());
+
+    executor
+        .run(&mut run, &strategy, &scenario, &[], dispatch, tools, &store)
+        .await
+        .expect("terminal open run must complete");
+
+    let metrics = run.metrics.expect("metrics populated");
+    let decisions = store.read_decisions(&run.id).await.unwrap();
+    let open_fill_price = decisions[0].fill_price.expect("bar 0 fill price");
+    let open_size = decisions[0].fill_size.expect("bar 0 fill size");
+    let expected_pnl = open_size * (50_300.0 - open_fill_price);
+    let expected_return_pct = (expected_pnl / initial_balance) * 100.0;
+
+    assert!(
+        (metrics.total_return_pct - expected_return_pct).abs() < 1e-6,
+        "terminal open PnL must be single-counted: expected {expected_return_pct}%, got {}%",
+        metrics.total_return_pct
+    );
+    assert!(
+        (metrics.realized_pnl_pct - expected_return_pct).abs() < 1e-6,
+        "realized_pnl_pct after terminal close should match single-counted return: expected {expected_return_pct}%, got {}%",
+        metrics.realized_pnl_pct
+    );
 }

@@ -46,7 +46,7 @@ pub fn validate(filter: &Filter) -> Result<(), ValidationError> {
 
     validate_fire_metadata(filter)?;
 
-    // Per-condition rules: 1, 2, 3, 4, 5, 6.
+            // Per-condition rules: 1, 2, 3, 4, 5, 6, + HTF >= filter timeframe.
     // Iterate per item (Leaf or Group) so nested groups get correct JSON
     // pointer paths and empty inner groups are caught.
     let variant = filter.conditions.variant_name();
@@ -54,7 +54,7 @@ pub fn validate(filter: &Filter) -> Result<(), ValidationError> {
         match item {
             ConditionItem::Leaf(cond) => {
                 let path = format!("/conditions/{}/{}", variant, outer_idx);
-                validate_condition(cond, &path)?;
+                validate_condition(cond, &path, &filter.timeframe)?;
             }
             ConditionItem::Group(group) => {
                 let group_path = format!("/conditions/{}/{}/{}", variant, outer_idx, group.variant_name());
@@ -70,7 +70,7 @@ pub fn validate(filter: &Filter) -> Result<(), ValidationError> {
                 }
                 for (inner_idx, cond) in group.conditions().iter().enumerate() {
                     let path = format!("{}/{}", group_path, inner_idx);
-                    validate_condition(cond, &path)?;
+                    validate_condition(cond, &path, &filter.timeframe)?;
                 }
             }
         }
@@ -99,7 +99,7 @@ fn validate_fire_metadata(filter: &Filter) -> Result<(), ValidationError> {
         });
     }
     for (idx, indicator) in fire.context.iter().enumerate() {
-        validate_indicator_ref(indicator, &format!("/fire/context/{}", idx))?;
+        validate_indicator_ref(indicator, &format!("/fire/context/{}", idx), Some(&filter.timeframe))?;
     }
     Ok(())
 }
@@ -148,11 +148,15 @@ fn validate_condition_tree_non_empty(tree: &ConditionTree) -> Result<(), Validat
     Ok(())
 }
 
-fn validate_condition(cond: &Condition, base: &str) -> Result<(), ValidationError> {
+fn validate_condition(
+    cond: &Condition,
+    base: &str,
+    filter_timeframe: &crate::types::Timeframe,
+) -> Result<(), ValidationError> {
     // Rule 1 + 6: indicators inside operands must be in catalog and
     // not reference future bars.
-    validate_operand_indicators(&cond.lhs, &format!("{}/lhs", base))?;
-    validate_operand_indicators(&cond.rhs, &format!("{}/rhs", base))?;
+    validate_operand_indicators(&cond.lhs, &format!("{}/lhs", base), filter_timeframe)?;
+    validate_operand_indicators(&cond.rhs, &format!("{}/rhs", base), filter_timeframe)?;
 
     // Rule 2: unknown operator. The closed `Operator` enum means a
     // value can only be one of the 8 cataloged variants; we still
@@ -179,14 +183,71 @@ fn validate_condition(cond: &Condition, base: &str) -> Result<(), ValidationErro
     Ok(())
 }
 
-fn validate_operand_indicators(operand: &Operand, path: &str) -> Result<(), ValidationError> {
+fn validate_operand_indicators(
+    operand: &Operand,
+    path: &str,
+    filter_timeframe: &crate::types::Timeframe,
+) -> Result<(), ValidationError> {
     if let Operand::Indicator(ind) = operand {
-        validate_indicator_ref(ind, path)?;
+        validate_indicator_ref(ind, path, Some(filter_timeframe))?;
     }
     Ok(())
 }
 
-fn validate_indicator_ref(ind: &IndicatorRef, path: &str) -> Result<(), ValidationError> {
+fn timeframe_minutes(tf: &str) -> Option<u32> {
+    let lower = tf.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "h4" => return Some(240),
+        "h8" => return Some(480),
+        "d1" | "1day" => return Some(1_440),
+        "w1" | "1week" => return Some(10_080),
+        "1min" => return Some(1),
+        "1hour" => return Some(60),
+        _ => {}
+    }
+    if let Some(m) = lower.strip_suffix("min").or_else(|| lower.strip_suffix('m')) {
+        return m.parse::<u32>().ok().filter(|&n| n > 0);
+    }
+    if let Some(h) = lower.strip_suffix('h') {
+        return h.parse::<u32>().ok().and_then(|n| n.checked_mul(60)).filter(|&n| n > 0);
+    }
+    if let Some(d) = lower.strip_suffix('d') {
+        return d.parse::<u32>().ok().and_then(|n| n.checked_mul(1_440)).filter(|&n| n > 0);
+    }
+    if let Some(w) = lower.strip_suffix('w') {
+        return w.parse::<u32>().ok().and_then(|n| n.checked_mul(10_080)).filter(|&n| n > 0);
+    }
+    None
+}
+
+fn validate_indicator_ref(
+    ind: &IndicatorRef,
+    path: &str,
+    filter_timeframe: Option<&crate::types::Timeframe>,
+) -> Result<(), ValidationError> {
+    if let Some(ind_tf) = &ind.timeframe {
+        let Some(ind_mins) = timeframe_minutes(ind_tf.as_str()) else {
+            return Err(ValidationError::UnknownIndicator {
+                path: path.to_string(),
+                detail: format!("indicator '{}' has unsupported timeframe '{}'", ind.to_dsl(), ind_tf),
+            });
+        };
+        if let Some(base_tf) = filter_timeframe {
+            if let Some(base_mins) = timeframe_minutes(base_tf.as_str()) {
+                if ind_mins < base_mins {
+                    return Err(ValidationError::UnknownIndicator {
+                        path: path.to_string(),
+                        detail: format!(
+                            "indicator '{}' timeframe '{}' must be >= filter timeframe '{}'",
+                            ind.to_dsl(),
+                            ind_tf,
+                            base_tf
+                        ),
+                    });
+                }
+            }
+        }
+    }
     // Rule 6: future-bar leak. `bar_offset > 0` references a future
     // bar. The DSL parser already rejects `+N` syntax; this catches
     // in-memory constructions used by v1.5 plugins or hand-built

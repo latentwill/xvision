@@ -82,10 +82,14 @@ Filters serialize back to the canonical tokens above. The parser also
 accepts common inbound aliases (`gt`, `above`, `lt`, `below`, `gte`,
 `lte`, `eq`, `equals`, `crosses_over`, `crosses_under`) so chat rail
 repairs can normalize user/model phrasing without another failed tool
-call. `crosses_above` and `crosses_below` never accept numeric
-right-hand sides. For a numeric threshold crossing, compare against a
-bounded oscillator with `>` or `<` and use `cooldown_bars` to limit
-repeats.
+call.
+
+A numeric right-hand side on `crosses_above` / `crosses_below` is accepted
+by the parser, the validator, and the runtime — the constant is simply
+compared on both the previous and the current bar, so
+`rsi_14 crosses_above 50` means "RSI was at or below 50 last bar and is
+above 50 now". Pair it with `cooldown_bars` to stop a choppy oscillator
+from re-tripping on every oscillation around the level.
 
 Parameterized operator tokens encode the parameter directly. For
 example, `above_for_3` means the lhs must be above the rhs on the current
@@ -111,6 +115,8 @@ Moving averages and trend:
 - `sma_<period>` - 2 to 500
 - `ema_<period>` - 2 to 500
 - `wma_<period>` - 2 to 500
+- `hma_<period>` - 2 to 500, Hull Moving Average (low-lag)
+- `vwma_<period>` - 2 to 500, volume-weighted moving average
 - `adx_<period>` - 2 to 200, numeric thresholds must be 0 to 100
 - `di_plus_<period>` - 2 to 200, numeric thresholds must be 0 to 100
 - `di_minus_<period>` - 2 to 200, numeric thresholds must be 0 to 100
@@ -122,6 +128,16 @@ Moving averages and trend:
 - `opening_range_high_<minutes>` - 2 to 200, current session opening-range high after the window locks
 - `opening_range_low_<minutes>` - 2 to 200, current session opening-range low after the window locks
 - `opening_range_mid_<minutes>` - 2 to 200, midpoint of opening-range high/low after the window locks
+
+Composite ATR bands and swing structure (three-part tokens):
+
+- `supertrend_<atr_period>_<mult_times_10>` - SuperTrend trailing band level.
+  `atr_period` 2 to 200, `mult_times_10` 1 to 200 (so `supertrend_10_30` is
+  ATR(10) with a 3.0 multiplier). Emits the active band level only — compare
+  `close` against it with `crosses_above` / `crosses_below` to derive direction.
+- `pivot_high_<left>_<right>` - last confirmed swing-high price, both
+  parameters 1 to 100 (`pivot_high_5_5` = 5 bars of confirmation each side)
+- `pivot_low_<left>_<right>` - last confirmed swing-low price, same bounds
 
 Ichimoku:
 
@@ -195,6 +211,22 @@ Session and reference levels:
 - `gap_pct` - current session open versus previous day close, percent
 - `gap_up` - 1 when `gap_pct > 0`, else 0
 - `gap_down` - 1 when `gap_pct < 0`, else 0
+
+Perps market state:
+
+- `funding_rate`
+- `open_interest`
+- `mark_price`
+- `mark_index_basis`
+- `long_short_ratio`
+
+> **Trap — do not build filters on these five.** They parse and validate
+> cleanly, but the indicator engine reads them from per-bar fields
+> (`bar.funding_rate` and friends) that no OHLCV feed populates. The perp
+> feed writes a separate `panel.funding_rate_8h` instead. In a backtest
+> they resolve to `None`, every condition containing them evaluates false,
+> and the filter silently never fires — a 0-trade degenerate strategy that
+> also trips the optimizer's minimum-trade gate. Treat them as reserved.
 
 ## Examples
 

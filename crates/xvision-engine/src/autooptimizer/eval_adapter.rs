@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use xvision_core::market::Ohlcv;
 use xvision_core::trading::AssetSymbol;
 
-use crate::agent::dispatch_capability::ClineDispatchCtx;
+use crate::agent::dispatch_capability::NativeDispatchCtx;
 use crate::agent::llm::LlmDispatch;
 use crate::agents::AgentStore;
 use crate::api::ApiContext;
@@ -255,12 +255,9 @@ pub struct CachedBacktestPaperTester {
     /// cycle's progress callback (see `cycle.rs`). `None` keeps the legacy
     /// silent behavior for callers that don't want progress.
     progress_bus: Option<Arc<crate::eval::progress::ProgressBus>>,
-    /// Phase 1 parity: the shared Cline runtime + sidecar ctx for the trader,
-    /// so the optimizer evaluates the SAME path as live. `None` (or
-    /// `LlmDispatch`) keeps the legacy raw-dispatch trader. Cloned into each
-    /// executor build (the client is an Arc, so one sidecar serves all runs).
+    /// Run-scoped trader runtime shared with the eval executor.
     agent_runtime: AgentRuntime,
-    cline_ctx: Option<ClineDispatchCtx>,
+    native_ctx: Option<NativeDispatchCtx>,
 }
 
 impl CachedBacktestPaperTester {
@@ -283,17 +280,18 @@ impl CachedBacktestPaperTester {
             tools,
             progress_bus: None,
             agent_runtime: AgentRuntime::default(),
-            cline_ctx: None,
+            native_ctx: None,
         }
     }
 
-    /// Phase 1: attach the shared Cline runtime + sidecar ctx (spawned once by
-    /// the optimizer via `spawn_optimizer_cline_ctx`). Agentic paper-test
-    /// trader decisions route through `execute_slot_cline`; deterministic
-    /// mechanistic strategies bypass this runtime in the executor builder.
-    pub fn with_cline_runtime(mut self, runtime: AgentRuntime, cline_ctx: Option<ClineDispatchCtx>) -> Self {
+    /// Use the same native trader runtime as evaluation.
+    pub fn with_native_runtime(
+        mut self,
+        runtime: AgentRuntime,
+        native_ctx: Option<NativeDispatchCtx>,
+    ) -> Self {
         self.agent_runtime = runtime;
-        self.cline_ctx = cline_ctx;
+        self.native_ctx = native_ctx;
         self
     }
 
@@ -353,6 +351,11 @@ impl CachedBacktestPaperTester {
                 })?;
         }
         ensure_scenario_persisted(&self.ctx, scenario).await?;
+        let native_ctx = if dispatch_override.is_some() {
+            None
+        } else {
+            self.native_ctx.clone()
+        };
         let executor = build_cached_backtest_executor(
             &self.ctx,
             strategy,
@@ -360,7 +363,7 @@ impl CachedBacktestPaperTester {
             canary,
             self.progress_bus.as_deref(),
             self.agent_runtime,
-            self.cline_ctx.clone(),
+            native_ctx,
         )
         .await?;
         let store = RunStore::new(self.ctx.db.clone());
@@ -652,7 +655,7 @@ async fn build_market_data_context(
                 granularity,
                 scenario.time_window.start,
                 scenario.time_window.end,
-                "alpaca-historical-v1",
+                scenario.data_source.historical_tag(),
             );
             let bars = bars::load_bars(
                 ctx,
@@ -662,7 +665,7 @@ async fn build_market_data_context(
                     granularity,
                     start: scenario.time_window.start,
                     end: scenario.time_window.end,
-                    data_source_tag: "alpaca-historical-v1".into(),
+                    data_source_tag: scenario.data_source.historical_tag().into(),
                 },
             )
             .await
@@ -686,7 +689,7 @@ async fn build_cached_backtest_executor(
     canary: Option<&str>,
     progress_bus: Option<&crate::eval::progress::ProgressBus>,
     agent_runtime: AgentRuntime,
-    cline_ctx: Option<ClineDispatchCtx>,
+    native_ctx: Option<NativeDispatchCtx>,
 ) -> Result<Executor> {
     let active = active_assets(&strategy.manifest.asset_universe, None)?;
     let first_asset = *active.first().context("strategy asset_universe resolved empty")?;
@@ -719,9 +722,9 @@ async fn build_cached_backtest_executor(
     .with_market_data(market_data)
     .with_warmup(warmup_by_asset)
     .with_event_bus(ctx.event_bus.clone());
-    // Parity (2026-06-13): trader runs on Cline, which does NOT do execute_slot-layer per-decision
-    // memory recall/write (matching live). No with_memory_recorder here — adding it back would
-    // re-invert the optimizer vs production.
+    if let Some(recorder) = &ctx.memory_recorder {
+        executor = executor.with_memory_recorder(recorder.clone());
+    }
     // F9: tag honesty-check (canary) runs so the executor relabels the
     // by-design broker-rule rejections as expected honesty-check noise.
     if let Some(variant) = canary {
@@ -733,12 +736,8 @@ async fn build_cached_backtest_executor(
     if let Some(bus) = progress_bus {
         executor = executor.with_progress_tx(bus.sender());
     }
-    // Agentic strategies route trader decisions through the shared Cline
-    // runtime. Mechanistic strategies never enter the pipeline's LLM branch,
-    // so leave the executor on its direct deterministic path and do not
-    // require a sidecar for this evaluation.
     if !strategy.is_mechanistic() {
-        executor = executor.with_cline_runtime(agent_runtime, cline_ctx);
+        executor = executor.with_native_runtime(agent_runtime, native_ctx);
     }
 
     Ok(executor)
@@ -756,7 +755,7 @@ async fn load_ohlcv_for_scenario(
         granularity,
         scenario.time_window.start,
         scenario.time_window.end,
-        "alpaca-historical-v1",
+        scenario.data_source.historical_tag(),
     );
     let bars = bars::load_bars(
         ctx,
@@ -766,7 +765,7 @@ async fn load_ohlcv_for_scenario(
             granularity,
             start: scenario.time_window.start,
             end: scenario.time_window.end,
-            data_source_tag: "alpaca-historical-v1".into(),
+            data_source_tag: scenario.data_source.historical_tag().into(),
         },
     )
     .await
@@ -788,6 +787,7 @@ async fn load_warmup_for_scenario(
         granularity,
         scenario.time_window.start,
         scenario.warmup_bars,
+        scenario.data_source.warmup_tag(),
     )
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))

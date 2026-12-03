@@ -1,14 +1,14 @@
 //! V2D dispatcher wiring — integration tests for memory recall/write.
 
-use std::path::PathBuf;
+#[path = "support/native_fixture.rs"]
+mod native_fixture;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::TimeZone;
-use tempfile::TempDir;
-use xvision_agent_client::AgentClient;
 use xvision_core::config::{AgentRuntime, ProviderEntry, ProviderKind};
-use xvision_engine::agent::dispatch_capability::ClineDispatchCtx;
+use xvision_engine::agent::dispatch_capability::NativeDispatchCtx;
 use xvision_engine::agent::execute::{execute_slot, SlotInput};
 use xvision_engine::agent::llm::{
     ContentBlock, LlmDispatch, LlmRequest, LlmResponse, MockDispatch, StopReason,
@@ -22,12 +22,6 @@ use xvision_engine::strategies::slot::LLMSlot;
 use xvision_engine::strategies::{PipelineDef, Strategy};
 use xvision_engine::tools::ToolRegistry;
 use xvision_memory::store::MemoryStore;
-fn mock_agentd_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("mock_agentd.js")
-}
 
 fn anthropic_entry() -> ProviderEntry {
     ProviderEntry {
@@ -39,34 +33,21 @@ fn anthropic_entry() -> ProviderEntry {
     }
 }
 
-async fn spawn_mock_cline() -> (ClineDispatchCtx, TempDir) {
-    let dir = TempDir::new().expect("tempdir");
-    let sock = dir.path().join("agentd.sock");
-    std::fs::write(
-        dir.path().join("agentd.sock.cfg"),
-        serde_json::to_vec(&serde_json::json!({
-            "decisionJsonByRole": {
-                "trader": r#"{"action":"long_open","conviction":0.6,"justification":"PIPELINE_THREADED_DECISION"}"#,
-            },
-        }))
-        .unwrap(),
-    )
-    .expect("write mock agentd cfg");
-    let client = AgentClient::spawn(&mock_agentd_bin(), &sock)
-        .await
-        .expect("spawn mock sidecar");
-    (
-        ClineDispatchCtx {
-            client: Arc::new(client),
-            provider_entry: anthropic_entry(),
-            api_key: Some("test-key".into()),
-            recording_slot_role: None,
-            tool_asset_guard: None,
-            as_of_guard: None,
-            run_mode: xvision_engine::eval::run::RunMode::Backtest,
-        },
-        dir,
-    )
+fn native_fixture_ctx() -> NativeDispatchCtx {
+    let ctx = NativeDispatchCtx {
+        stream_dispatch: Some(native_fixture::stream(
+            serde_json::json!(
+                r#"{"action":"long_open","conviction":0.6,"justification":"PIPELINE_THREADED_DECISION"}"#
+            ),
+            None,
+        )),
+        ..NativeDispatchCtx::new(
+            anthropic_entry(),
+            None,
+            xvision_engine::eval::run::RunMode::Backtest,
+        )
+    };
+    ctx
 }
 
 use xvision_memory::types::{MemoryItem, MemoryMode, Tier};
@@ -887,7 +868,7 @@ async fn pipeline_threads_memory_recorder_to_execute_slot() {
         r#"{"action":"long_open","conviction":0.6,"justification":"PIPELINE_THREADED_DECISION"}"#,
     ));
     let tools = Arc::new(ToolRegistry::default_with_builtins());
-    let (cline, _agentd_dir) = spawn_mock_cline().await;
+    let cline = native_fixture_ctx();
 
     let outs = run_pipeline(PipelineInputs {
         strategy: &strategy,
@@ -910,8 +891,8 @@ async fn pipeline_threads_memory_recorder_to_execute_slot() {
         filter_ctx: None,
         trace_attrs: None,
         recorder: None,
-        runtime: AgentRuntime::Cline,
-        cline: Some(cline),
+        runtime: AgentRuntime::Native,
+        native: Some(cline),
         model_call_span_id: None,
     })
     .await

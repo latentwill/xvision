@@ -12,7 +12,8 @@
 //! ## What this layer does
 //!
 //! - **Loopback** binds (`127.0.0.1`, `::1`) pass through unchanged. Local
-//!   dev stays frictionless.
+//!   dev stays frictionless. `host_guard` runs in front of this layer and
+//!   blocks DNS rebinding and cross-origin writes.
 //! - **Non-loopback** binds require a shared secret configured via the
 //!   `XVN_DASHBOARD_TOKEN` env var. Requests must present the secret via
 //!   `Authorization: Bearer <token>`, the dedicated `X-Xvision-Token`
@@ -42,6 +43,8 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+
+use super::host_guard::is_trusted_loopback;
 
 /// Env var that supplies the shared secret on non-loopback binds.
 pub const AUTH_TOKEN_ENV: &str = "XVN_DASHBOARD_TOKEN";
@@ -113,12 +116,13 @@ impl AuthState {
     /// Authenticate a request. `client_ip` is the socket peer address;
     /// requests from loopback are exempt even when the server is bound
     /// to a public interface (this preserves localhost dev access via
-    /// SSH tunnel etc).
+    /// SSH tunnel etc), unless they carry a proxy forwarding header: then
+    /// the real client is somewhere else and must present the token.
     fn authenticate(&self, client_ip: IpAddr, headers: &HeaderMap, query: Option<&str>) -> AuthDecision {
         let Some(expected) = self.inner.required_token.as_deref() else {
             return AuthDecision::Allow;
         };
-        if client_ip.is_loopback() {
+        if is_trusted_loopback(client_ip, headers) {
             return AuthDecision::Allow;
         }
 
@@ -424,6 +428,22 @@ mod tests {
         assert_eq!(
             state.authenticate(ip("::1"), &HeaderMap::new(), None),
             AuthDecision::Allow,
+        );
+    }
+
+    #[test]
+    fn proxied_loopback_requests_need_the_token() {
+        let state = AuthState::with_required_token("s3cr3t".into());
+        let forwarded = headers_with("x-forwarded-for", "203.0.113.5");
+        assert_eq!(
+            state.authenticate(ip("127.0.0.1"), &forwarded, None),
+            AuthDecision::Reject,
+        );
+        let mut with_token = forwarded.clone();
+        with_token.insert(AUTH_TOKEN_HEADER, HeaderValue::from_static("s3cr3t"));
+        assert_eq!(
+            state.authenticate(ip("127.0.0.1"), &with_token, None),
+            AuthDecision::AllowAndPersistCookie,
         );
     }
 

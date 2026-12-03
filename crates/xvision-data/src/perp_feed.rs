@@ -1,5 +1,5 @@
 //! Public perpetual-futures data feed (funding rate, open interest, mark
-//! price) sourced from Hyperliquid's **public, no-auth** info endpoint.
+//! price) sourced from public Hyperliquid and Aster endpoints.
 //!
 //! This is live-only: it populates [`OnchainPanel`] (funding + OI) for the
 //! agent briefing and supplies the mark price the engine threads onto the
@@ -78,9 +78,91 @@ pub async fn fetch_perp_snapshot(client: &reqwest::Client, symbol: &str) -> Opti
     parse_perp_snapshot(&ctx.to_string())
 }
 
+/// Aster reports open interest in base contracts. Multiply by the mark price
+/// to return USD notional, the unit expected by [`OnchainPanel`].
+pub fn parse_aster_perp_snapshot(premium_index_body: &str, open_interest_body: &str) -> Option<PerpSnapshot> {
+    use crate::aster_bars::aster_number;
+    let premium: serde_json::Value = serde_json::from_str(premium_index_body).ok()?;
+    let interest: serde_json::Value = serde_json::from_str(open_interest_body).ok()?;
+    let mark_price = aster_number(premium.get("markPrice")?)?;
+    let funding_rate = aster_number(premium.get("lastFundingRate")?)?;
+    let open_interest = aster_number(interest.get("openInterest")?)? * mark_price;
+    open_interest.is_finite().then_some(PerpSnapshot {
+        funding_rate,
+        open_interest,
+        mark_price,
+    })
+}
+
+/// Read both sides of an Aster snapshot; never publish a partial reading.
+pub async fn fetch_aster_perp_snapshot(
+    client: &reqwest::Client,
+    base_url: &str,
+    symbol: &str,
+) -> Option<PerpSnapshot> {
+    let symbol = crate::aster_bars::aster_symbol_for(symbol).ok()?;
+    let base = base_url.trim_end_matches('/');
+    let get = |endpoint: &'static str| {
+        let request = client
+            .get(format!("{base}/fapi/v1/{endpoint}"))
+            .query(&[("symbol", &symbol)]);
+        async move { request.send().await?.error_for_status()?.text().await }
+    };
+    let (premium, interest) = tokio::try_join!(get("premiumIndex"), get("openInterest")).ok()?;
+    parse_aster_perp_snapshot(&premium, &interest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PREMIUM: &str = r#"{"lastFundingRate":"-0.0001","markPrice":"40000.5"}"#;
+    const INTEREST: &str = r#"{"openInterest":"2.5"}"#;
+
+    #[test]
+    fn aster_converts_contracts_to_usd_and_rejects_invalid_readings() {
+        let snap = parse_aster_perp_snapshot(PREMIUM, INTEREST).unwrap();
+        assert_eq!(snap.funding_rate, -0.0001);
+        assert_eq!(snap.mark_price, 40000.5);
+        assert_eq!(snap.open_interest, 100001.25);
+        for (premium, interest) in [
+            ("{}", INTEREST),
+            (PREMIUM, "invalid"),
+            (PREMIUM, r#"{"openInterest":"NaN"}"#),
+        ] {
+            assert_eq!(parse_aster_perp_snapshot(premium, interest), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn aster_requests_both_readings_for_the_normalized_symbol() {
+        let mut server = mockito::Server::new_async().await;
+        let client = reqwest::Client::new();
+        for status in [200, 503] {
+            let premium = server
+                .mock("GET", "/fapi/v1/premiumIndex?symbol=SOLUSDC")
+                .with_body(PREMIUM)
+                .create_async()
+                .await;
+            let interest = server
+                .mock("GET", "/fapi/v1/openInterest?symbol=SOLUSDC")
+                .with_status(status)
+                .with_body(INTEREST)
+                .create_async()
+                .await;
+            let snap = fetch_aster_perp_snapshot(&client, &server.url(), "sol/usdc").await;
+            let expected = if status == 200 {
+                parse_aster_perp_snapshot(PREMIUM, INTEREST)
+            } else {
+                None
+            };
+            assert_eq!(snap, expected);
+            premium.assert_async().await;
+            interest.assert_async().await;
+            premium.remove_async().await;
+            interest.remove_async().await;
+        }
+    }
 
     #[test]
     fn parses_hyperliquid_funding_oi_mark() {

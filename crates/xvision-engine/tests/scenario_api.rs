@@ -96,6 +96,28 @@ async fn create_succeeds_with_valid_request() {
 }
 
 #[tokio::test]
+async fn aster_scenario_accepts_perp_native_chart_assets() {
+    use xvision_engine::api::chart::build_scenario_payload_with_granularity;
+    let ctx = test_ctx().await;
+    let mut req = valid_request();
+    let spot = create(&ctx, req.clone()).await.unwrap();
+    req.display_name = "Aster perps".into();
+    req.data_source = DataSource::AsterHistorical;
+    req.venue.venue = Venue::Aster;
+    req.venue.fees = Venue::Aster.default_fees();
+    let perps = create(&ctx, req).await.unwrap();
+    assert_ne!(perps.bar_cache_policy.cache_key, spot.bar_cache_policy.cache_key);
+    for symbol in ["ASTER/USD", "BNB/USD", "HYPE/USD", "SUI/USD"] {
+        let chart = build_scenario_payload_with_granularity(&ctx, &perps.id, None, Some(symbol))
+            .await
+            .unwrap();
+        assert_eq!(chart.preview_asset, symbol.trim_end_matches("/USD"));
+    }
+    let spot_preview = build_scenario_payload_with_granularity(&ctx, &spot.id, None, Some("ASTER/USD")).await;
+    assert!(matches!(spot_preview, Err(ApiError::Validation(_))));
+}
+
+#[tokio::test]
 async fn create_keeps_scenarios_asset_free() {
     let ctx = test_ctx().await;
 

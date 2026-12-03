@@ -20,7 +20,7 @@ use chrono::Utc;
 use sqlx::SqlitePool;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use ulid::Ulid;
 
 use xvision_engine::autoresearch::experiment::parse_xvn_result;
@@ -48,6 +48,29 @@ pub async fn execute_training_run(
     run_config_path: PathBuf,
     wall_clock: Duration,
 ) {
+    execute_training_run_with_stop(
+        pool,
+        stdout_tx,
+        run_id,
+        worktree_root,
+        run_config_path,
+        wall_clock,
+        None,
+    )
+    .await;
+}
+
+/// Variant of [`execute_training_run`] that watches an operator stop signal
+/// and kills the active child subprocess promptly when triggered.
+pub async fn execute_training_run_with_stop(
+    pool: SqlitePool,
+    stdout_tx: broadcast::Sender<AutoresearchStdoutLine>,
+    run_id: String,
+    worktree_root: PathBuf,
+    run_config_path: PathBuf,
+    wall_clock: Duration,
+    mut stop_rx: Option<watch::Receiver<bool>>,
+) {
     // Emit a single line on the broadcast channel (ignores send errors — no
     // receivers is fine for test/offline scenarios).
     let emit = |line: String| {
@@ -63,7 +86,7 @@ pub async fn execute_training_run(
 
     emit("[autoresearch] preparing training data…".to_string());
 
-    let prep_ok = run_subprocess_streaming(
+    match run_subprocess_streaming(
         "uv",
         &[
             "run",
@@ -72,31 +95,42 @@ pub async fn execute_training_run(
         ],
         &nanochat_dir,
         &emit,
+        stop_rx.as_mut(),
     )
-    .await;
-
-    if !prep_ok {
-        emit("[autoresearch] failed: data preparation exited non-zero".to_string());
-        mark_run_failed(&pool, &run_id, None).await;
-        return;
+    .await
+    {
+        SubprocessOutcome::Ok => {}
+        SubprocessOutcome::Stopped => {
+            emit("[autoresearch] stopped by operator".to_string());
+            return;
+        }
+        SubprocessOutcome::Failed => {
+            emit("[autoresearch] failed: data preparation exited non-zero".to_string());
+            mark_run_failed(&pool, &run_id, None).await;
+            return;
+        }
     }
 
     // ── Step 2: train ────────────────────────────────────────────────────────
 
     emit("[autoresearch] training…".to_string());
 
-    let train_lines = run_subprocess_collecting(
+    let train_lines = match run_subprocess_collecting(
         "uv",
         &["run", "xvision_train.py", run_config_path.to_str().unwrap_or("")],
         &nanochat_dir,
         &emit,
         wall_clock,
+        stop_rx.as_mut(),
     )
-    .await;
-
-    let train_lines = match train_lines {
-        Some(lines) => lines,
-        None => {
+    .await
+    {
+        SubprocessCollectOutcome::Ok(lines) => lines,
+        SubprocessCollectOutcome::Stopped => {
+            emit("[autoresearch] stopped by operator".to_string());
+            return;
+        }
+        SubprocessCollectOutcome::Failed => {
             emit("[autoresearch] failed: training timed out or failed to spawn".to_string());
             mark_run_failed(&pool, &run_id, None).await;
             return;
@@ -160,7 +194,7 @@ pub async fn execute_training_run(
     let update_result = sqlx::query(
         "UPDATE autoresearch_runs
          SET status = 'completed', stopped_at = ?, experiments = experiments + 1, best_acc = ?
-         WHERE run_id = ?",
+         WHERE run_id = ? AND status = 'running'",
     )
     .bind(&stopped_at)
     .bind(val_acc)
@@ -180,15 +214,43 @@ pub async fn execute_training_run(
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
-/// Spawn a subprocess, stream each stdout line via `emit`, wait for exit.
-/// Returns `true` if the process exited with status 0, `false` otherwise
-/// (spawn error or non-zero exit).
+#[derive(Debug, PartialEq, Eq)]
+enum SubprocessOutcome {
+    Ok,
+    Failed,
+    Stopped,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SubprocessCollectOutcome {
+    Ok(Vec<String>),
+    Failed,
+    Stopped,
+}
+
+/// Resolves once `stop_rx` observes `true`. If `stop_rx` is `None` or its sender
+/// drops without signalling `true`, this stays pending rather than spuriously
+/// terminating the child process.
+async fn wait_for_stop(stop_rx: Option<&mut watch::Receiver<bool>>) {
+    match stop_rx {
+        Some(rx) => {
+            if rx.wait_for(|&stopped| stopped).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Spawn a subprocess, stream each stdout line via `emit`, and wait for exit
+/// unless `stop_rx` signals termination first.
 async fn run_subprocess_streaming(
     program: &str,
     args: &[&str],
     cwd: &PathBuf,
     emit: &impl Fn(String),
-) -> bool {
+    stop_rx: Option<&mut watch::Receiver<bool>>,
+) -> SubprocessOutcome {
     let child = Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -200,38 +262,43 @@ async fn run_subprocess_streaming(
         Ok(c) => c,
         Err(e) => {
             emit(format!("[autoresearch] spawn error: {e}"));
-            return false;
+            return SubprocessOutcome::Failed;
         }
     };
 
-    // Stream stdout lines.
-    if let Some(stdout) = child.stdout.take() {
-        let mut reader = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            emit(line);
+    let stdout = child.stdout.take();
+    tokio::select! {
+        biased;
+        _ = wait_for_stop(stop_rx) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            SubprocessOutcome::Stopped
         }
-    }
-
-    match child.wait().await {
-        Ok(status) => status.success(),
-        Err(_) => false,
+        outcome = async {
+            if let Some(stdout) = stdout {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    emit(line);
+                }
+            }
+            match child.wait().await {
+                Ok(status) if status.success() => SubprocessOutcome::Ok,
+                _ => SubprocessOutcome::Failed,
+            }
+        } => outcome
     }
 }
 
 /// Spawn a subprocess under a wall-clock timeout, stream + collect stdout
-/// lines via `emit`, wait for exit.
-///
-/// Returns:
-/// - `Some(lines)` if the process exited **0** within the timeout.
-/// - `None` if the process timed out, failed to spawn, exited non-zero, or
-///   had an I/O error.
+/// lines via `emit`, and wait for exit unless stopped or timed out.
 async fn run_subprocess_collecting(
     program: &str,
     args: &[&str],
     cwd: &PathBuf,
     emit: &impl Fn(String),
     wall_clock: Duration,
-) -> Option<Vec<String>> {
+    stop_rx: Option<&mut watch::Receiver<bool>>,
+) -> SubprocessCollectOutcome {
     let child = Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -243,57 +310,125 @@ async fn run_subprocess_collecting(
         Ok(c) => c,
         Err(e) => {
             emit(format!("[autoresearch] spawn error: {e}"));
-            return None;
+            return SubprocessCollectOutcome::Failed;
         }
     };
 
-    // Collect lines from stdout while streaming them to the broadcast channel.
-    let stdout = child.stdout.take()?;
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill().await;
+            return SubprocessCollectOutcome::Failed;
+        }
+    };
     let mut reader = BufReader::new(stdout).lines();
     let mut collected: Vec<String> = Vec::new();
 
-    // Run the read loop + wait under a single timeout.
-    let result = tokio::time::timeout(wall_clock, async {
-        loop {
-            match reader.next_line().await {
-                Ok(Some(line)) => {
-                    emit(line.clone());
-                    collected.push(line);
-                }
-                Ok(None) => break, // EOF
-                Err(_) => break,   // I/O error
-            }
-        }
-        child.wait().await
-    })
-    .await;
-
-    match result {
-        Ok(Ok(status)) if status.success() => Some(collected),
-        Ok(Ok(_)) => {
-            // Non-zero exit — still emit nothing extra; caller will handle
-            None
-        }
-        Ok(Err(_)) => None, // wait() error
-        Err(_) => {
-            // Timeout — kill the child
+    tokio::select! {
+        biased;
+        _ = wait_for_stop(stop_rx) => {
             let _ = child.kill().await;
-            None
+            let _ = child.wait().await;
+            SubprocessCollectOutcome::Stopped
+        }
+        result = tokio::time::timeout(wall_clock, async {
+            loop {
+                match reader.next_line().await {
+                    Ok(Some(line)) => {
+                        emit(line.clone());
+                        collected.push(line);
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            child.wait().await
+        }) => {
+            match result {
+                Ok(Ok(status)) if status.success() => SubprocessCollectOutcome::Ok(collected),
+                Ok(Ok(_)) | Ok(Err(_)) => SubprocessCollectOutcome::Failed,
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    SubprocessCollectOutcome::Failed
+                }
+            }
         }
     }
 }
 
-/// Mark a run as 'failed', always. Best-effort: DB errors are logged to
-/// stderr but not propagated (we have no error surface from a detached task).
+/// Mark a run as 'failed' if still running. Best-effort: DB errors are logged
+/// to stderr and never overwrite an explicit `'stopped'` status.
 async fn mark_run_failed(pool: &SqlitePool, run_id: &str, _reason: Option<&str>) {
     let stopped_at = Utc::now().to_rfc3339();
-    if let Err(e) =
-        sqlx::query("UPDATE autoresearch_runs SET status = 'failed', stopped_at = ? WHERE run_id = ?")
-            .bind(&stopped_at)
-            .bind(run_id)
-            .execute(pool)
-            .await
+    if let Err(e) = sqlx::query(
+        "UPDATE autoresearch_runs SET status = 'failed', stopped_at = ? WHERE run_id = ? AND status = 'running'",
+    )
+    .bind(&stopped_at)
+    .bind(run_id)
+    .execute(pool)
+    .await
     {
         eprintln!("[autoresearch_runner] failed to mark run {run_id} as failed: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn stop_signal_kills_streaming_subprocess_promptly() {
+        let (tx, mut rx) = watch::channel(false);
+        let dir = std::env::temp_dir();
+        let started = Instant::now();
+        let emitter = |_line: String| {};
+
+        let killer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tx.send(true);
+        });
+
+        let outcome = run_subprocess_streaming("sleep", &["30"], &dir, &emitter, Some(&mut rx)).await;
+        let _ = killer.await;
+
+        assert_eq!(outcome, SubprocessOutcome::Stopped);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "subprocess kill took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_signal_kills_collecting_subprocess_promptly() {
+        let (tx, mut rx) = watch::channel(false);
+        let dir = std::env::temp_dir();
+        let started = Instant::now();
+        let emitter = |_line: String| {};
+
+        let killer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = tx.send(true);
+        });
+
+        let outcome = run_subprocess_collecting(
+            "sleep",
+            &["30"],
+            &dir,
+            &emitter,
+            Duration::from_secs(30),
+            Some(&mut rx),
+        )
+        .await;
+        let _ = killer.await;
+
+        assert_eq!(outcome, SubprocessCollectOutcome::Stopped);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "subprocess kill took {:?}",
+            started.elapsed()
+        );
     }
 }

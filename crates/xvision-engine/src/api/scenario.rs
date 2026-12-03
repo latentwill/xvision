@@ -129,9 +129,10 @@ pub async fn create(ctx: &ApiContext, req: CreateScenarioRequest) -> ApiResult<S
     let display_name = req.display_name.trim().to_string();
     let id = format!("sc_{}", Ulid::new());
     let cache_key = format!(
-        "scenario-window:{}:{}:alpaca-historical-v1",
+        "scenario-window:{}:{}:{}",
         req.time_window.start.to_rfc3339(),
-        req.time_window.end.to_rfc3339()
+        req.time_window.end.to_rfc3339(),
+        req.data_source.historical_tag()
     );
     let scenario = Scenario {
         id,
@@ -291,7 +292,7 @@ pub async fn validate_request(req: &CreateScenarioRequest, ctx: &ApiContext) -> 
         return Err(ApiError::Validation("time_window.end must be <= now".into()));
     }
     let floor = alpaca_crypto_history_start();
-    if req.time_window.start < floor {
+    if !req.data_source.is_aster() && req.time_window.start < floor {
         return Err(ApiError::Validation(format!(
             "time_window.start is before Alpaca crypto history (earliest: {})",
             floor.to_rfc3339()
@@ -413,7 +414,7 @@ pub async fn classify(ctx: &ApiContext, id: &str, force: bool) -> ApiResult<Clas
         granularity,
         s.time_window.start,
         s.time_window.end,
-        "alpaca-historical-v1",
+        s.data_source.historical_tag(),
     );
     let bars_result = crate::eval::bars::load_bars(
         ctx,
@@ -423,7 +424,7 @@ pub async fn classify(ctx: &ApiContext, id: &str, force: bool) -> ApiResult<Clas
             granularity,
             start: s.time_window.start,
             end: s.time_window.end,
-            data_source_tag: "alpaca-historical-v1".to_string(),
+            data_source_tag: s.data_source.historical_tag().into(),
         },
     )
     .await;

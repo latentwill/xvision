@@ -10,9 +10,9 @@
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 
 use xvision_engine::api::settings::brokers::{
-    self, AlpacaStored, AlpacaTestReport, BrokersReport, ByrealSpotStored, ByrealStored, DegenArenaStored,
-    HyperliquidStored, OrderlyStored, SetAlpacaReq, SetByrealReq, SetByrealSpotReq, SetDegenArenaReq,
-    SetHyperliquidReq, SetOrderlyReq,
+    self, AlpacaStored, AlpacaTestReport, AsterStored, BrokerTestReport, BrokersReport, ByrealSpotStored,
+    ByrealStored, DegenArenaStored, HyperliquidStored, OrderlyStored, SetAlpacaReq, SetAsterReq, SetByrealReq,
+    SetByrealSpotReq, SetDegenArenaReq, SetHyperliquidReq, SetOrderlyReq,
 };
 
 use crate::error::DashboardError;
@@ -114,6 +114,23 @@ pub async fn set_hyperliquid(
 pub async fn delete_hyperliquid(State(state): State<AppState>) -> Result<impl IntoResponse, DashboardError> {
     brokers::clear_hyperliquid(&state.api_context()).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn set_aster(
+    State(state): State<AppState>,
+    Json(req): Json<SetAsterReq>,
+) -> Result<(StatusCode, Json<AsterStored>), DashboardError> {
+    let stored = brokers::set_aster(&state.api_context(), req).await?;
+    Ok((StatusCode::CREATED, Json(stored)))
+}
+
+pub async fn delete_aster(State(state): State<AppState>) -> Result<StatusCode, DashboardError> {
+    brokers::clear_aster(&state.api_context()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn test_aster(State(state): State<AppState>) -> Result<Json<BrokerTestReport>, DashboardError> {
+    Ok(Json(brokers::test_aster_connection(&state.xvn_home).await?))
 }
 
 /// POST `/api/settings/brokers/orderly` — persist Orderly credentials.
