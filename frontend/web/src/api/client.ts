@@ -65,24 +65,18 @@ export async function apiFetch<T>(
   // The loopback-exemption in the server middleware means this header is a
   // no-op for local deployments; it only matters on remote/non-loopback setups.
   const MUTATING_METHODS = ["POST", "PUT", "PATCH", "DELETE"];
-  const authHeaders: Record<string, string> = {};
-  if (MUTATING_METHODS.includes(method.toUpperCase())) {
+  const headers = new Headers(init?.headers);
+  if (!headers.has("content-type")) headers.set("content-type", "application/json");
+  if (!headers.has("authorization") && MUTATING_METHODS.includes(method.toUpperCase())) {
     const token = getSessionToken();
     if (token) {
-      authHeaders["authorization"] = `Bearer ${token}`;
+      headers.set("authorization", `Bearer ${token}`);
     }
   }
 
   let res: Response;
   try {
-    res = await fetch(path, {
-      headers: {
-        "content-type": "application/json",
-        ...authHeaders,
-        ...(init?.headers ?? {}),
-      },
-      ...init,
-    });
+    res = await fetch(path, { ...init, headers });
   } catch (err) {
     const event =
       err instanceof DOMException && err.name === "AbortError"

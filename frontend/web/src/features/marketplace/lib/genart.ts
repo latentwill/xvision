@@ -35,7 +35,7 @@ export function generateSvg(agentId: string, manifestHash: string): string {
     `<rect width="${N}" height="${N}" fill="${palette[0]}"/>`,
   ];
   // Build per-palette-index run lists in row-major order
-  const dStrings: string[] = new Array(palette.length).fill("");
+  const dStrings = palette.map(() => "");
   for (let y = 0; y < N; y++) {
     let x = 0;
     while (x < N) {

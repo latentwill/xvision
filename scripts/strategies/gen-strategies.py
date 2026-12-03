@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Generate 50 strategy JSONs: 5 families x 10 timeframes.
+"""Generate filter-gated strategy JSONs for each family and timeframe.
 
 Each strategy is filter-gated with a strategy-specific DSL filter.
 The agent_id is shared across all timeframes within a family.
 """
 import json
-import os
 from pathlib import Path
 
 # Agent ULIDs (from xvn agent ls)
@@ -270,7 +269,7 @@ def make_strategy(family: str, tf_label: str, tf_minutes: int) -> dict:
 
 
 def main():
-    out_dir = Path("strategies/library")
+    out_dir = Path(__file__).resolve().parents[2] / "strategies/library"
     out_dir.mkdir(parents=True, exist_ok=True)
     written = 0
     for family in META:

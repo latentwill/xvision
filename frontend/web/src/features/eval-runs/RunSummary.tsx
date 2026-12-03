@@ -23,7 +23,7 @@ const BUDGET_EXCEEDED_PREFIX = "[budget_exceeded]";
 
 /**
  * QA30 — recognise the `[budget_exceeded]` tag produced by the
- * `recovery::classify` matcher for the Cline sidecar's
+ * `recovery::classify` matcher for the runtime's
  * `budget_wall_ms_exceeded` / `budget_input_tokens_exceeded` /
  * `budget_output_tokens_exceeded` step aborts. Surfaces a friendly
  * "Stopped — wall-time budget exceeded" banner above the raw text so

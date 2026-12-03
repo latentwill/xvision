@@ -223,7 +223,7 @@ function writeLog(
   if (!shouldLog(level)) return;
   const sanitized = sanitizeContext({
     route: currentRoute(),
-    ...(ctx ?? {}),
+    ...ctx,
   }) as LogContext;
   const entry: LogEntry = {
     ts: nowIso(),

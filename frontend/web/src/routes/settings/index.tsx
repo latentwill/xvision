@@ -917,6 +917,10 @@ const NETWORK_OPTIONS = [
   { value: "testnet", label: "testnet" },
   { value: "mainnet", label: "mainnet" },
 ];
+const REPLACEMENT_NETWORK_OPTIONS = [
+  { value: "", label: "Select network", disabled: true },
+  ...NETWORK_OPTIONS,
+];
 
 function DegenArenaBrokerCard({ entry }: { entry: BrokerEntry }) {
   const qc = useQueryClient();
@@ -1198,6 +1202,10 @@ function PerpWalletCard({ entry, venue }: { entry: BrokerEntry; venue: "aster" |
       setErrorMsg("Account address must be 0x + 40 hex (42 characters total)");
       return;
     }
+    if (!network) {
+      setErrorMsg("Select the signing network before replacing the wallet.");
+      return;
+    }
     save.mutate();
   };
 
@@ -1219,7 +1227,10 @@ function PerpWalletCard({ entry, venue }: { entry: BrokerEntry; venue: "aster" |
           suffix={entry.stored_key_id_suffix}
           baseUrl={entry.base_url}
           onEdit={() => {
-            if (isAster) setBaseUrl(entry.base_url?.startsWith("http") ? entry.base_url : "");
+            // Aster's broker report exposes the endpoint override, not the
+            // signing network. Never infer a chain from a custom URL.
+            setNetwork(isAster ? "" : entry.base_url === "mainnet" ? "mainnet" : "testnet");
+            if (isAster) setBaseUrl(entry.base_url ?? "");
             setEditing(true);
             setErrorMsg(null);
           }}
@@ -1271,7 +1282,7 @@ function PerpWalletCard({ entry, venue }: { entry: BrokerEntry; venue: "aster" |
             <SignalSelectMenu
               ariaLabel={`${entry.name} network`}
               value={network}
-              options={NETWORK_OPTIONS}
+              options={isAster && entry.stored ? REPLACEMENT_NETWORK_OPTIONS : NETWORK_OPTIONS}
               onChange={setNetwork}
               minWidth={180}
             />

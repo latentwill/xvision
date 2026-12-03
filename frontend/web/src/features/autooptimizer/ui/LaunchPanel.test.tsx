@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,45 +27,10 @@ vi.mock("@/api/strategies", () => ({
   listStrategies: vi.fn(),
 }));
 
-type Listener = (event: MessageEvent) => void;
-
-class MockEventSource {
-  static instances: MockEventSource[] = [];
-
-  readonly url: string;
-  private listeners = new Map<string, Set<Listener>>();
-
-  constructor(url: string) {
-    this.url = url;
-    MockEventSource.instances.push(this);
-  }
-
-  addEventListener(type: string, listener: Listener) {
-    const existing = this.listeners.get(type) ?? new Set<Listener>();
-    existing.add(listener);
-    this.listeners.set(type, existing);
-  }
-
-  removeEventListener(type: string, listener: Listener) {
-    this.listeners.get(type)?.delete(listener);
-  }
-
-  close() {}
-
-  emit(type: string, data: string) {
-    for (const listener of this.listeners.get(type) ?? []) {
-      listener(new MessageEvent(type, { data }));
-    }
-  }
-}
-
 beforeEach(() => {
   vi.resetAllMocks();
-  MockEventSource.instances = [];
   localStorage.clear();
   vi.mocked(apiFetch).mockImplementation((path: string) => {
-    if (path === "/api/autooptimizer/lineage") return Promise.resolve([]);
-    if (path === "/api/autooptimizer/cycles") return Promise.resolve([]);
     if (path === "/api/autooptimizer/run-defaults") {
       return Promise.resolve({
         mutator_provider: "anthropic",
@@ -74,6 +39,10 @@ beforeEach(() => {
         judge_model: "claude-haiku-4-5",
         config_path: "/tmp/xvn/autooptimizer.toml",
         config_exists: false,
+        dspy_enabled: false,
+        gepa_candidates: 3,
+        gepa_generations: 2,
+        gepa_real_eval: true,
       });
     }
     if (path === "/api/optimize/run") {
@@ -107,16 +76,6 @@ beforeEach(() => {
     ],
     default_model: null,
   });
-  Object.defineProperty(globalThis, "EventSource", {
-    configurable: true,
-    writable: true,
-    value: MockEventSource,
-  });
-  Object.defineProperty(window, "EventSource", {
-    configurable: true,
-    writable: true,
-    value: MockEventSource,
-  });
 });
 
 function renderLaunchPanel() {
@@ -146,6 +105,12 @@ describe("LaunchPanel", () => {
     expect(screen.getByText("Optimizer Run")).toBeInTheDocument();
     expect(await screen.findByLabelText("Strategy")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Run optimizer" })).toBeInTheDocument();
+  });
+
+  it("describes DSPy as requested, not disabled by the config or already compiled", async () => {
+    renderLaunchPanel();
+    expect(await screen.findByText(/GEPA configuration: 3 candidates, 2 generations/i))
+      .toHaveTextContent(/launch requests DSPy prompt optimization.*real evaluation enabled/i);
   });
 
   it("searches parent strategies by id before launching", async () => {
@@ -197,6 +162,67 @@ describe("LaunchPanel", () => {
       const init = call![1] as { method?: string; body?: string };
       expect(init.method).toBe("POST");
       expect(JSON.parse(init.body ?? "{}")).toMatchObject({ strategy_id: "strategy-1" });
+    });
+  });
+
+  it("hands cycle and session spend limits to the server in one launch", async () => {
+    const user = userEvent.setup();
+    renderLaunchPanel();
+    await chooseStrategy(user, "Trend follower");
+    await user.type(screen.getByLabelText("Maximum cycle count"), "2");
+    await user.type(screen.getByLabelText("Total budget cap across all cycles"), "1.25");
+    await user.click(screen.getByRole("button", { name: "Run optimizer" }));
+
+    expect(await screen.findByRole("status", { name: "Optimizer launch" })).toHaveTextContent("Run accepted");
+    const launches = vi.mocked(apiFetch).mock.calls.filter(([url]) => url === "/api/optimize/run");
+    expect(launches).toHaveLength(1);
+    expect(JSON.parse(String(launches[0]![1]?.body))).toMatchObject({
+      strategy_id: "strategy-1", cycles: 2, budget_usd: 1.25,
+    });
+  });
+
+  it.each([
+    ["Maximum cycle count", "1.5"],
+    ["Candidate experiments to generate per parent each cycle", "2.75"],
+  ])("rejects a fractional %s instead of silently rounding down", async (label, value) => {
+    const user = userEvent.setup();
+    renderLaunchPanel();
+    await chooseStrategy(user, "Trend follower");
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    await user.click(screen.getByRole("button", { name: "Run optimizer" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("whole number");
+    expect(vi.mocked(apiFetch).mock.calls.some(([url]) => url === "/api/optimize/run")).toBe(false);
+  });
+
+  it("disables duplicate starts while pending and allows retry after rejection", async () => {
+    const user = userEvent.setup();
+    renderLaunchPanel();
+    await chooseStrategy(user, "Trend follower");
+    let reject!: (error: Error) => void;
+    vi.mocked(apiFetch).mockImplementationOnce(() => new Promise((_, r) => { reject = r; }));
+    await user.click(screen.getByRole("button", { name: "Run optimizer" }));
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeDisabled();
+    reject(new Error("Workspace already locked"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Workspace already locked");
+    expect(screen.getByRole("button", { name: "Run optimizer" })).toBeEnabled();
+  });
+
+  it("retains saved overrides after a provider outage and unlocks launch on retry", async () => {
+    localStorage.setItem("autooptimizer_mutator_provider", "anthropic");
+    localStorage.setItem("autooptimizer_mutator_model", "claude-sonnet-4-6");
+    vi.mocked(listProviders).mockRejectedValueOnce(new Error("Provider catalog unavailable"));
+    const user = userEvent.setup();
+    renderLaunchPanel();
+    await chooseStrategy(user, "Trend follower");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load provider models");
+    expect(screen.getByRole("button", { name: "Run optimizer" })).toBeDisabled();
+    expect(localStorage.getItem("autooptimizer_mutator_model")).toBe("claude-sonnet-4-6");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Run optimizer" })).toBeEnabled());
+    await user.click(screen.getByRole("button", { name: "Run optimizer" }));
+    const request = vi.mocked(apiFetch).mock.calls.find(([url]) => url === "/api/optimize/run");
+    expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
+      mutator_provider: "anthropic", mutator_model: "claude-sonnet-4-6",
     });
   });
 

@@ -179,6 +179,7 @@ describe("ConsoleModule", () => {
         dropped_count: 0,
       },
       last_event_seq: 4,
+      active_cycle_id: "c-live",
     });
 
     renderWithProviders(<ConsoleModule />);
@@ -322,6 +323,18 @@ describe("ConsoleModule", () => {
     expect(screen.getAllByText(/proposed/i).length).toBeGreaterThan(0);
     // Still replay mode, not live.
     expect(screen.queryByText(/Live · cycle/i)).not.toBeInTheDocument();
+  });
+
+  it("does not replay a newer cycle's candidates in a pinned cycle with an unpersisted log", () => {
+    setStream({ isRunning: true, activeCycleId: "next", events: [
+      ...liveEvents,
+      { _row_id: 5, type: "cycle_finished", cycle_id: "c-live" },
+      { _row_id: 6, type: "cycle_started", cycle_id: "next" },
+      { _row_id: 7, type: "mutation_proposed", cycle_id: "next", child_hash: "other-hash" },
+    ] });
+    renderWithProviders(<ConsoleModule cycleId="c-live" />);
+    expect(screen.getAllByTestId("artifact-abcd1234ef").length).toBeGreaterThan(0);
+    expect(screen.queryByTestId("artifact-other-hash")).not.toBeInTheDocument();
   });
 
   it("invalidates the persisted cycle-events query when cycle_finished arrives", () => {

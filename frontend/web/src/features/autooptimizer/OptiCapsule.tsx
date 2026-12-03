@@ -131,7 +131,7 @@ export function OptiCapsule({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onExpandDock && onExpandDock();
+              onExpandDock?.();
             }}
             aria-label="Expand trace dock"
             title="Expand trace dock"

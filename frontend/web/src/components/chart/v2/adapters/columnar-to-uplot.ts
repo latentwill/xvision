@@ -26,14 +26,7 @@ export function normalizeEquityToReturnPct(
 export function columnarToUplotEquity(
   points: { time: number; value: number }[],
 ): uPlot.AlignedData {
-  const len = points.length;
-  const time: number[] = new Array(len);
-  const values: (number | null)[] = new Array(len);
-  for (let i = 0; i < len; i++) {
-    time[i] = points[i].time;
-    values[i] = points[i].value;
-  }
-  return [time, values];
+  return [points.map((p) => p.time), points.map((p) => p.value)];
 }
 
 /**

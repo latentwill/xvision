@@ -43,10 +43,8 @@ import { SlotForm } from "./SlotForm";
 // persisted value still load and execute, but the engine ignores it.
 // Do not bring a `max_tokens` input back in any downstream refactor.
 //
-// `max_wall_ms` (QA30 follow-on) is the per-slot wall-clock budget for
-// the Cline runtime, measured in milliseconds. `null` means "no
-// enforcement" (the operator's preferred default) so the engine runs
-// the step to natural completion. SlotForm renders an optional input;
+// `max_wall_ms` is the native runtime's per-slot wall-clock budget in
+// milliseconds. `null` leaves the step uncapped. SlotForm renders an optional input;
 // the field round-trips as `number | null` per the AgentSlot wire shape.
 const BLANK_SLOT: AgentSlot = {
   name: "main",

@@ -4,8 +4,8 @@
 Reads data/eval-results/<run_id>.json files and produces:
 - A markdown summary per (strategy, asset, timeframe, scenario)
 - A CSV with all metrics for downstream analysis
-- Highlights cells with positive gross alpha (return > buy_hold AND sharpe > 0)
 """
+import csv
 import json
 import sys
 from pathlib import Path
@@ -17,8 +17,6 @@ def load_runs(root: Path):
     for f in sorted(root.glob("*.json")):
         if f.name.endswith(".meta.json"):
             continue
-        if f.name == "summary.csv" or f.name == "summary.md":
-            continue
         try:
             data = json.loads(f.read_text())
         except json.JSONDecodeError:
@@ -27,27 +25,21 @@ def load_runs(root: Path):
         if not isinstance(run, dict) or not run.get("id"):
             continue
         # Look up sidecar metadata for asset
-        meta_path = f.with_suffix(".meta.json")
-        if meta_path.exists():
-            try:
-                meta = json.loads(meta_path.read_text())
-                run["_asset"] = meta.get("asset", "?")
-                run["_tf"] = meta.get("tf", "?")
-                run["_family"] = meta.get("strategy", "?").rsplit("-", 1)[0]
-            except Exception:
-                run["_asset"] = "?"
-                run["_tf"] = "?"
-                run["_family"] = "?"
-        else:
-            run["_asset"] = "?"
-            run["_tf"] = "?"
-            run["_family"] = "?"
+        try:
+            meta = json.loads(f.with_suffix(".meta.json").read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        run["_asset"] = meta.get("asset", "?")
+        run["_tf"] = meta.get("tf", "?")
+        strategy = meta.get("strategy") or run.get("agent_id") or "?"
+        run["_family"] = strategy.rsplit("-", 1)[0]
         runs.append(run)
     return runs
 
 
-def main():
-    root = Path("data/eval-results")
+def main(root=Path(__file__).resolve().parents[2] / "data/eval-results"):
     if not root.exists():
         print(f"No {root} dir; nothing to aggregate.", file=sys.stderr)
         return 1
@@ -60,41 +52,34 @@ def main():
     # Group by (strategy, asset, timeframe, scenario)
     by_cell = defaultdict(list)
     for r in runs:
-        sid = r.get("agent_id", "")
         asset = r.get("_asset", "?")
         tf = r.get("_tf", "?")
-        family = r.get("_family", sid.rsplit("-", 1)[0] if "-" in sid else sid)
+        family = r["_family"]
         scenario = r.get("scenario_id", "?")
         cell = (family, tf, asset, scenario)
         by_cell[cell].append(r)
 
-    def fmt_pct(x):
-        if x is None: return None
-        # Heuristic: if abs(x) > 1, it's already in percent; convert to fraction.
-        if abs(x) > 1: x = x / 100.0
-        return x
-
     def ppct(x):
         """Format as percent with 2 decimals."""
         if x is None: return "—"
-        v = fmt_pct(x)
-        return f"{v:+.2%}"
+        return f"{x:+.2f}%"
 
     # Write CSV
-    csv_path = Path("data/eval-results/summary.csv")
-    with csv_path.open("w") as f:
-        f.write("strategy,tf,asset,scenario,status,return_pct,sharpe,max_dd,win_rate,n_trades,n_decisions,buy_hold_pct,alpha_vs_bh,tokens_in,tokens_out\n")
+    csv_path = root / "summary.csv"
+    with csv_path.open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["strategy", "tf", "asset", "scenario", "status", "return_pct",
+                         "sharpe", "max_dd", "win_rate", "n_trades", "n_decisions",
+                         "buy_hold_pct", "alpha_vs_bh", "tokens_in", "tokens_out"])
         for cell in sorted(by_cell.keys()):
             family, tf, asset, scenario = cell
             for r in by_cell[cell]:
                 m = r.get("metrics", {}) or {}
                 baselines = m.get("baselines", {}) or {}
-                bh_raw = (baselines.get("buy_hold") or {}).get("return_pct")
-                ret_raw = m.get("total_return_pct")
-                bh = fmt_pct(bh_raw)
-                ret = fmt_pct(ret_raw)
+                bh = (baselines.get("buy_hold") or {}).get("return_pct")
+                ret = m.get("total_return_pct")
                 alpha = (ret - bh) if (ret is not None and bh is not None) else None
-                f.write(",".join([
+                writer.writerow([
                     family, tf, asset, scenario,
                     str(r.get("status", "?")),
                     f"{ret:.6f}" if ret is not None else "",
@@ -107,11 +92,11 @@ def main():
                     f"{alpha:.6f}" if alpha is not None else "",
                     str(r.get("actual_input_tokens", "")),
                     str(r.get("actual_output_tokens", "")),
-                ]) + "\n")
+                ])
     print(f"wrote {csv_path}")
 
     # Markdown summary grouped by strategy
-    md_path = Path("data/eval-results/summary.md")
+    md_path = root / "summary.md"
     by_strategy = defaultdict(list)
     for cell, runs_list in by_cell.items():
         family = cell[0]
@@ -127,8 +112,8 @@ def main():
                 family, tf, asset, scenario = cell
                 m = r.get("metrics", {}) or {}
                 baselines = m.get("baselines", {}) or {}
-                bh = fmt_pct((baselines.get("buy_hold") or {}).get("return_pct"))
-                ret = fmt_pct(m.get("total_return_pct"))
+                bh = (baselines.get("buy_hold") or {}).get("return_pct")
+                ret = m.get("total_return_pct")
                 alpha = (ret - bh) if (ret is not None and bh is not None) else None
                 f.write("| " + " | ".join([
                     asset, tf, scenario,

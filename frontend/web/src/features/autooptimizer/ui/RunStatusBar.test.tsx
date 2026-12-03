@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi, afterEach } from "vitest";
 import { screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import * as client from "@/api/client";
 import { renderWithProviders } from "../test-utils";
 import { RunStatusBar } from "./RunStatusBar";
 import type { SessionSummary } from "../api";
@@ -14,6 +16,8 @@ const session: SessionSummary = {
   suspect_count: 1,
   dropped_count: 9,
 };
+
+afterEach(() => vi.restoreAllMocks());
 
 describe("RunStatusBar", () => {
   it("announces a running run with a pulsing live pill and the cycle id", () => {
@@ -111,6 +115,18 @@ describe("RunStatusBar", () => {
       />,
     );
     expect(screen.getByText(/polling/i)).toBeInTheDocument();
+  });
+
+  it("shows a rejected control request without claiming the run has paused", async () => {
+    vi.spyOn(client, "apiFetch").mockRejectedValue(new Error("Cycle is no longer controllable"));
+    const user = userEvent.setup();
+    renderWithProviders(
+      <RunStatusBar activity="running" source="status" cycleId="active" session={session} connected startedAtMs={null} />,
+    );
+    await user.click(screen.getByRole("button", { name: "Pause" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Pause failed: Cycle is no longer controllable");
+    expect(screen.getByRole("status", { name: "Optimizer running" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume" })).not.toBeInTheDocument();
   });
 
   it("shows a ticking elapsed label when a start time is known", () => {

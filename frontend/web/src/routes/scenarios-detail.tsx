@@ -505,7 +505,9 @@ function DefinitionTab({ s }: { s: Scenario }) {
             </div>
             {chart.data.bars.length === 0 ? (
               <div className="flex items-center justify-center h-[360px] text-text-3 text-[13px] border border-border rounded">
-                No bars cached yet. Use Fetch bars to populate this chart.
+                {s.data_source.type === "SyntheticWalk"
+                  ? "No bars available for this synthetic scenario."
+                  : "No bars cached yet. Use Fetch bars to populate this chart."}
               </div>
             ) : (
               <ScenarioChartV2
@@ -910,6 +912,8 @@ const CHART_GRANULARITY_OPTIONS = [
 
 
 function buildBarsFetchSpec(s: Scenario, granularity?: string, asset?: string) {
+  const source = historicalBarsSource(s.data_source);
+  if (!source) return null; // Synthetic walks have no historical bars to fetch.
   // Scenarios are asset-free; the operator picks which market backs the
   // standalone preview. Default to BTC/USD when none is selected.
   const selectedAsset = asset ?? "BTC/USD";
@@ -921,7 +925,7 @@ function buildBarsFetchSpec(s: Scenario, granularity?: string, asset?: string) {
   return {
     asset: selectedAsset,
     granularity: selectedGranularity,
-    data_source: historicalBarsSource(s.data_source),
+    data_source: source,
     from: fmtDate(s.time_window.start),
     to: fmtDate(s.time_window.end),
     invalidateQueryKeys,

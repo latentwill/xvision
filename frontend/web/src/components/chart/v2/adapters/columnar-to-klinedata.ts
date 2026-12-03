@@ -7,19 +7,14 @@ import { type KLineData } from "klinecharts";
  */
 export function columnarToKLineData(candles: CandleColumns): KLineData[] {
   const { time, open, high, low, close, volume } = candles;
-  const len = time.length;
-  const result: KLineData[] = new Array(len);
-  for (let i = 0; i < len; i++) {
-    result[i] = {
-      timestamp: time[i] * 1000,
-      open: open[i],
-      high: high[i],
-      low: low[i],
-      close: close[i],
-      volume: volume[i],
-    };
-  }
-  return result;
+  return time.map((seconds, i) => ({
+    timestamp: seconds * 1000,
+    open: open[i],
+    high: high[i],
+    low: low[i],
+    close: close[i],
+    volume: volume[i],
+  }));
 }
 
 /**

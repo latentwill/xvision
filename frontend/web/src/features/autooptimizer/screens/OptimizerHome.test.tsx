@@ -105,11 +105,13 @@ const runningSessionStatus = {
     dropped_count: 2,
   },
   last_event_seq: 10,
+  active_cycle_id: ACTIVE_CYCLE_ID,
 };
 
 const pausedSessionStatus = {
   active_session: { ...runningSessionStatus.active_session, state: "paused" },
   last_event_seq: 10,
+  active_cycle_id: ACTIVE_CYCLE_ID,
 };
 
 // ─── Default mocks ────────────────────────────────────────────────────────────
@@ -259,6 +261,26 @@ describe("OptimizerHome — running", () => {
     expect(cancelMutateMock).toHaveBeenCalledWith(ACTIVE_CYCLE_ID);
 
     expect(screen.queryByText(/waiting for/i)).toBeNull();
+  });
+
+  it("does not offer a first run or zero attempts on a failed history query", () => {
+    vi.mocked(apiModule.useCycleRuns).mockReturnValue({ data: undefined, isError: true } as never);
+    renderWithProviders(<OptimizerHome />);
+    expect(screen.getByRole("heading", { name: /cycle history unavailable/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /retry cycle history/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /launch run/i })).toBeNull();
+    expect(screen.queryByText(/0 attempts/)).toBeNull();
+  });
+
+  it("does not offer controls for an unrelated cycle while the new session has no cycle id", async () => {
+    setupRunning();
+    vi.mocked(apiModule.useOptimizerStatus).mockReturnValue({
+      ...runningSessionStatus, active_cycle_id: null,
+    });
+    renderWithProviders(<OptimizerHome />);
+    expect(await screen.findByRole("status", { name: /optimizer running/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^pause$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^cancel$/i })).toBeNull();
   });
 
   it("Pause/Cancel still work after a page reload mid-run (empty stream buffer, cycle id from status)", async () => {

@@ -21,7 +21,7 @@ export type AgentSlot = {
   /// metadata table (q15 §1). A number is honored verbatim, clamped to
   /// the model's per-request ceiling server-side.
   max_tokens: number | null;
-  /// Optional per-step wall-clock budget for the Cline runtime,
+  /// Optional per-step wall-clock budget for the native runtime,
   /// measured in milliseconds. `null` means no enforcement; the
   /// SlotForm UI accepts seconds and converts to this wire unit.
   max_wall_ms?: number | null;

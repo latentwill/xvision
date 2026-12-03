@@ -98,6 +98,8 @@ export type StartOptimizerRunRequest = {
   /** Candidate experiments to generate per parent each cycle (1..=64).
    * Omit for the configured `experiments_per_cycle` (default 5). */
   experiments_per_cycle?: number | null;
+  /** Server owns the session loop; omit for five cycles, zero for unlimited. */
+  cycles?: number;
 };
 
 export type StartOptimizerRunResponse = {
@@ -112,6 +114,10 @@ export type OptimizerRunDefaults = {
   judge_model: string;
   config_path: string;
   config_exists: boolean;
+  dspy_enabled: boolean;
+  gepa_candidates: number;
+  gepa_generations: number;
+  gepa_real_eval: boolean;
 };
 
 export type StrategyBlob = Record<string, unknown>;
@@ -617,8 +623,7 @@ export interface FlywheelResponse {
 export function useFlywheel() {
   return useQuery({
     queryKey: ["optimizer/flywheel"],
-    queryFn: () =>
-      fetch("/api/autooptimizer/flywheel").then((r) => r.json()) as Promise<FlywheelResponse>,
+    queryFn: () => apiFetch<FlywheelResponse>("/api/autooptimizer/flywheel"),
     staleTime: 30_000,
     retry: false,
   });
@@ -659,9 +664,7 @@ export function useOptimizerStats(params?: StatsQuery) {
         ) as Record<string, string>,
       );
       const qs = q.toString();
-      return fetch(`/api/autooptimizer/stats${qs ? `?${qs}` : ""}`).then(
-        (r) => r.json(),
-      ) as Promise<StatsRow[]>;
+      return apiFetch<StatsRow[]>(`/api/autooptimizer/stats${qs ? `?${qs}` : ""}`);
     },
     staleTime: 30_000,
     retry: false,
@@ -717,8 +720,7 @@ export interface SessionListItem {
 export function useOptimizerStatus(): StatusResponse | undefined {
   const { data } = useQuery({
     queryKey: ["optimizer/status"],
-    queryFn: () =>
-      fetch("/api/autooptimizer/status").then((r) => r.json()) as Promise<StatusResponse>,
+    queryFn: () => apiFetch<StatusResponse>("/api/autooptimizer/status"),
     refetchInterval: (query) => (query.state.data?.active_session ? 5_000 : 30_000),
     // Fall back gracefully when the backend endpoint doesn't exist yet
     retry: false,
@@ -730,10 +732,7 @@ export function useOptimizerStatus(): StatusResponse | undefined {
 export function useSessionList() {
   return useQuery({
     queryKey: ["optimizer/sessions"],
-    queryFn: () =>
-      fetch("/api/autooptimizer/sessions?limit=10").then(
-        (r) => r.json(),
-      ) as Promise<SessionListItem[]>,
+    queryFn: () => apiFetch<SessionListItem[]>("/api/autooptimizer/sessions?limit=10"),
     staleTime: 30_000,
     retry: false,
   });

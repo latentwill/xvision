@@ -81,13 +81,8 @@ export function SlotForm({
     patch("bar_history_limit", clamped);
   }
 
-  // QA30 follow-on — per-step wall-clock budget for the Cline runtime.
-  // The UI accepts seconds for human-friendliness; we store milliseconds
-  // on the wire (matching the sidecar's `BudgetLimits.max_wall_ms`).
-  //
-  //   - empty string  → null   (no enforcement; the operator's preferred default)
-  //   - positive int  → ms     (n seconds * 1000)
-  //   - 0 / negative  → null   (zero would synchronous-abort in the sidecar)
+  // The native runtime accepts milliseconds; operators enter whole seconds.
+  // Empty, zero or negative input leaves this optional budget unset.
   //   - non-integer   → null   (HTML number input keeps the UI honest)
   //
   // Range: 1s..=1800s (30 minutes). Anything past that is a configuration
@@ -308,11 +303,7 @@ export function SlotForm({
         </Field>
       </div>
 
-      {/* QA30 follow-on — per-step wall-clock budget for the Cline
-          runtime. Empty (the default) leaves the budget OFF so the
-          step runs to natural completion; an integer N pins a hard
-          cap of N seconds. Stored as milliseconds on the wire to match
-          the sidecar's `BudgetLimits.max_wall_ms`. */}
+      {/* The slot budget is optional and applies to the entire native agent step. */}
       <div className="mt-4">
         <Field label="Max wall time (seconds)">
           <input
@@ -331,10 +322,8 @@ export function SlotForm({
             id={`slot-${index}-max-wall-help`}
             className="block mt-1.5 text-[11.5px] text-text-3 leading-snug"
           >
-            Hard ceiling per agent step. Leave blank to disable (the
-            recommended default — slow but healthy completions stay
-            alive). Set only when you want to kill wedged sidecar steps
-            quickly. Range: 1–1800 seconds.
+            Maximum duration of one agent step, from 1 to 1800 seconds.
+            Leave blank for no per-step time limit.
           </small>
         </Field>
       </div>

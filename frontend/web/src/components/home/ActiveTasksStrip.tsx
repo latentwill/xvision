@@ -200,7 +200,7 @@ function useDeploymentLiveMetrics(
         // Merge so a later equity-only heartbeat does not wipe the capital
         // fields a prior full tick delivered; present fields overlay, absent
         // ones keep their last live value (still honest — last real number).
-        setPatch((prev) => ({ ...(prev ?? {}), ...ev.data }));
+        setPatch((prev) => ({ ...prev, ...ev.data }));
       }
     });
     return () => {
