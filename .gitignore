@@ -205,6 +205,7 @@ tools/agent-conductor/dist/
 # ──────────────────────────────────────────────────────────────────────────
 /docs/*
 !/docs/strategies
+!/docs/WHAT_HAPPENED_2026-12-03.md
 /team/
 /decisions/
 /qa/

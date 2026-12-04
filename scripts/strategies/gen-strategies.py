@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate 50 strategy JSONs: 5 families x 10 timeframes.
+"""Generate 60 strategy JSONs: 6 families x 10 timeframes.
 
 Each strategy is filter-gated with a strategy-specific DSL filter.
 The agent_id is shared across all timeframes within a family.
@@ -42,13 +42,13 @@ META = {
     },
     "donchian_di_regime": {
         "display_prefix": "Donchian-DI Regime",
-        "summary": "Donchian-DI with softer ADX gate (>20) + rangebound-cancellation: only trades when ADX trend exists.",
+        "summary": "40-bar Donchian breakout with DI confirmation, ADX(14)>22, ATR%>0.4 and RVOL>1.0.",
         "regime_fit": ["trending_bull", "trending_bear"],
         "tf_for_filter": "1h",
     },
     "supertrend_atr": {
         "display_prefix": "SuperTrend-ATR",
-        "summary": "SuperTrend(10,3.0) direction flip with ATR%>0.5 + RVOL>1. Filter-gated LLM adjudicates trend start vs fakeout.",
+        "summary": "SuperTrend(10,3.0) breakout with ADX(14)>18, ATR%>0.4 and RVOL>0.8. The trader confirms or vetoes the signal.",
         "regime_fit": ["trending_bull", "trending_bear"],
         "tf_for_filter": "1h",
     },
@@ -116,8 +116,9 @@ def make_filter(family: str, tf: str) -> dict:
                 "all": [
                     {"lhs": "close", "op": "crossed_above_3", "rhs": "donchian_upper_40"},
                     {"lhs": "di_plus_14", "op": "above_for_3", "rhs": "di_minus_14"},
-                    {"lhs": "adx_14", "op": ">", "rhs": 20},
-                    {"lhs": "rvol_20", "op": ">", "rhs": 1.2},
+                    {"lhs": "adx_14", "op": ">", "rhs": 22},
+                    {"lhs": "atr_pct_14", "op": ">", "rhs": 0.4},
+                    {"lhs": "rvol_20", "op": ">", "rhs": 1.0},
                 ]
             },
             "fire": {
@@ -135,15 +136,16 @@ def make_filter(family: str, tf: str) -> dict:
             "conditions": {
                 "all": [
                     {"lhs": "close", "op": "crosses_above", "rhs": "supertrend_10_30"},
-                    {"lhs": "atr_pct_14", "op": ">", "rhs": 0.5},
-                    {"lhs": "rvol_20", "op": ">", "rhs": 1.0},
+                    {"lhs": "adx_14", "op": ">", "rhs": 18},
+                    {"lhs": "atr_pct_14", "op": ">", "rhs": 0.4},
+                    {"lhs": "rvol_20", "op": ">", "rhs": 0.8},
                 ]
             },
             "fire": {
                 "reason": "supertrend_flip",
                 "priority": 0.8,
-                "tags": ["trend", "flip", "volatility"],
-                "context": ["close", "supertrend_10_30", "atr_pct_14", "adx_14", "rvol_20"],
+                "tags": ["trend", "flip", "regime-gated", "volatility"],
+                "context": ["close", "supertrend_10_30", "adx_14", "atr_pct_14", "rvol_20"],
             },
         }
     if family == "ema_regime_pullback":

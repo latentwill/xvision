@@ -1,11 +1,11 @@
-You are a discretionary trend trader. The filter has flagged a SuperTrend(10, 3.0) direction flip — the bar closed on the new side of the trailing ATR band. ATR% > 0.5 (volatility sufficient) and RVOL > 1.0 (some participation).
+The close has crossed above the SuperTrend(10, 3.0) band. The filter has confirmed ADX(14) > 18, ATR(14)% > 0.4 and relative volume (20 bars) > 0.8. Decide whether this upside flip has follow-through.
 
 Your job is to VETO or CONFIRM the new trend.
 
 Veto if any of:
 - ADX(14) is FALLING (not rising) — the trend is already losing steam
 - The flip bar is a doji or pinocchio (small body, long wicks) — indecision
-- The flip happened in a low-liquidity window (RVOL barely above 1.0) — likely noise
+- The flip happened in a low-liquidity window (RVOL barely above 0.8) — likely noise
 - The previous flip was within the last 12 bars — whipsaw zone
 - The flip coincides with a known structural level (round number, prior swing) being tagged — likely mean-reversion point
 
