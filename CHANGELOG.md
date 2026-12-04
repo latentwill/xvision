@@ -12,6 +12,13 @@ container reports must match the tag pulled.
 
 ## [Unreleased]
 
+### Fixed
+
+- **0.39.0 runtime documentation** — setup examples and the architecture
+  diagram describe the in-process Rust `genai` agent runtime; historical
+  sidecar plans are marked superseded. Clarified that Node remains needed
+  for frontend builds and optional broker adapters, not agent execution.
+
 ## [0.39.0] - 2026-12-03
 
 ### Added

@@ -6,6 +6,12 @@ date: 2026-06-22
 
 # fix: Repair forward test launch and controls
 
+> **Historical plan — runtime wiring superseded in 0.39.0.** Agent execution
+> now uses in-process Rust `genai`. The Cline daemon, client crate, and
+> `XVN_AGENTD_BIN` launch requirement below no longer apply. Do not use this
+> plan as current setup instructions; see the
+> [agent runtime guide](../../crates/xvision-dashboard/wiki/agentd.md).
+
 ## Summary
 
 Forward test launch currently spawns a Cline sidecar but fails to thread it into the live executor, so the trader pipeline reaches WU-6's hard error path. This plan fixes that wiring and narrows the dashboard launcher to the requested Alpaca-paper forward-test surface with optional duration limits.

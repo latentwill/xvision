@@ -1,5 +1,11 @@
 # Nansen + Elfa forward-only data tools
 
+> **Historical specification — runtime findings superseded in 0.39.0.**
+> The sidecar architecture and source paths below describe the June baseline,
+> not the current engine. Agent slots and tool dispatch now run in-process
+> in Rust using `genai`; see the
+> [agent runtime guide](../../../crates/xvision-dashboard/wiki/agentd.md).
+
 - **Date:** 2026-06-14
 - **Status:** Draft (design locked via grilling session; pending Plan Review Gate before implementation)
 - **Owner:** Edward

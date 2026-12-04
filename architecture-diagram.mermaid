@@ -1,5 +1,6 @@
 %% Xvision system architecture
 %% Current code shape: operator surfaces call the shared xvision-engine API.
+%% Agent execution in 0.39.0 is in-process Rust genai; no Node agent daemon.
 %% Blue = deterministic/runtime code. Purple = storage. Green = external.
 %% Orange = operator/API surfaces. Pink = optional on-chain identity.
 %% Cyan = eval/charting.
@@ -26,7 +27,7 @@ flowchart TD
         AGENT[Agent library<br/>AgentSlot provider/model/prompt<br/>skill_ids · max_tokens]
         STRAT[Strategy bundle<br/>manifest · risk config<br/>mechanical params<br/>AgentRefs + PipelineDef<br/>legacy slots still parsed]
         PIPE[Agent pipeline<br/>single/sequential executable<br/>graph parsed, not executable]
-        LLM[LlmDispatch<br/>OpenAI-compatible<br/>Anthropic · local provider]
+        LLM[Native Rust genai runtime<br/>streaming · tool-use loop<br/>submit_decision · token budgets]
         TOOLS[ToolRegistry<br/>built-in indicator tools]
         SCEN[Scenario registry<br/>canonical · user · clone · generated<br/>AlpacaHistorical or SyntheticWalk]
         EVAL[Eval API<br/>run · list · detail<br/>compare · attest]
@@ -75,7 +76,7 @@ flowchart TD
     STRAT --> PIPE
     AGENT --> PIPE
     PIPE --> LLM
-    PIPE --> TOOLS
+    LLM --> TOOLS
 
     %% Eval execution
     EVAL -->|resolve strategy| STRAT
@@ -93,6 +94,7 @@ flowchart TD
     CTX --> DB
     AUTHOR --> DB
     EVAL --> DB
+    LLM -->|observations · trajectory frames| DB
     CHART --> DB
     CHART --> BARS
     DB --> CHART

@@ -4,8 +4,8 @@
 # Vite SPA is baked into the dashboard binary via rust-embed, and defaults the
 # entrypoint to `xvn dashboard serve` for compose-driven deployments.
 #
-# The repo's main `Dockerfile` ships the CLI only and is what the
-# (currently-disabled) GHCR workflow consumes. Use this one when you want a
+# The repo's main `Dockerfile` ships the CLI only. The manually triggered
+# GHCR workflow defaults to this deploy variant, which builds a
 # self-contained dashboard image for tailnet / Coolify deploys:
 #
 #   DOCKER_BUILDKIT=1 docker build -f Dockerfile.deploy -t xvision:deploy .
@@ -51,11 +51,9 @@ RUN cd frontend/web && pnpm build && \
 # ──────────────────────────────────────────────────────────────────────────
 FROM rust:1.95.0-bookworm AS chef
 WORKDIR /xvision
-# Override the host repo's `.cargo/config.toml` which sets target-dir = "../target"
-# (used to keep host-side worktrees from each spawning their own 30 GB target/).
-# Inside the build container, that would resolve to `/target/` instead of
-# `/xvision/target/`, breaking the `cp target/$BUILD_PROFILE/xvn ...` step below.
-# The env var takes precedence over the in-tree config.
+# Pin build outputs to the path used by the copy step below, independent of
+# host-side Cargo configuration. The env var takes precedence over the
+# in-tree config.
 ENV CARGO_TARGET_DIR=/xvision/target
 RUN cargo install cargo-chef --locked --version ^0.1
 
@@ -135,6 +133,7 @@ LABEL org.opencontainers.image.title="xvision (deploy)" \
 # (`byreal`, `virtuals`). Copied from the official image instead of running the
 # NodeSource setup script (curl | bash), so no remote script runs as root at
 # build time. npm/npx are symlinks in the official image; recreate them here.
+# Agent slots run in-process in Rust via genai; Node is not an agent daemon.
 COPY --from=node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d /usr/local/bin/node /usr/local/bin/node
 COPY --from=node:22.23.4-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
