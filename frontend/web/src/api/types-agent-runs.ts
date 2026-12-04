@@ -325,8 +325,7 @@ export type AgentRunSummary = {
   retention_mode: RetentionMode;
   /**
    * Trajectory execution mode (migration 039). Absent on runs predating
-   * the migration — treat as `"live"` for rendering. Populated by the
-   * Cline runtime; always `"live"` on the LlmDispatch path.
+   * the migration. Preserve recorded modes when displaying historical runs.
    */
   trajectory_mode?: TrajectoryMode;
   /**

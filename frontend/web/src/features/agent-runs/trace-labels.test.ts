@@ -89,7 +89,7 @@ describe("formatTraceLabel — F-5", () => {
     const span = baseSpan({
       kind: "tool.call",
       name: "fetch_bars",
-      result: { timeframe: "1h", bars: new Array(480).fill({}) },
+      result: { timeframe: "1h", bars: Array.from({ length: 480 }, () => ({})) },
     });
     expect(formatTraceLabel({ span, refKind: "tool_output" })).toBe(
       "tool result — fetch_bars[1h, 480 rows]",

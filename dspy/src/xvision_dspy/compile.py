@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 import dspy
+from pydantic import ValidationError
 
 from .metric import evaluate_module_on_records, parse_veto_decision, wakeup_dspy_metric
 from .schema import CompiledVetoArtifact, VetoDemo, WakeupRecord
@@ -43,6 +44,8 @@ class VetoModule(dspy.Module):
 
 
 def load_cohort_jsonl(path: Path, limit: int | None = None) -> list[WakeupRecord]:
+    if limit is not None and limit < 1:
+        raise ValueError(f"record limit for {path.name} must be positive")
     if not path.exists():
         raise FileNotFoundError(f"cohort file not found: {path}")
     records: list[WakeupRecord] = []
@@ -53,7 +56,7 @@ def load_cohort_jsonl(path: Path, limit: int | None = None) -> list[WakeupRecord
                 continue
             try:
                 records.append(WakeupRecord.model_validate_json(stripped))
-            except Exception as exc:
+            except ValidationError as exc:
                 raise ValueError(f"{path}:{line_no}: invalid WakeupRecord: {exc}") from exc
             if limit is not None and len(records) >= limit:
                 break
@@ -70,30 +73,27 @@ def _to_dspy_examples(records: list[WakeupRecord]) -> list[dspy.Example]:
             net_return_pct=rec.outcome.net_return_pct,
             action="take" if rec.outcome.net_return_pct > 0.0 else "veto",
             size_mult=1.0 if rec.outcome.net_return_pct > 0.0 else 0.0,
-            rationale=f"historical outcome exit={rec.outcome.exit_reason}",
+            # The outcome supervises the label, not the rationale in a runtime demo.
+            rationale="",
         ).with_inputs("direction", "signal_name", "features_json")
         examples.append(ex)
     return examples
 
 
-def _extract_demos(program: Any, max_demos: int) -> list[VetoDemo]:
-    predict = getattr(program, "predict", program)
-    raw_demos = list(getattr(predict, "demos", []) or [])
+def _extract_demos(program: VetoModule) -> list[VetoDemo]:
+    raw_demos = program.predict.demos
     out: list[VetoDemo] = []
-    for d in raw_demos[:max_demos]:
+    for d in raw_demos:
         action, mult = parse_veto_decision(
             getattr(d, "action", "take"),
             getattr(d, "size_mult", 1.0),
         )
-        direction = str(getattr(d, "direction", "long")).lower()
-        if direction not in {"long", "short"}:
-            direction = "long"
         out.append(
             VetoDemo(
-                direction=direction,  # type: ignore[arg-type]
-                signal_name=str(getattr(d, "signal_name", "entry")),
-                features_json=str(getattr(d, "features_json", "{}")),
-                action=action,  # type: ignore[arg-type]
+                direction=d.direction,
+                signal_name=d.signal_name,
+                features_json=d.features_json,
+                action=action,
                 size_mult=mult,
                 rationale=str(getattr(d, "rationale", "")),
             )
@@ -115,7 +115,8 @@ def _gepa_compatible_metric(
     pred_name: str | None = None,
     pred_trace: Any = None,
 ) -> Any:
-    score = wakeup_dspy_metric(gold, pred, trace=trace)
+    # GEPA always expects the graded reward, even when it supplies a trace.
+    score = wakeup_dspy_metric(gold, pred)
     if pred_name is None:
         return score
     net = float(getattr(gold, "net_return_pct", 0.0))
@@ -138,6 +139,12 @@ def compile_cohort(
     max_train: int = 64,
     max_val: int = 64,
 ) -> CompiledVetoArtifact:
+    opt_key = optimizer_name.strip().lower()
+    if opt_key not in {"bootstrap", "miprov2", "gepa"}:
+        raise ValueError(f"unsupported optimizer '{optimizer_name}'; choose bootstrap|miprov2|gepa")
+    # The Rust veto slot includes at most six demos in its prompt.
+    if not 0 <= max_demos <= 6:
+        raise ValueError("max_demos must be between 0 and 6")
     # Strict split invariant: ONLY load train.jsonl and val.jsonl. Never read holdout.jsonl.
     train_records = load_cohort_jsonl(cohort_dir / "train.jsonl", limit=max_train)
     val_records = load_cohort_jsonl(cohort_dir / "val.jsonl", limit=max_val)
@@ -145,6 +152,13 @@ def compile_cohort(
         raise ValueError(f"train.jsonl in {cohort_dir} has 0 wakeup records")
     if not val_records:
         raise ValueError(f"val.jsonl in {cohort_dir} has 0 wakeup records")
+    strategy_id = train_records[0].strategy_id
+    for split, records in (("train", train_records), ("val", val_records)):
+        for record in records:
+            if record.strategy_id != strategy_id:
+                raise ValueError(
+                    f"{split}.jsonl contains strategy '{record.strategy_id}'; expected '{strategy_id}'"
+                )
 
     if lm is None:
         lm_kwargs: dict[str, Any] = {"temperature": 0.0}
@@ -161,9 +175,7 @@ def compile_cohort(
     with dspy.context(lm=lm):
         baseline_val_score = evaluate_module_on_records(baseline, val_records)
         trainset = _to_dspy_examples(train_records)
-        valset = _to_dspy_examples(val_records)
 
-        opt_key = optimizer_name.strip().lower()
         if opt_key == "bootstrap":
             teleprompter = dspy.BootstrapFewShot(
                 metric=wakeup_dspy_metric,
@@ -172,6 +184,7 @@ def compile_cohort(
             )
             compiled = teleprompter.compile(VetoModule(), trainset=trainset)
         elif opt_key == "miprov2":
+            valset = _to_dspy_examples(val_records)
             teleprompter = dspy.MIPROv2(
                 metric=wakeup_dspy_metric,
                 auto="light",
@@ -184,7 +197,7 @@ def compile_cohort(
                 valset=valset,
                 requires_permission_to_run=False,
             )
-        elif opt_key == "gepa":
+        else:  # gepa
             gepa_cls = getattr(dspy, "GEPA", None)
             if gepa_cls is None:
                 raise RuntimeError("installed dspy version does not expose dspy.GEPA")
@@ -194,25 +207,27 @@ def compile_cohort(
                 reflection_lm=lm,
                 track_stats=False,
             )
+            valset = _to_dspy_examples(val_records)
             compiled = teleprompter.compile(
                 VetoModule(),
                 trainset=trainset,
                 valset=valset,
             )
-        else:
-            raise ValueError(f"unsupported optimizer '{optimizer_name}'; choose bootstrap|miprov2|gepa")
 
+        # Score exactly the demo subset we can export to the runtime slot.
+        if len(compiled.predict.demos) > max_demos:
+            compiled.predict.demos = compiled.predict.demos[:max_demos]
         train_score = evaluate_module_on_records(compiled, train_records)
         val_score = evaluate_module_on_records(compiled, val_records)
 
     feature_keys = sorted({k for r in train_records for k in r.features.keys()})
     artifact = CompiledVetoArtifact(
         schema_version=1,
-        strategy_id=train_records[0].strategy_id,
+        strategy_id=strategy_id,
         optimizer=opt_key,
         model=model_name,
         instruction=_extract_instruction(compiled),
-        demos=_extract_demos(compiled, max_demos),
+        demos=_extract_demos(compiled),
         train_score=round(train_score, 6),
         val_score=round(val_score, 6),
         baseline_val_score=round(baseline_val_score, 6),
@@ -247,17 +262,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-val", type=int, default=64)
     args = parser.parse_args(argv)
 
-    artifact = compile_cohort(
-        cohort_dir=args.cohort_dir,
-        out_path=args.out,
-        model_name=args.model,
-        optimizer_name=args.optimizer,
-        api_base=args.api_base,
-        api_key_env=args.api_key_env,
-        max_demos=args.max_demos,
-        max_train=args.max_train,
-        max_val=args.max_val,
-    )
+    try:
+        artifact = compile_cohort(
+            cohort_dir=args.cohort_dir,
+            out_path=args.out,
+            model_name=args.model,
+            optimizer_name=args.optimizer,
+            api_base=args.api_base,
+            api_key_env=args.api_key_env,
+            max_demos=args.max_demos,
+            max_train=args.max_train,
+            max_val=args.max_val,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"{parser.prog}: {exc}", file=sys.stderr)
+        return 1
     print(
         json.dumps(
             {

@@ -125,7 +125,7 @@ export function useChart2Roster(opts: UseChart2RosterOpts): RosterValue {
   const fallback = useMemo<string[]>(() => {
     if (opts.defaultSelected) return [...opts.defaultSelected];
     const want = Math.max(min, 6);
-    return [...opts.available.slice(0, want)];
+    return opts.available.slice(0, want);
   }, [opts.available, opts.defaultSelected, min]);
 
   const parsed = useMemo<string[]>(() => {

@@ -115,5 +115,12 @@ describe("WizardPreviewChartV2Container", () => {
     expect(barsFetchMock).toHaveBeenLastCalledWith({
       ...props, data_source: "aster", invalidateQueryKeys: [["scenario-preview", asterQuery]],
     });
+
+    view.rerender(<WizardPreviewChartV2Container {...props} data_source="aster" asset="ETH" />);
+    const next = screen.getByTestId("wizard-preview-show");
+    expect(next).toBeDisabled();
+    await waitFor(() => expect(next).toBeEnabled());
+    fireEvent.click(next);
+    await waitFor(() => expect(getScenarioPreviewMock).toHaveBeenCalledWith({ ...asterQuery, asset: "ETH" }));
   });
 });

@@ -20,6 +20,8 @@ pnpm install
 pnpm dev          # local Vite dev server on http://localhost:5173 (proxies /api to dashboard)
 pnpm build        # emits to crates/xvision-dashboard/static/, ready to bake into the binary
 pnpm typecheck    # tsc -b
+pnpm lint         # frontend correctness lint
+pnpm test         # Vitest unit tests
 ```
 
 After `pnpm build`, rebuild the dashboard crate (`cargo build -p xvision-dashboard`

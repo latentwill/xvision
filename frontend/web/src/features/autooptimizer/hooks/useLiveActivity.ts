@@ -116,10 +116,12 @@ export function useLiveActivity(): LiveActivity {
     latestAgeMs,
   });
 
-  const activeCycleId =
-    stream.activeCycleId ??
-    status?.active_cycle_id ??
-    (activity !== "idle" ? latestCycleId : null);
+  // Only status knows which cycle belongs to its controllable session.
+  // Its id can be absent before the first persisted event; do not offer
+  // controls for a previous run just because it remains in history or SSE.
+  const activeCycleId = source === "status" ? status?.active_cycle_id ?? null
+    : source === "stream" ? stream.activeCycleId
+    : source === "events" ? latestCycleId : null;
 
   // Also check the SSE stream for a cycle_started timestamp — the stream is
   // the fastest signal and always carries a ts (client-side when the backend
@@ -130,24 +132,21 @@ export function useLiveActivity(): LiveActivity {
   const streamStartedAtMs = useMemo(() => {
     for (let i = stream.events.length - 1; i >= 0; i--) {
       const et = kindOf(stream.events[i]);
-      if (et === "cycle_started") {
+      if (et === "cycle_started" && activeCycleId && stream.events[i].cycle_id === activeCycleId) {
         const ts = stream.events[i].ts;
         const t = ts ? new Date(ts).getTime() : NaN;
         return Number.isFinite(t) ? t : null;
       }
     }
     return null;
-  }, [stream.events]);
+  }, [stream.events, activeCycleId]);
 
   return {
     activity,
     source,
     activeCycleId,
-    session: status?.active_session ?? null,
+    session: source === "status" ? status?.active_session ?? null : null,
     connected: stream.connected,
-    // Prefer the stream timestamp when available — it's the most up-to-date
-    // signal. Fall back to persisted events (which are authoritative but may be
-    // from a previous cycle when the SSE stream already detected a new run).
-    startedAtMs: activity !== "idle" ? (streamStartedAtMs ?? startedAtMs) : null,
+    startedAtMs: streamStartedAtMs ?? (activeCycleId && activeCycleId === latestCycleId ? startedAtMs : null),
   };
 }

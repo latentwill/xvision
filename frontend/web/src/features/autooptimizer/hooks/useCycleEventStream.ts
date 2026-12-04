@@ -42,7 +42,7 @@ function parseSsePayload(raw: unknown, fallbackKind: string): CycleProgressEvent
   if (typeof raw !== "string" || raw.trim() === "") return null;
   const parsed = parseJsonObject(raw);
   if (!parsed) return null;
-  if ("dropped" in parsed) return null;
+  if (typeof parsed.dropped === "number") return { event_type: "lagged" };
 
   const data = isRecord(parsed.data) ? parsed.data : parsed;
   const kind =
@@ -72,10 +72,15 @@ function parseSsePayload(raw: unknown, fallbackKind: string): CycleProgressEvent
 // keeps one buffer so every surface agrees, and refcounts the connection so it
 // closes when the last consumer unmounts.
 
-let events: EventRow[] = [];
-let connected = false;
+interface StreamSnapshot {
+  events: EventRow[];
+  connected: boolean;
+  isRunning: boolean;
+  activeCycleId: string | null;
+}
+const empty: StreamSnapshot = { events: [], connected: false, isRunning: false, activeCycleId: null };
+let snapshot = empty;
 let source: EventSource | null = null;
-let refCount = 0;
 const listeners = new Set<() => void>();
 
 function notify() {
@@ -83,9 +88,25 @@ function notify() {
 }
 
 function appendEvent(event: CycleProgressEvent) {
+  if (event.event_type === "lagged") {
+    snapshot = { ...empty, connected: snapshot.connected };
+    notify();
+    return;
+  }
   const row: EventRow = { ...event, _row_id: nextRowId++ };
-  const base = events.length >= 200 ? events.slice(1) : events;
-  events = [...base, row];
+  const events = snapshot.events;
+  const kind = row.event_type;
+  const started = kind === "cycle_started";
+  const finished = kind === "cycle_finished" && (!row.cycle_id || row.cycle_id === snapshot.activeCycleId);
+  // Keep lifecycle evidence independent of the bounded display history.
+  const next = events.length >= 200 ? events.slice(1) : events.slice();
+  next.push(row);
+  snapshot = {
+    events: next,
+    connected: snapshot.connected,
+    isRunning: started || (!finished && snapshot.isRunning),
+    activeCycleId: started ? row.cycle_id ?? null : finished ? null : snapshot.activeCycleId,
+  };
   notify();
 }
 
@@ -94,17 +115,22 @@ function openSource() {
   const es = new EventSource("/api/autooptimizer/events");
   source = es;
   const handleMessage = (ev: Event) => {
+    if (es !== source) return;
     const event = parseSsePayload((ev as MessageEvent).data, ev.type);
     if (event) appendEvent(event);
   };
   es.addEventListener("open", () => {
-    connected = true;
+    if (es !== source) return;
+    snapshot = { ...snapshot, connected: true };
     notify();
   });
   es.addEventListener("message", handleMessage);
   for (const name of SSE_EVENT_NAMES) es.addEventListener(name, handleMessage);
   es.addEventListener("error", () => {
-    connected = false;
+    if (es !== source) return;
+    // Live frames have no replay id. A terminal event may be missed while
+    // disconnected; let status/persisted telemetry establish activity anew.
+    snapshot = empty;
     notify();
   });
 }
@@ -112,44 +138,19 @@ function openSource() {
 function closeSource() {
   source?.close();
   source = null;
-  connected = false;
+  snapshot = empty;
 }
 
 function subscribe(cb: () => void): () => void {
   listeners.add(cb);
-  refCount += 1;
   openSource();
   return () => {
     listeners.delete(cb);
-    refCount -= 1;
-    if (refCount <= 0) {
-      refCount = 0;
-      closeSource();
-    }
+    if (!listeners.size) closeSource();
   };
 }
 
-const getEvents = () => events;
-const getConnected = () => connected;
-
-export function useCycleEventStream(): {
-  events: EventRow[];
-  connected: boolean;
-  isRunning: boolean;
-  activeCycleId: string | null;
-} {
-  const evs = useSyncExternalStore(subscribe, getEvents, getEvents);
-  const isConnected = useSyncExternalStore(subscribe, getConnected, getConnected);
-
-  // Derive running state from the event buffer — single source of truth for
-  // both the heatmap and command bar so they don't diverge.
-  let isRunning = false;
-  let activeCycleId: string | null = null;
-  for (let i = evs.length - 1; i >= 0; i--) {
-    const et = evs[i].event_type ?? evs[i].type ?? evs[i].kind ?? "";
-    if (et === "cycle_finished") { isRunning = false; activeCycleId = null; break; }
-    if (et === "cycle_started") { isRunning = true; activeCycleId = evs[i].cycle_id ?? null; break; }
-  }
-
-  return { events: evs, connected: isConnected, isRunning, activeCycleId };
+const getSnapshot = () => snapshot;
+export function useCycleEventStream(): StreamSnapshot {
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

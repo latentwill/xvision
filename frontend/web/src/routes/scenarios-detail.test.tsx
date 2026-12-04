@@ -387,6 +387,32 @@ describe("ScenariosDetailRoute bars cache actions", () => {
     });
   });
 
+  it("keeps an accepted Aster fetch disabled until its status is known", async () => {
+    vi.mocked(scenarioApi.getScenario).mockResolvedValue({ ...scenario, data_source: { type: "AsterHistorical" } });
+    vi.mocked(chartApi.getScenarioChart).mockResolvedValue(chartPayload);
+    vi.mocked(cliApi.createCliJob).mockResolvedValue({ job_id: "aster-fetch", status: "queued" });
+    vi.mocked(cliApi.getCliJob).mockImplementation(() => new Promise(() => {}));
+    renderRoute();
+    fireEvent.click(await screen.findByRole("button", { name: "Fetch bars" }));
+    await waitFor(() => expect(cliApi.getCliJob).toHaveBeenCalledWith("aster-fetch"));
+    const queued = screen.getByRole("button", { name: /queued/i });
+    expect(queued).toBeDisabled();
+    fireEvent.click(queued);
+    expect(cliApi.createCliJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not queue a default-venue fetch for a synthetic scenario", async () => {
+    vi.mocked(scenarioApi.getScenario).mockResolvedValue({
+      ...scenario, data_source: { type: "SyntheticWalk", seed: 42, model: "RandomWalk" },
+    });
+    vi.mocked(chartApi.getScenarioChart).mockResolvedValue(chartPayload);
+    renderRoute();
+    const fetch = await screen.findByRole("button", { name: "Fetch bars" });
+    expect(fetch).toBeDisabled();
+    fireEvent.click(fetch);
+    expect(cliApi.createCliJob).not.toHaveBeenCalled();
+  });
+
   it("refetches the scenario chart when the indicator timeframe changes", async () => {
     const user = userEvent.setup();
     vi.mocked(scenarioApi.getScenario).mockResolvedValue(scenario);

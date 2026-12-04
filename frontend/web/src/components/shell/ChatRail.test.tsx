@@ -416,7 +416,7 @@ describe("ChatRail", () => {
 
   it("keeps the composer editable while a chat response is in flight", async () => {
     vi.mocked(chatApi.streamChat).mockImplementation(async function* () {
-      await new Promise(() => {});
+      yield await new Promise<never>(() => {});
     });
     renderRail();
 
@@ -446,10 +446,9 @@ describe("ChatRail", () => {
       signal,
     ) {
       capturedSignal = signal;
-      await new Promise<void>((resolve) => {
-        signal?.addEventListener("abort", () => resolve(), { once: true });
+      yield await new Promise<never>((_, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
       });
-      throw Object.assign(new Error("aborted"), { name: "AbortError" });
     });
     renderRail();
 
@@ -480,10 +479,9 @@ describe("ChatRail", () => {
       signal,
     ) {
       capturedSignal = signal;
-      await new Promise<void>((resolve) => {
-        signal?.addEventListener("abort", () => resolve(), { once: true });
+      yield await new Promise<never>((_, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
       });
-      throw Object.assign(new Error("aborted"), { name: "AbortError" });
     });
     renderRail();
 

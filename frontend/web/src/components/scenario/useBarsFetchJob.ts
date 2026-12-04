@@ -39,6 +39,8 @@ export function useBarsFetchJob(spec: BarsFetchSpec | null) {
     },
   });
 
+  // A newly accepted job is already queued before the first poll resolves.
+  const status = job.data?.status ?? create.data?.status;
   const terminal = isTerminalCliJobStatus(job.data?.status);
   const output = useQuery({
     queryKey: ["cli-job-output", jobId],
@@ -63,13 +65,13 @@ export function useBarsFetchJob(spec: BarsFetchSpec | null) {
   const errorText =
     create.error instanceof Error
       ? create.error.message
-      : job.data?.error_message ?? null;
+      : job.error?.message ?? job.data?.error_message ?? output.error?.message ?? null;
 
   return {
     start: () => { if (spec) create.mutate(spec); },
-    canStart: !!spec && !create.isPending && !isRunning(job.data?.status),
-    isActive: create.isPending || isRunning(job.data?.status),
-    statusText: statusLabel(job.data?.status, create.isPending),
+    canStart: !!spec && !create.isPending && !isRunning(status),
+    isActive: create.isPending || isRunning(status),
+    statusText: statusLabel(status, create.isPending),
     outputText,
     errorText,
     job: job.data,
@@ -145,6 +147,11 @@ function statusLabel(status: string | undefined, creating: boolean) {
       return "Bars fetch timed out.";
     case "cancelled":
       return "Bars fetch cancelled.";
+    case "orphaned":
+      return "Bars fetch lost its worker.";
+    case "output_cap_exceeded":
+    case "runtime_cap_exceeded":
+      return "Bars fetch stopped at its execution limit.";
     default:
       return null;
   }

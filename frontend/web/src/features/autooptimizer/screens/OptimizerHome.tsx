@@ -86,7 +86,10 @@ export function OptimizerHome() {
   const lastCycle = cycleRows[0] ?? null; // CycleRunSummary — only last_created_at exists
   const lastCycleDetail = useCycleRun(lastCycle?.cycle_id);
 
-  const headline = buildHeadline({
+  const headline = !isActive && !cycles.data ? {
+    title: cycles.isError ? "Cycle history unavailable." : "Loading cycle history…",
+    subtitle: "",
+  } : buildHeadline({
     state,
     activeLineages: countActiveLineages(lineage.data ?? []),
     lastCycle: lastCycle
@@ -120,8 +123,7 @@ export function OptimizerHome() {
     if (isActive) setLauncherOpen(false);
   }, [isActive]);
 
-  // Resolved across live SSE → server status → latest cycle, so Pause/Resume/
-  // Cancel stay wired even after a reload mid-run (empty SSE buffer).
+  // A status-backed session only exposes controls for its server-reported cycle.
   const activeCycleId = live.activeCycleId;
   // Raw SSE buffer for the OPTI trace capsule. useCycleEventStream is a shared
   // singleton, so this is the SAME socket useLiveActivity reads — no second
@@ -237,18 +239,20 @@ export function OptimizerHome() {
             <section className="space-y-3">
               <div className="text-[11px] uppercase tracking-widest text-text-4">
                 Trajectory
-                <span className="ml-2 normal-case tracking-normal text-text-3">
+                {cycles.data && <span className="ml-2 normal-case tracking-normal text-text-3">
                   {attemptCount} attempts · {cycleCount} cycle
                   {cycleCount === 1 ? "" : "s"}
-                </span>
+                </span>}
               </div>
               <div className="grid gap-4 lg:grid-cols-2">
-                <LineageRiver hasHistory={hasHistory} />
+                {cycles.data && <LineageRiver hasHistory={hasHistory} />}
                 <div className="rounded-md border border-border bg-surface-card p-5 space-y-3">
                   <div className="text-[11px] uppercase tracking-widest text-text-4">
                     Edge vs random
                   </div>
-                  <EdgeVsRandomChart rows={statsRows} />
+                  {stats.isError && !stats.data
+                    ? <p role="alert" className="text-[12px] text-danger">Could not load optimizer statistics.</p>
+                    : stats.data ? <EdgeVsRandomChart rows={statsRows} /> : <p className="text-[12px] text-text-3">Loading statistics…</p>}
                 </div>
               </div>
             </section>

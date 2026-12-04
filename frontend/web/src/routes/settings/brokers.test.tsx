@@ -135,6 +135,26 @@ describe("AsterBrokerCard", () => {
     }));
   });
 
+  it("requires a fresh signing-network choice when replacing an Aster wallet", async () => {
+    const endpoint = "https://perps.example.test";
+    mockBrokers({}, {}, { stored: true, configured: true, base_url: endpoint });
+    renderRoute();
+    const card = within(await screen.findByRole("region", { name: "Aster" }));
+    fireEvent.click(card.getByRole("button", { name: /edit replacement/i }));
+    expect(card.getByLabelText(/Custom base URL/)).toHaveValue(endpoint);
+    fireEvent.change(card.getByLabelText(/private key/i), { target: { value: VALID_KEY } });
+    fireEvent.change(card.getByLabelText("Master account address"), { target: { value: VALID_ADDR } });
+    fireEvent.click(card.getByRole("button", { name: "Save replacement" }));
+    expect(card.getByRole("alert")).toHaveTextContent("Select the signing network");
+    expect(settingsApi.setAsterCredentials).not.toHaveBeenCalled();
+    fireEvent.click(card.getByLabelText("Aster network"));
+    fireEvent.click(screen.getByRole("option", { name: "mainnet" }));
+    fireEvent.click(card.getByRole("button", { name: "Save replacement" }));
+    await waitFor(() => expect(settingsApi.setAsterCredentials).toHaveBeenCalledWith({
+      api_key: VALID_KEY, account_address: VALID_ADDR, network: "mainnet", base_url: endpoint,
+    }));
+  });
+
   it("reports zero equity and gives an actionable warning for Hedge Mode", async () => {
     mockBrokers({}, {}, { configured: true, stored: true, stored_key_id_suffix: "cafe" });
     vi.mocked(settingsApi.testAsterConnection)

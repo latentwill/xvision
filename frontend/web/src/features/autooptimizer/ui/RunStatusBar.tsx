@@ -62,10 +62,9 @@ function Metric({
  * whenever the optimizer is active — the answer to "is something running right
  * now" before the operator reads anything else.
  *
- * It is a status display, not a control surface: Pause/Resume/Cancel live in the
- * headline action slot (and only exist for a controllable `status`-backed run).
- * An inferred run (`source === "events"` — e.g. a CLI run with no IPC bridge)
- * still announces itself here, honestly omitting counters it can't know.
+ * Pause/Resume/Cancel are only available for a status-backed cycle. An
+ * inferred run (e.g. a CLI run with no IPC bridge) still announces itself
+ * here, omitting counters and controls we don't know.
  */
 export function RunStatusBar({
   activity,
@@ -86,11 +85,21 @@ export function RunStatusBar({
   const pauseMutation = usePauseCycle();
   const resumeMutation = useResumeCycle();
   const cancelMutation = useCancelCycle();
+  const [lastAction, setLastAction] = useState<"Pause" | "Resume" | "Cancel" | null>(null);
   if (activity === "idle") return null;
 
   const tone = TONE[activity];
   const cycleNo = session ? session.cycles_completed + 1 : null;
-  const controllable = session != null && cycleId != null;
+  const controllable = source === "status" && session != null && cycleId != null;
+  const busy = pauseMutation.isPending || resumeMutation.isPending || cancelMutation.isPending;
+  const mutations = { Pause: pauseMutation, Resume: resumeMutation, Cancel: cancelMutation };
+  const lastMutation = lastAction ? mutations[lastAction] : undefined;
+  const error = lastMutation?.variables === cycleId ? lastMutation?.error : null;
+  function request(action: keyof typeof mutations) {
+    if (!cycleId) return;
+    setLastAction(action);
+    mutations[action].mutate(cycleId);
+  }
 
   return (
     <div
@@ -123,16 +132,16 @@ export function RunStatusBar({
         <span className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => pauseMutation.mutate(cycleId!)}
-            disabled={pauseMutation.isPending}
+            onClick={() => request("Pause")}
+            disabled={busy}
             className="rounded border border-border px-2.5 py-1 text-[12px] text-text-2 hover:bg-surface-elev/40 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Pause
           </button>
           <button
             type="button"
-            onClick={() => cancelMutation.mutate(cycleId!)}
-            disabled={cancelMutation.isPending}
+            onClick={() => request("Cancel")}
+            disabled={busy}
             className="rounded border border-danger/40 px-2.5 py-1 text-[12px] text-danger hover:bg-danger/[0.06] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Cancel
@@ -143,21 +152,24 @@ export function RunStatusBar({
         <span className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => resumeMutation.mutate(cycleId!)}
-            disabled={resumeMutation.isPending}
+            onClick={() => request("Resume")}
+            disabled={busy}
             className="rounded bg-accent px-2.5 py-1 text-[12px] font-medium text-on-accent hover:opacity-90 transition-opacity disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Resume
           </button>
           <button
             type="button"
-            onClick={() => cancelMutation.mutate(cycleId!)}
-            disabled={cancelMutation.isPending}
+            onClick={() => request("Cancel")}
+            disabled={busy}
             className="rounded border border-danger/40 px-2.5 py-1 text-[12px] text-danger hover:bg-danger/[0.06] transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Cancel
           </button>
         </span>
+      )}
+      {error && (
+        <span role="alert" className="text-[12px] text-danger">{lastAction} failed: {error.message}</span>
       )}
 
       <span

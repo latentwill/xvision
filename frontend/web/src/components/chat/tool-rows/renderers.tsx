@@ -42,7 +42,7 @@ export function StrategyDiffRow({ row, onApprove }: ToolRowProps) {
           (w): w is string => typeof w === "string",
         );
       }
-    } catch (_e) {
+    } catch {
       // best-effort: ignore non-JSON output
     }
   }

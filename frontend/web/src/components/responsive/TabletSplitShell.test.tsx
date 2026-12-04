@@ -2,7 +2,6 @@ import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
-import type { ChatRailProps } from "@/components/shell/ChatRail";
 import { TabletSplitShell } from "./TabletSplitShell";
 
 vi.mock("@/components/shell/CommandPalette", () => ({
@@ -13,9 +12,8 @@ vi.mock("@/features/agent-runs/StripDockSlot", () => ({
   StripDockSlot: () => null,
 }));
 
-function SuspendedChatRail(_: ChatRailProps) {
+function SuspendedChatRail(): never {
   throw new Promise(() => {});
-  return null;
 }
 
 describe("TabletSplitShell", () => {

@@ -7,7 +7,7 @@ from typing import Any
 import dspy
 import pytest
 
-from xvision_dspy.compile import compile_cohort
+from xvision_dspy.compile import VetoModule, _extract_demos, _to_dspy_examples, compile_cohort, main
 from xvision_dspy.metric import parse_veto_decision, score_cohort_decisions
 from xvision_dspy.schema import CompiledVetoArtifact, WakeupRecord
 
@@ -135,3 +135,54 @@ def test_compile_cohort_never_reads_holdout_and_produces_artifact(tmp_path: Path
     assert loaded.val_count == 2
     assert artifact.instruction
     assert lm.calls > 0
+
+
+@pytest.mark.parametrize(("args", "error"), [
+    (["--max-train", "0"], "train.jsonl must be positive"),
+    (["--max-val", "-1"], "val.jsonl must be positive"),
+    (["--max-demos", "7"], "max_demos must be between 0 and 6"),
+    (["--api-key-env", "XVISION_TEST_ABSENT_KEY"], "XVISION_TEST_ABSENT_KEY"),
+])
+def test_cli_reports_input_errors_before_calling_provider(
+    tmp_path: Path, capsys, monkeypatch, args, error,
+) -> None:
+    row = json.dumps(_make_record("2025-01-01T00:00:00Z", 62.0, 1.0))
+    (tmp_path / "train.jsonl").write_text(row, encoding="utf-8")
+    (tmp_path / "val.jsonl").write_text(row, encoding="utf-8")
+    monkeypatch.delenv("XVISION_TEST_ABSENT_KEY", raising=False)
+    monkeypatch.setattr(dspy, "LM", lambda *a, **kw: pytest.fail("unexpected provider access"))
+    out = tmp_path / "artifact.json"
+    rc = main(["--cohort-dir", str(tmp_path), "--out", str(out), "--model", "test/static", *args])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert error in captured.err
+    assert not captured.out and not out.exists()
+
+
+def test_cli_reports_bad_jsonl_path_and_physical_line(tmp_path: Path, capsys) -> None:
+    (tmp_path / "train.jsonl").write_text("\n{bad json}\n", encoding="utf-8")
+    out = tmp_path / "artifact.json"
+    assert main(["--cohort-dir", str(tmp_path), "--out", str(out), "--model", "test/static"]) == 1
+    assert f"{tmp_path}/train.jsonl:2:" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_rejects_mismatched_validation_strategy_before_scoring(tmp_path: Path) -> None:
+    row = _make_record("2025-01-01T00:00:00Z", 62.0, 1.0)
+    (tmp_path / "train.jsonl").write_text(json.dumps(row), encoding="utf-8")
+    row["strategy_id"] = "different-strategy"
+    (tmp_path / "val.jsonl").write_text(json.dumps(row), encoding="utf-8")
+    lm = StaticJsonTestLM()
+    with pytest.raises(ValueError, match="val.jsonl.*different-strategy"):
+        compile_cohort(tmp_path, tmp_path / "artifact.json", "test/static", lm=lm)
+    assert lm.calls == 0
+
+
+def test_labeled_demo_does_not_disclose_post_entry_exit_in_runtime_prompt() -> None:
+    row = _make_record("2025-01-01T00:00:00Z", 28.0, -1.4)
+    row["outcome"]["exit_reason"] = "post_entry_exit_marker"
+    module = VetoModule()
+    module.predict.demos = _to_dspy_examples([WakeupRecord.model_validate(row)])
+    demo, = _extract_demos(module)
+    assert (demo.action, demo.size_mult) == ("veto", 0.0)
+    assert "post_entry_exit_marker" not in demo.model_dump_json()

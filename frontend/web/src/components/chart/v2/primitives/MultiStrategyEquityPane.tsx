@@ -88,7 +88,7 @@ function axisNumber(value: unknown, fallback: number): number {
 
 function readableXAxis(baseAxis: uPlot.Axis | undefined): uPlot.Axis {
   return {
-    ...(baseAxis ?? {}),
+    ...baseAxis,
     size: Math.max(axisNumber(baseAxis?.size, 0), MIN_X_AXIS_LABEL_SIZE),
     gap: Math.max(axisNumber(baseAxis?.gap, 0), MIN_X_AXIS_LABEL_GAP),
     values: (_u: uPlot, vals: number[]) => vals.map(compactXAxisLabel),

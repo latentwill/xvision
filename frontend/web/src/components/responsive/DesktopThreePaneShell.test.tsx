@@ -2,7 +2,6 @@ import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { ChatRailProps } from "@/components/shell/ChatRail";
 import { useUi } from "@/stores/ui";
 import { DesktopThreePaneShell } from "./DesktopThreePaneShell";
 
@@ -24,7 +23,7 @@ vi.mock("@/features/onboarding", () => ({
   useFirstRunTour: useFirstRunTourMock,
 }));
 
-function StubChatRail(_: ChatRailProps) {
+function StubChatRail() {
   return <aside data-testid="chat-rail" />;
 }
 
@@ -83,7 +82,7 @@ describe("DesktopThreePaneShell", () => {
 
   it("keeps the third grid cell mounted while the chat rail is suspended", () => {
     const neverResolves = new Promise<void>(() => {});
-    function SuspendingRail(_: ChatRailProps): JSX.Element {
+    function SuspendingRail(): never {
       throw neverResolves;
     }
 

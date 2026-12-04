@@ -5,6 +5,9 @@ import { renderWithProviders } from "../test-utils";
 import { OptimizerSessionDetail } from "./OptimizerSessionDetail";
 import * as client from "@/api/client";
 
+// The route exercises real queries and chart data; jsdom has no canvas renderer.
+vi.mock("../ui/usePlotSimple", () => ({ usePlotSimple: vi.fn() }));
+
 // ─── Fixtures ─────────────────────────────────────────────────────────────────
 
 const SESSION_ID = "01HXSESSION001";

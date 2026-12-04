@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "typecheck": "tsc -b",
+    "lint": "oxlint --max-warnings=0 src scripts *.ts *.js",
     "test": "vitest run",
     "gen:chart-v2-fixtures": "node --experimental-strip-types ../../scripts/gen-chart-v2-fixtures.ts"
   },
@@ -42,6 +43,7 @@
     "@vitest/ui": "^3.2.6",
     "autoprefixer": "^10.4.19",
     "jsdom": "^29.1.1",
+    "oxlint": "^1.96.0",
     "postcss": "^8.4.39",
     "tailwindcss": "^3.4.7",
     "typescript": "~5.5.4",

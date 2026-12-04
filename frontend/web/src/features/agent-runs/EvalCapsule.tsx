@@ -174,7 +174,7 @@ export function EvalCapsule({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onExpandDock && onExpandDock();
+              onExpandDock?.();
             }}
             aria-label="Expand trace dock"
             title="Expand trace dock"
@@ -195,7 +195,7 @@ export function EvalCapsule({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onPopOut && onPopOut();
+              onPopOut?.();
             }}
             aria-label="open dedicated trace view"
             title="Open in dedicated route"

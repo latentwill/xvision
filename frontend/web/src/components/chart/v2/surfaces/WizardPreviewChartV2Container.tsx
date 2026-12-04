@@ -71,17 +71,19 @@ export function WizardPreviewChartV2Container({
   }, [asset, from, to, granularity, data_source, includeBaseline]);
 
   const ready = !!debounced.asset && !!debounced.from && !!debounced.to;
-  const sourceReady = data_source === debounced.data_source;
+  const inputsReady = data_source === debounced.data_source && asset === debounced.asset
+    && from === debounced.from && to === debounced.to && granularity === debounced.granularity
+    && !!includeBaseline === debounced.baseline;
   const previewQueryKey = ["scenario-preview", debounced] as const;
 
   const query = useQuery({
     queryKey: previewQueryKey,
     queryFn: () => getScenarioPreview(debounced),
-    enabled: ready && sourceReady && shown,
+    enabled: ready && inputsReady && shown,
     staleTime: 30_000,
   });
   const barsFetch = useBarsFetchJob(
-    ready && sourceReady && shown
+    ready && inputsReady && shown
       ? {
           asset: debounced.asset,
           from: debounced.from,
@@ -105,7 +107,7 @@ export function WizardPreviewChartV2Container({
       <button
         type="button"
         data-testid="wizard-preview-show"
-        disabled={!sourceReady}
+        disabled={!inputsReady}
         onClick={() => setShown(true)}
         className="inline-flex items-center gap-2 px-3.5 py-2 rounded text-[13px] font-medium border border-border text-text hover:border-text-3 transition-colors"
       >

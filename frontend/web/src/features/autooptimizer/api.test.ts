@@ -9,6 +9,7 @@ import {
   listLineageNodes,
   startOptimizerRun,
   useCycleEvents,
+  useOptimizerStats,
   useRiver,
   type CycleRunDetail,
 } from "./api";
@@ -69,6 +70,16 @@ describe("autooptimizer api additions", () => {
       method: "POST",
       body: JSON.stringify(body),
     });
+  });
+
+  it("does not treat a JSON error response as optimizer stats", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({
+      code: "internal", message: "Metrics unavailable",
+    }), { status: 500, headers: { "Content-Type": "application/json" } }));
+    const { result } = renderHook(() => useOptimizerStats(), { wrapper: makeWrapper() });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error?.message).toContain("Metrics unavailable");
+    expect(result.current.data).toBeUndefined();
   });
 
 });

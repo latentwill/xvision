@@ -66,16 +66,6 @@ export function ConsoleModule({
     live ? { pollMs: 4_000 } : undefined,
   );
 
-  // The live SSE buffer is the freshest source ONLY when it holds this cycle
-  // from its cycle_started; otherwise we fall back to the polled persisted log.
-  const streamHasLiveCycle = useMemo(() => {
-    if (!live || !liveCycleId) return false;
-    return stream.events.some((e) => {
-      const et = e.event_type ?? e.type ?? e.kind ?? "";
-      return et === "cycle_started" && e.cycle_id === liveCycleId;
-    });
-  }, [live, liveCycleId, stream.events]);
-
   // Persistence-worker race: when cycle_finished arrives on the stream, the
   // backend's event-persister task may not have drained its queue yet — a
   // fetch right now could cache an empty log for 60s. Invalidate the query
@@ -102,41 +92,36 @@ export function ConsoleModule({
   // Same race on the read side: the stream buffer still holds the finished
   // cycle's events. If the persisted fetch comes back empty for that cycle,
   // replay from the buffer instead of degrading to the node-derived fallback.
-  const streamReplayEvents = useMemo(() => {
-    if (!replayId) return [];
-    const start = stream.events.findIndex((e) => {
-      const et = e.event_type ?? e.type ?? e.kind ?? "";
-      return et === "cycle_started" && e.cycle_id === replayId;
-    });
-    return start === -1 ? [] : stream.events.slice(start);
-  }, [stream.events, replayId]);
-  const useStreamBuffer = !live && persistedEmpty && streamReplayEvents.length > 0;
+  const selectedId = live ? liveCycleId : replayId;
+  const bufferedEvents = useMemo(() => {
+    if (!selectedId || (!live && !persistedEmpty)) return [];
+    const start = stream.events.findIndex((e) =>
+      (e.event_type ?? e.type ?? e.kind) === "cycle_started" && e.cycle_id === selectedId);
+    if (start < 0) return [];
+    // Keep unscoped events within this cycle's boundaries, but never replay
+    // later cycles from the same shared socket into a pinned detail view.
+    let end = start + 1;
+    while (end < stream.events.length) {
+      const e = stream.events[end]!;
+      if (e.cycle_id && e.cycle_id !== selectedId) break;
+      end++;
+      if ((e.event_type ?? e.type ?? e.kind) === "cycle_finished") break;
+    }
+    return start === 0 && end === stream.events.length ? stream.events : stream.events.slice(start, end);
+  }, [selectedId, live, persistedEmpty, stream.events]);
 
   // Replay edge case: events pruned / pre-persistence cycle / older backend
   // (and nothing usable in the stream buffer either).
   const eventsUnavailable =
-    !live && replayId != null && persistedEmpty && !useStreamBuffer;
+    !live && replayId != null && persistedEmpty && bufferedEvents.length === 0;
   // Fetched unconditionally in replay mode: it's one cached query (CycleDetail
   // shares the key) and gives the header its strategy identity; it doubles as
   // the node-derived board fallback when the event log is unavailable.
   const replayRun = useCycleRun(replayId ?? undefined);
 
-  const events = useMemo(() => {
-    if (live) {
-      return streamHasLiveCycle
-        ? stream.events
-        : (persisted.data ?? []).map(normalizePersisted);
-    }
-    if (useStreamBuffer) return streamReplayEvents;
-    return (persisted.data ?? []).map(normalizePersisted);
-  }, [
-    live,
-    streamHasLiveCycle,
-    useStreamBuffer,
-    streamReplayEvents,
-    stream.events,
-    persisted.data,
-  ]);
+  const events = useMemo(() => bufferedEvents.length
+    ? bufferedEvents
+    : (persisted.data ?? []).map(normalizePersisted), [bufferedEvents, persisted.data]);
 
   const board = useMemo(() => {
     const fromEvents = buildBoardState(events);
@@ -168,13 +153,20 @@ export function ConsoleModule({
     return best ? best.slice(0, 8) : null;
   }, [replayRun.data]);
 
-  if (!live && !cycleId && !cycles.isLoading && (cycles.data?.length ?? 0) === 0) {
+  if (!live && !cycleId && !cycles.data) {
+    return cycles.isError ? (
+      <button type="button" onClick={() => void cycles.refetch()} className="text-[13px] text-text-2 underline">
+        Retry cycle history
+      </button>
+    ) : null;
+  }
+  if (!live && !cycleId && cycles.data?.length === 0) {
     return <NeverRanExplainer launchAction={launchAction} />;
   }
 
   const replaySummary = cycles.data?.find((c) => c.cycle_id === replayId);
   const lastCycleAgo = formatRelativeTime(replaySummary?.last_created_at);
-  const headerCycleId = board.cycleId ?? activity.activeCycleId ?? stream.activeCycleId;
+  const headerCycleId = board.cycleId ?? activity.activeCycleId;
   const liveStrategyId = activity.session?.strategy_id;
   const replayId8 = replayId ? replayId.slice(0, 8) : null;
 
@@ -258,7 +250,7 @@ export function ConsoleModule({
         <NarratedFeed
           events={events}
           maxItems={feedMaxItems}
-          viewAllHref={liveCycleId ?? replayId ? `/optimizer/cycle/${liveCycleId ?? replayId}` : undefined}
+          viewAllHref={selectedId ? `/optimizer/cycle/${selectedId}` : undefined}
         />
       )}
     </section>
