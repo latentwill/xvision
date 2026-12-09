@@ -12,6 +12,16 @@ container reports must match the tag pulled.
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-09
+
+### Added & Improved
+
+- **Mechanistic Eval Patch (`6d14b03f5`)** — Bypass native LLM provider setup and agent diagnostics for deterministic mechanistic evaluations.
+- **Wave 1 — Preflight, Exit Reasons & Scenario Polish** — Unblocked deterministic/ONNX eval preflight without LLM credentials, added full 0.40 exit-reason pills/labels, and resolved scenario clone, settings, and trace edge cases.
+- **Wave 2 — 0.40 Telemetry Spans, Microsecond Timing & Optimizer APIs** — Added 6 first-class observability span kinds (`regime.eval`, `filter.deterministic`, `meta.onnx`, `stage_b.veto`, `execution.policy`, `exit.engine`), sub-millisecond `duration_us` recording, fill provenance & Stage-B telemetry persistence (migration `079`), SSE snapshot blob export, and dashboard API endpoints for scenario regime classification/persistence, MAP-Elites archives, 3-Lens Borda tournaments, and ONNX test evaluation.
+- **Wave 3 — Strategy, Scenario, Eval, Regime Router & AutoOptimizer UI/UX** — Added interactive `StrategyPipelineStrip`, `SizingCurvePreview`, `RegimeTimelineRibbon` (with HTF router controls and transitions table), `EvalTelemetryDeck` (Stage-B/ONNX funnel, maker/taker split, exit breakdown, baseline deltas), `MapElitesGrid`, `TournamentPanel`, and live telemetry badges in `DecisionsTable`.
+- **Wave 4 — Trace Display Overhaul** — Added full 0.40 span taxonomy and Signal Dark category styles, microsecond duration formatting (`formatDurationUs`), Signal Dark structured inspector cards (`OnnxMetaCard` with SVG `P(win)` probability gauge, `StageBVetoCard`, `ExecutionPolicyCard`, `ExitEngineCard`, `RegimeEvalCard`, `FilterDeterministicCard`, `CausalFeatureSnapshotCard`, `DecisionPipelineStepper`, `DecisionOutcomeCard`, and `supervisor_notes`), trace filter presets, quiet-bar folding & windowed slicing in `SpanTree`, `LINEAR | LOG µs` + decision-zoom waterfall in `FlameGraph`, and bi-directional decision↔trace linkage.
+
 ## [0.40.0] - 2026-12-09
 
 ### Architectural Pivot — Deterministic Core, Targeted LLMs & Causal Dataset Factory
