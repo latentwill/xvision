@@ -9,7 +9,7 @@ use crate::agents::{Agent, AgentSlot};
 use crate::api::{agents as agents_api, strategy as strategy_api, ApiContext, ApiError};
 use crate::strategies::agent_ref::{canonical_role, AgentRef};
 use crate::strategies::validate::{route_readiness_for_strategy, RouteDiagnosticReason, RouteReadiness};
-use crate::strategies::Strategy;
+use crate::strategies::{DecisionMode, Strategy};
 use crate::tools::built_in_tool_descriptors;
 
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
@@ -79,11 +79,11 @@ pub enum DiagnosticsError {
 }
 
 pub fn assert_launchable(diag: &StrategyDiagnostics) -> Result<(), DiagnosticsError> {
-    if diag.per_agent.is_empty() {
-        return Err(DiagnosticsError::NoAgents(diag.strategy_id.clone()));
-    }
     if diag.launchable {
         return Ok(());
+    }
+    if diag.per_agent.is_empty() {
+        return Err(DiagnosticsError::NoAgents(diag.strategy_id.clone()));
     }
 
     let mut parts = Vec::new();
@@ -287,8 +287,16 @@ pub fn diagnose(strategy: &Strategy, agents: &[Agent]) -> StrategyDiagnostics {
 
     let mut route = route_readiness_for_strategy(strategy);
     augment_route_readiness(strategy, agents, &mut route);
-    let launchable =
-        !per_agent.is_empty() && unregistered_tools.is_empty() && has_decision_path && route.launchable;
+    let (has_decision_path, launchable) = if strategy.decision_mode == DecisionMode::Mechanistic {
+        let ready = strategy
+            .mechanistic_config
+            .as_ref()
+            .is_some_and(|cfg| !cfg.entry_rules.is_empty());
+        (ready, ready)
+    } else {
+        let ready = !per_agent.is_empty() && unregistered_tools.is_empty() && has_decision_path && route.launchable;
+        (has_decision_path, ready)
+    };
 
     StrategyDiagnostics {
         strategy_id,

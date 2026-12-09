@@ -1,0 +1,597 @@
+{
+  "version": "1.0",
+  "decision_mode": "mechanistic",
+  "timeframes": [
+    "1h",
+    "4h"
+  ],
+  "profiles": [
+    "passive_runner",
+    "urgent_capped"
+  ],
+  "total_bundles": 64,
+  "counts_by_regime": {
+    "trend": 16,
+    "expansion": 16,
+    "chop": 16,
+    "crash": 16
+  },
+  "bundles": [
+    {
+      "id": "trend_htf_pullback-1h-passive_runner",
+      "file": "trend_htf_pullback-1h-passive_runner.json",
+      "regime_bucket": "trend",
+      "family": "trend_htf_pullback",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "trend_htf_pullback-1h-urgent_capped",
+      "file": "trend_htf_pullback-1h-urgent_capped.json",
+      "regime_bucket": "trend",
+      "family": "trend_htf_pullback",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "trend_htf_pullback-4h-passive_runner",
+      "file": "trend_htf_pullback-4h-passive_runner.json",
+      "regime_bucket": "trend",
+      "family": "trend_htf_pullback",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "trend_htf_pullback-4h-urgent_capped",
+      "file": "trend_htf_pullback-4h-urgent_capped.json",
+      "regime_bucket": "trend",
+      "family": "trend_htf_pullback",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "trend_hma_slope-1h-passive_runner",
+      "file": "trend_hma_slope-1h-passive_runner.json",
+      "regime_bucket": "trend",
+      "family": "trend_hma_slope",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "trend_hma_slope-1h-urgent_capped",
+      "file": "trend_hma_slope-1h-urgent_capped.json",
+      "regime_bucket": "trend",
+      "family": "trend_hma_slope",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "trend_hma_slope-4h-passive_runner",
+      "file": "trend_hma_slope-4h-passive_runner.json",
+      "regime_bucket": "trend",
+      "family": "trend_hma_slope",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "trend_hma_slope-4h-urgent_capped",
+      "file": "trend_hma_slope-4h-urgent_capped.json",
+      "regime_bucket": "trend",
+      "family": "trend_hma_slope",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "trend_donchian_di-1h-passive_runner",
+      "file": "trend_donchian_di-1h-passive_runner.json",
+      "regime_bucket": "trend",
+      "family": "trend_donchian_di",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "trend_donchian_di-1h-urgent_capped",
+      "file": "trend_donchian_di-1h-urgent_capped.json",
+      "regime_bucket": "trend",
+      "family": "trend_donchian_di",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "trend_donchian_di-4h-passive_runner",
+      "file": "trend_donchian_di-4h-passive_runner.json",
+      "regime_bucket": "trend",
+      "family": "trend_donchian_di",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "trend_donchian_di-4h-urgent_capped",
+      "file": "trend_donchian_di-4h-urgent_capped.json",
+      "regime_bucket": "trend",
+      "family": "trend_donchian_di",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "trend_supertrend_adx-1h-passive_runner",
+      "file": "trend_supertrend_adx-1h-passive_runner.json",
+      "regime_bucket": "trend",
+      "family": "trend_supertrend_adx",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "trend_supertrend_adx-1h-urgent_capped",
+      "file": "trend_supertrend_adx-1h-urgent_capped.json",
+      "regime_bucket": "trend",
+      "family": "trend_supertrend_adx",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "trend_supertrend_adx-4h-passive_runner",
+      "file": "trend_supertrend_adx-4h-passive_runner.json",
+      "regime_bucket": "trend",
+      "family": "trend_supertrend_adx",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "trend_supertrend_adx-4h-urgent_capped",
+      "file": "trend_supertrend_adx-4h-urgent_capped.json",
+      "regime_bucket": "trend",
+      "family": "trend_supertrend_adx",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_squeeze_release-1h-passive_runner",
+      "file": "expansion_squeeze_release-1h-passive_runner.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_squeeze_release",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_squeeze_release-1h-urgent_capped",
+      "file": "expansion_squeeze_release-1h-urgent_capped.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_squeeze_release",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_squeeze_release-4h-passive_runner",
+      "file": "expansion_squeeze_release-4h-passive_runner.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_squeeze_release",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_squeeze_release-4h-urgent_capped",
+      "file": "expansion_squeeze_release-4h-urgent_capped.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_squeeze_release",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_donchian_prevday_rvol-1h-passive_runner",
+      "file": "expansion_donchian_prevday_rvol-1h-passive_runner.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_donchian_prevday_rvol",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_donchian_prevday_rvol-1h-urgent_capped",
+      "file": "expansion_donchian_prevday_rvol-1h-urgent_capped.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_donchian_prevday_rvol",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_donchian_prevday_rvol-4h-passive_runner",
+      "file": "expansion_donchian_prevday_rvol-4h-passive_runner.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_donchian_prevday_rvol",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_donchian_prevday_rvol-4h-urgent_capped",
+      "file": "expansion_donchian_prevday_rvol-4h-urgent_capped.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_donchian_prevday_rvol",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_atr_impulse-1h-passive_runner",
+      "file": "expansion_atr_impulse-1h-passive_runner.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_atr_impulse",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_atr_impulse-1h-urgent_capped",
+      "file": "expansion_atr_impulse-1h-urgent_capped.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_atr_impulse",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_atr_impulse-4h-passive_runner",
+      "file": "expansion_atr_impulse-4h-passive_runner.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_atr_impulse",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_atr_impulse-4h-urgent_capped",
+      "file": "expansion_atr_impulse-4h-urgent_capped.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_atr_impulse",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_vwap_breakout-1h-passive_runner",
+      "file": "expansion_vwap_breakout-1h-passive_runner.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_vwap_breakout",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_vwap_breakout-1h-urgent_capped",
+      "file": "expansion_vwap_breakout-1h-urgent_capped.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_vwap_breakout",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_vwap_breakout-4h-passive_runner",
+      "file": "expansion_vwap_breakout-4h-passive_runner.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_vwap_breakout",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "expansion_vwap_breakout-4h-urgent_capped",
+      "file": "expansion_vwap_breakout-4h-urgent_capped.json",
+      "regime_bucket": "expansion",
+      "family": "expansion_vwap_breakout",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "chop_vwap_fade-1h-passive_runner",
+      "file": "chop_vwap_fade-1h-passive_runner.json",
+      "regime_bucket": "chop",
+      "family": "chop_vwap_fade",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "chop_vwap_fade-1h-urgent_capped",
+      "file": "chop_vwap_fade-1h-urgent_capped.json",
+      "regime_bucket": "chop",
+      "family": "chop_vwap_fade",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "chop_vwap_fade-4h-passive_runner",
+      "file": "chop_vwap_fade-4h-passive_runner.json",
+      "regime_bucket": "chop",
+      "family": "chop_vwap_fade",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "chop_vwap_fade-4h-urgent_capped",
+      "file": "chop_vwap_fade-4h-urgent_capped.json",
+      "regime_bucket": "chop",
+      "family": "chop_vwap_fade",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "chop_band_reclaim-1h-passive_runner",
+      "file": "chop_band_reclaim-1h-passive_runner.json",
+      "regime_bucket": "chop",
+      "family": "chop_band_reclaim",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "chop_band_reclaim-1h-urgent_capped",
+      "file": "chop_band_reclaim-1h-urgent_capped.json",
+      "regime_bucket": "chop",
+      "family": "chop_band_reclaim",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "chop_band_reclaim-4h-passive_runner",
+      "file": "chop_band_reclaim-4h-passive_runner.json",
+      "regime_bucket": "chop",
+      "family": "chop_band_reclaim",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "chop_band_reclaim-4h-urgent_capped",
+      "file": "chop_band_reclaim-4h-urgent_capped.json",
+      "regime_bucket": "chop",
+      "family": "chop_band_reclaim",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "chop_rsi_mfi_fade-1h-passive_runner",
+      "file": "chop_rsi_mfi_fade-1h-passive_runner.json",
+      "regime_bucket": "chop",
+      "family": "chop_rsi_mfi_fade",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "chop_rsi_mfi_fade-1h-urgent_capped",
+      "file": "chop_rsi_mfi_fade-1h-urgent_capped.json",
+      "regime_bucket": "chop",
+      "family": "chop_rsi_mfi_fade",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "chop_rsi_mfi_fade-4h-passive_runner",
+      "file": "chop_rsi_mfi_fade-4h-passive_runner.json",
+      "regime_bucket": "chop",
+      "family": "chop_rsi_mfi_fade",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "chop_rsi_mfi_fade-4h-urgent_capped",
+      "file": "chop_rsi_mfi_fade-4h-urgent_capped.json",
+      "regime_bucket": "chop",
+      "family": "chop_rsi_mfi_fade",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "chop_cci_reversion-1h-passive_runner",
+      "file": "chop_cci_reversion-1h-passive_runner.json",
+      "regime_bucket": "chop",
+      "family": "chop_cci_reversion",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "chop_cci_reversion-1h-urgent_capped",
+      "file": "chop_cci_reversion-1h-urgent_capped.json",
+      "regime_bucket": "chop",
+      "family": "chop_cci_reversion",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "chop_cci_reversion-4h-passive_runner",
+      "file": "chop_cci_reversion-4h-passive_runner.json",
+      "regime_bucket": "chop",
+      "family": "chop_cci_reversion",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "chop_cci_reversion-4h-urgent_capped",
+      "file": "chop_cci_reversion-4h-urgent_capped.json",
+      "regime_bucket": "chop",
+      "family": "chop_cci_reversion",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "crash_breakdown_short-1h-passive_runner",
+      "file": "crash_breakdown_short-1h-passive_runner.json",
+      "regime_bucket": "crash",
+      "family": "crash_breakdown_short",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "short"
+    },
+    {
+      "id": "crash_breakdown_short-1h-urgent_capped",
+      "file": "crash_breakdown_short-1h-urgent_capped.json",
+      "regime_bucket": "crash",
+      "family": "crash_breakdown_short",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "short"
+    },
+    {
+      "id": "crash_breakdown_short-4h-passive_runner",
+      "file": "crash_breakdown_short-4h-passive_runner.json",
+      "regime_bucket": "crash",
+      "family": "crash_breakdown_short",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "short"
+    },
+    {
+      "id": "crash_breakdown_short-4h-urgent_capped",
+      "file": "crash_breakdown_short-4h-urgent_capped.json",
+      "regime_bucket": "crash",
+      "family": "crash_breakdown_short",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "short"
+    },
+    {
+      "id": "crash_capitulation_bounce-1h-passive_runner",
+      "file": "crash_capitulation_bounce-1h-passive_runner.json",
+      "regime_bucket": "crash",
+      "family": "crash_capitulation_bounce",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "crash_capitulation_bounce-1h-urgent_capped",
+      "file": "crash_capitulation_bounce-1h-urgent_capped.json",
+      "regime_bucket": "crash",
+      "family": "crash_capitulation_bounce",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "crash_capitulation_bounce-4h-passive_runner",
+      "file": "crash_capitulation_bounce-4h-passive_runner.json",
+      "regime_bucket": "crash",
+      "family": "crash_capitulation_bounce",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "crash_capitulation_bounce-4h-urgent_capped",
+      "file": "crash_capitulation_bounce-4h-urgent_capped.json",
+      "regime_bucket": "crash",
+      "family": "crash_capitulation_bounce",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "crash_extreme_stretch_counter-1h-passive_runner",
+      "file": "crash_extreme_stretch_counter-1h-passive_runner.json",
+      "regime_bucket": "crash",
+      "family": "crash_extreme_stretch_counter",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "crash_extreme_stretch_counter-1h-urgent_capped",
+      "file": "crash_extreme_stretch_counter-1h-urgent_capped.json",
+      "regime_bucket": "crash",
+      "family": "crash_extreme_stretch_counter",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "crash_extreme_stretch_counter-4h-passive_runner",
+      "file": "crash_extreme_stretch_counter-4h-passive_runner.json",
+      "regime_bucket": "crash",
+      "family": "crash_extreme_stretch_counter",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "long"
+    },
+    {
+      "id": "crash_extreme_stretch_counter-4h-urgent_capped",
+      "file": "crash_extreme_stretch_counter-4h-urgent_capped.json",
+      "regime_bucket": "crash",
+      "family": "crash_extreme_stretch_counter",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "long"
+    },
+    {
+      "id": "crash_defensive_hedge-1h-passive_runner",
+      "file": "crash_defensive_hedge-1h-passive_runner.json",
+      "regime_bucket": "crash",
+      "family": "crash_defensive_hedge",
+      "timeframe": "1h",
+      "profile": "passive_runner",
+      "direction": "short"
+    },
+    {
+      "id": "crash_defensive_hedge-1h-urgent_capped",
+      "file": "crash_defensive_hedge-1h-urgent_capped.json",
+      "regime_bucket": "crash",
+      "family": "crash_defensive_hedge",
+      "timeframe": "1h",
+      "profile": "urgent_capped",
+      "direction": "short"
+    },
+    {
+      "id": "crash_defensive_hedge-4h-passive_runner",
+      "file": "crash_defensive_hedge-4h-passive_runner.json",
+      "regime_bucket": "crash",
+      "family": "crash_defensive_hedge",
+      "timeframe": "4h",
+      "profile": "passive_runner",
+      "direction": "short"
+    },
+    {
+      "id": "crash_defensive_hedge-4h-urgent_capped",
+      "file": "crash_defensive_hedge-4h-urgent_capped.json",
+      "regime_bucket": "crash",
+      "family": "crash_defensive_hedge",
+      "timeframe": "4h",
+      "profile": "urgent_capped",
+      "direction": "short"
+    }
+  ]
+}

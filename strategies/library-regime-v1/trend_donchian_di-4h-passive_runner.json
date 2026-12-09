@@ -1,0 +1,262 @@
+{
+  "manifest": {
+    "id": "trend_donchian_di-4h-passive_runner",
+    "display_name": "Trend Donchian-DI (4h, Passive Runner)",
+    "plain_summary": "[trend] Causal HTF EMA(20)>EMA(50) with ADX(14)>20, DI+>DI- persistence, and 20-bar Donchian breakout. Exit: ATR trailing stop with multi-leg partial TP and breakeven SL shift.",
+    "creator": "@xvision",
+    "template": "trend_donchian_di",
+    "regime_fit": [
+      "trending_bull",
+      "trending_bear"
+    ],
+    "asset_universe": [
+      "BTC/USD",
+      "ETH/USD",
+      "SOL/USD"
+    ],
+    "decision_cadence_minutes": 240,
+    "timeframe_requirements": {
+      "auxiliary": [
+        "1d"
+      ]
+    },
+    "attested_with": [],
+    "required_tools": [],
+    "risk_preset_or_config": "balanced",
+    "published_at": null,
+    "min_warmup_bars": 60,
+    "color": null,
+    "execution_mode": "per_asset",
+    "capital_mode": "pooled"
+  },
+  "hypothesis": {
+    "family": "trend_donchian_di",
+    "statement": "Follow directional breakouts aligned with causal HTF EMA trend when DI+ leads DI- and price breaks the 20-bar Donchian high on elevated RVOL.",
+    "target_regime": [
+      "trending_bull",
+      "trending_bear"
+    ],
+    "avoid_regime": [
+      "chop",
+      "range_bound"
+    ],
+    "asset_assumptions": [
+      "liquid_perps",
+      "multi_asset"
+    ],
+    "timeframe_preferred": "4h",
+    "entry_logic": [
+      "long on trend_donchian_di_breakout"
+    ],
+    "exit_logic": [
+      "ATR trailing stop with multi-leg partial TP and breakeven SL shift."
+    ],
+    "risk_logic": {
+      "max_trade_frequency": "medium",
+      "no_direct_flips": true
+    }
+  },
+  "agents": [],
+  "pipeline": {
+    "kind": "single"
+  },
+  "regime_slot": null,
+  "trader_slot": null,
+  "risk": {
+    "risk_pct_per_trade": 0.015,
+    "max_concurrent_positions": 2,
+    "max_leverage": 3.0,
+    "stop_loss_atr_multiple": 2.0,
+    "daily_loss_kill_pct": 0.05,
+    "max_position_pct_nav": 20.0,
+    "max_funding_pay_8h": 0.0,
+    "min_liq_distance_pct": 0.0,
+    "max_total_exposure_pct": 150.0,
+    "max_drawdown_usd": 0.0,
+    "max_drawdown_pct": null
+  },
+  "activation_mode": "filter_gated",
+  "filter": {
+    "id": "FLTTRENDDONCHIANDI4HPASSIV",
+    "strategy_id": "trend_donchian_di-4h-passive_runner",
+    "display_name": "Trend Donchian-DI 4h passive_runner",
+    "status": "active",
+    "asset_scope": [
+      "BTC/USD",
+      "ETH/USD",
+      "SOL/USD"
+    ],
+    "timeframe": "4h",
+    "scan_cadence": "bar_close",
+    "conditions": {
+      "all": [
+        {
+          "lhs": "d1_ema_20",
+          "op": ">",
+          "rhs": "d1_ema_50"
+        },
+        {
+          "lhs": "adx_14",
+          "op": ">",
+          "rhs": 20.0
+        },
+        {
+          "lhs": "di_plus_14",
+          "op": "above_for_2",
+          "rhs": "di_minus_14"
+        },
+        {
+          "lhs": "atr_pct_14",
+          "op": ">",
+          "rhs": 0.4
+        },
+        {
+          "lhs": "rvol_20",
+          "op": ">",
+          "rhs": 1.2
+        },
+        {
+          "lhs": "close",
+          "op": "crossed_above_2",
+          "rhs": "donchian_upper_20"
+        }
+      ]
+    },
+    "fire": {
+      "reason": "trend_donchian_di_breakout",
+      "priority": 0.85,
+      "tags": [
+        "trend",
+        "donchian",
+        "di-confirmed",
+        "mechanistic",
+        "trend",
+        "passive_runner"
+      ],
+      "context": [
+        "close",
+        "donchian_upper_20",
+        "di_plus_14",
+        "di_minus_14",
+        "d1_ema_20",
+        "d1_ema_50",
+        "adx_14",
+        "atr_pct_14",
+        "rvol_20"
+      ]
+    },
+    "cooldown_bars": 3,
+    "wake_when_in_position": "on_invalidation_or_target_only",
+    "agent_context_template": "compact_trade_context_v1"
+  },
+  "acknowledge_no_filter": false,
+  "decision_mode": "mechanistic",
+  "mechanistic_config": {
+    "entry_rules": [
+      {
+        "signal_name": "trend_donchian_di_breakout",
+        "direction": "long",
+        "conditions": {
+          "all": [
+            {
+              "lhs": "d1_ema_20",
+              "op": ">",
+              "rhs": "d1_ema_50"
+            },
+            {
+              "lhs": "adx_14",
+              "op": ">",
+              "rhs": 20.0
+            },
+            {
+              "lhs": "di_plus_14",
+              "op": "above_for_2",
+              "rhs": "di_minus_14"
+            },
+            {
+              "lhs": "atr_pct_14",
+              "op": ">",
+              "rhs": 0.4
+            },
+            {
+              "lhs": "rvol_20",
+              "op": ">",
+              "rhs": 1.2
+            },
+            {
+              "lhs": "close",
+              "op": "crossed_above_2",
+              "rhs": "donchian_upper_20"
+            }
+          ]
+        }
+      }
+    ],
+    "close_policies": [
+      {
+        "kind": "stop_loss",
+        "pct": 3.0
+      },
+      {
+        "kind": "trailing_stop",
+        "pct": 2.5
+      },
+      {
+        "kind": "time_exit",
+        "bars": 24
+      }
+    ],
+    "entry_session_utc": null,
+    "veto_slot": null,
+    "veto_backend": null
+  },
+  "briefing_indicators": [],
+  "tunable_bounds": [],
+  "exit_policy": {
+    "enabled": true,
+    "atr_trailing_stop": {
+      "enabled": true,
+      "atr_period": 14,
+      "atr_multiplier": 2.5,
+      "activation_profit_pct": 1.0,
+      "use_current_atr": true
+    },
+    "vol_adjusted_time_exit": {
+      "enabled": true,
+      "base_bars": 24,
+      "min_bars": 6,
+      "max_bars": 48,
+      "reference_vol_pct": 1.0,
+      "vol_scale_strength": 0.5
+    },
+    "partial_tp_legs": [
+      {
+        "label": "TP1",
+        "target_atr_mult": 1.5,
+        "close_fraction": 0.4,
+        "move_sl_to_breakeven": true
+      },
+      {
+        "label": "TP2",
+        "target_atr_mult": 3.0,
+        "close_fraction": 0.35,
+        "move_sl_to_breakeven": false
+      }
+    ],
+    "hard_stop_loss_pct": 3.0,
+    "hard_stop_loss_atr_mult": 2.0
+  },
+  "execution_policy": {
+    "enabled": true,
+    "mode": "maker_preferred",
+    "max_spread_bps_for_taker": 6.0,
+    "min_spread_bps_for_maker": 2.0,
+    "maker_price_offset_bps": 1.5,
+    "maker_timeout_secs": 20,
+    "fallback_to_taker": true,
+    "post_only": true,
+    "entry_urgency": "low",
+    "tp_urgency": "low",
+    "sl_urgency": "high"
+  }
+}

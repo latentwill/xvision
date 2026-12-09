@@ -808,7 +808,9 @@ pub async fn resume_disconnected_run(ctx: &ApiContext, run_id: &str) -> ApiResul
     });
 
     let agent_runtime = AgentRuntime::Native;
-    let native_ctx = {
+    let native_ctx = if strategy.decision_mode == crate::strategies::DecisionMode::Mechanistic {
+        None
+    } else {
         let provider_name = select_eval_provider(ctx, &strategy, &agent_slots).await?;
         let cfg_path = runtime_config_path(ctx);
         let entry = crate::api::settings::providers::resolve_provider(ctx, &cfg_path, &provider_name, None)
@@ -3421,63 +3423,72 @@ async fn run_inner(
     });
 
     let agent_runtime = AgentRuntime::Native;
-    let mut native_ctx = {
-        let provider_name = select_eval_provider(ctx, &strategy, &agent_slots).await?;
-        let cfg_path = runtime_config_path(ctx);
-        let entry = crate::api::settings::providers::resolve_provider(ctx, &cfg_path, &provider_name, None)
-            .await
-            .map_err(|u| {
-                ApiError::Validation(format!(
-                    "native runtime: provider `{}` is not launchable (reason={}): {}",
-                    u.provider,
-                    u.reason.as_str(),
-                    u.hint
-                ))
-            })?;
-        // §5: replay trigger — validate the referenced recording up front so
-        // a bad id or a non-backtest mode fails before execution.
-        // A replay run must never silently fall back to live fetches.
-        let replay = match (&req.trajectory_mode, req.mode) {
-            (RunTrajectoryMode::Replay { recording_id }, crate::eval::run::RunMode::Backtest) => {
-                let blob_root = ctx.xvn_home.join("agent_runs").join("blobs");
-                let store = crate::agent::trajectory_recording::open_store(ctx.db.clone(), blob_root)
-                    .await
-                    .map_err(|e| ApiError::Internal(format!("open trajectory store: {e}")))?;
-                let store = std::sync::Arc::new(store);
-                let id = resolve_replay_recording(&store, recording_id).await?;
-                Some((store, RecordingId(id)))
-            }
-            (RunTrajectoryMode::Replay { .. }, _) => {
-                return Err(ApiError::Validation(
-                    "trajectory replay is backtest-only: live/forward runs always fetch live \
-                     signal data"
-                        .to_string(),
-                ));
-            }
-            _ => None,
-        };
-        // §2-D: build the recording request when the run's per-run
-        // `trajectory_mode` selects `Record` (the operator-chosen config
-        // driver — replaces the §2-B env gate) and we can identify a primary
-        // recorded slot (the trader). The recording is keyed by this slot's
-        // role, which the dispatcher then stamps on every recorded frame
-        // (footgun c coupling). `trajectory_mode != Record` ⇒ `None` ⇒ the
-        // native runner uses live mode.
-        let recording_request = if req.trajectory_mode.records() {
-            primary_recorded_slot(&strategy, &agent_slots).map(|(slot_role, model)| RecordingRequest {
-                run_id: run.id.clone(),
-                slot_role,
-                model,
-            })
+    let (native_ctx, run_recording, persist_failed) =
+        if strategy.decision_mode == crate::strategies::DecisionMode::Mechanistic {
+            (
+                None,
+                None,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
         } else {
-            None
+            let mut native_ctx = {
+                let provider_name = select_eval_provider(ctx, &strategy, &agent_slots).await?;
+                let cfg_path = runtime_config_path(ctx);
+                let entry = crate::api::settings::providers::resolve_provider(ctx, &cfg_path, &provider_name, None)
+                    .await
+                    .map_err(|u| {
+                        ApiError::Validation(format!(
+                            "native runtime: provider `{}` is not launchable (reason={}): {}",
+                            u.provider,
+                            u.reason.as_str(),
+                            u.hint
+                        ))
+                    })?;
+                // §5: replay trigger — validate the referenced recording up front so
+                // a bad id or a non-backtest mode fails before execution.
+                // A replay run must never silently fall back to live fetches.
+                let replay = match (&req.trajectory_mode, req.mode) {
+                    (RunTrajectoryMode::Replay { recording_id }, crate::eval::run::RunMode::Backtest) => {
+                        let blob_root = ctx.xvn_home.join("agent_runs").join("blobs");
+                        let store = crate::agent::trajectory_recording::open_store(ctx.db.clone(), blob_root)
+                            .await
+                            .map_err(|e| ApiError::Internal(format!("open trajectory store: {e}")))?;
+                        let store = std::sync::Arc::new(store);
+                        let id = resolve_replay_recording(&store, recording_id).await?;
+                        Some((store, RecordingId(id)))
+                    }
+                    (RunTrajectoryMode::Replay { .. }, _) => {
+                        return Err(ApiError::Validation(
+                            "trajectory replay is backtest-only: live/forward runs always fetch live \
+                             signal data"
+                                .to_string(),
+                        ));
+                    }
+                    _ => None,
+                };
+                // §2-D: build the recording request when the run's per-run
+                // `trajectory_mode` selects `Record` (the operator-chosen config
+                // driver — replaces the §2-B env gate) and we can identify a primary
+                // recorded slot (the trader). The recording is keyed by this slot's
+                // role, which the dispatcher then stamps on every recorded frame
+                // (footgun c coupling). `trajectory_mode != Record` ⇒ `None` ⇒ the
+                // native runner uses live mode.
+                let recording_request = if req.trajectory_mode.records() {
+                    primary_recorded_slot(&strategy, &agent_slots).map(|(slot_role, model)| RecordingRequest {
+                        run_id: run.id.clone(),
+                        slot_role,
+                        model,
+                    })
+                } else {
+                    None
+                };
+                build_native_ctx(ctx, entry, tools.clone(), recording_request, replay, req.mode).await?
+            };
+            native_ctx.stream_dispatch = stream_dispatch;
+            let run_recording = native_ctx.recording.clone();
+            let persist_failed = native_ctx.recording_persist_failed.clone();
+            (Some(native_ctx), run_recording, persist_failed)
         };
-        build_native_ctx(ctx, entry, tools.clone(), recording_request, replay, req.mode).await?
-    };
-    native_ctx.stream_dispatch = stream_dispatch;
-    let run_recording = native_ctx.recording.clone();
-    let persist_failed = native_ctx.recording_persist_failed.clone();
-    let native_ctx = Some(native_ctx);
 
     // 3. Pick the executor for this run mode. For backtest mode, when the
     //    scenario came from the DB we try to source bars through the
@@ -5419,7 +5430,9 @@ async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run
 
     // Background runs use the same native provider and tool policy.
     let agent_runtime = AgentRuntime::Native;
-    let native_ctx = {
+    let native_ctx = if strategy.decision_mode == crate::strategies::DecisionMode::Mechanistic {
+        None
+    } else {
         let provider_name = select_eval_provider(ctx, &strategy, &agent_slots).await?;
         let cfg_path = runtime_config_path(ctx);
         let entry = crate::api::settings::providers::resolve_provider(ctx, &cfg_path, &provider_name, None)
