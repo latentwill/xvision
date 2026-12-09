@@ -81,6 +81,23 @@ function derivePhase(row: DecisionRowDto): Phase {
   return "engaged";
 }
 
+const EXIT_ACTION_SET = new Set([
+  "stop_loss",
+  "take_profit",
+  "trailing_stop",
+  "atr_trailing_stop",
+  "vol_time_exit",
+  "opportunity_cost_exit",
+  "breakeven_stop",
+  "max_bars_held",
+  "partial_tp1",
+  "partial_tp2",
+]);
+
+export function isExitEngineAction(action: string): boolean {
+  return EXIT_ACTION_SET.has(action) || action.startsWith("partial_");
+}
+
 export function mapAction(action: string, priorSide: PositionSide): ActionPillAction {
   if (action === "long_open") return "LONG";
   if (action === "short_open") return "SHORT";
@@ -89,24 +106,27 @@ export function mapAction(action: string, priorSide: PositionSide): ActionPillAc
     if (priorSide === "short") return "CLOSE";
     return "HOLD";
   }
-  // sltp force-close rows: action is the exit reason ("stop_loss", "take_profit", etc.)
-  if (
-    action === "stop_loss" ||
-    action === "take_profit" ||
-    action === "trailing_stop" ||
-    action === "partial_tp1" ||
-    action === "partial_tp2"
-  ) {
+  // sltp & 0.40 ExitEngine force-close rows
+  if (isExitEngineAction(action)) {
     if (priorSide === "short") return "CLOSE";
     return "SELL";
   }
   return "HOLD";
 }
 
-/** Extract the sltp exit reason from a justification string of the form "sltp: <reason>". */
-function extractSltpExitReason(justification: string | null | undefined): string | null {
+/** Extract the exit reason from "sltp: <reason>", "exit_engine: <reason>", or exit action name. */
+function extractSltpExitReason(
+  justification: string | null | undefined,
+  action?: string,
+): string | null {
   const j = justification?.trim() ?? "";
-  if (j.startsWith("sltp: ")) return j.slice(6);
+  if (j.startsWith("sltp: ")) return j.slice(6).trim() || null;
+  if (j.startsWith("exit_engine: ")) {
+    const body = j.slice(13).trim();
+    const token = body.split(/[\s(]/)[0];
+    return token || (action && isExitEngineAction(action) ? action : null);
+  }
+  if (action && isExitEngineAction(action)) return action;
   return null;
 }
 
@@ -114,6 +134,10 @@ export function justificationText(row: DecisionRowDto): string {
   const j = row.justification?.trim() ?? "";
   // Don't show raw "sltp: stop_loss" as justification text — it's surfaced via ExitReasonTag
   if (j.startsWith("sltp: ")) return row.reasoning?.trim() || "";
+  if (j.startsWith("exit_engine: ")) {
+    const trimmed = j.slice(13).trim();
+    return row.reasoning?.trim() || trimmed;
+  }
   return row.reasoning?.trim() || j || "";
 }
 
@@ -241,9 +265,8 @@ export function toTimelineDecisions(rows: DecisionRowDto[]): TimelineDecision[] 
     // management no-ops, not trade exits.  The agent reaffirms stop_loss every
     // bar while in position, but without a fill these are heartbeats → HOLD.
     const isManagementNoop = row.order_size == null || row.order_size === 0;
-    // exit_reason: either a future DTO field or extracted from the "sltp: <reason>" justification prefix
-    const exit_reason =
-      extractSltpExitReason(row.justification);
+    // exit_reason: extracted from "sltp: <reason>", "exit_engine: <reason>", or exit action name
+    const exit_reason = extractSltpExitReason(row.justification, row.action);
     let action: ActionPillAction;
     if (exit_reason && !isManagementNoop) {
       // Position was force-closed by risk engine WITH a fill; show actual closing action

@@ -259,6 +259,10 @@ const Row = ({ k, v, tone }: { k: string; v: ReactNode; tone?: "gold" }) => (
   </div>
 );
 
+function isModelSpanKind(kind: RunSpan["kind"]): boolean {
+  return kind === "model.call" || kind === "decision.model";
+}
+
 export function SpanInspector({
   span,
   isLive,
@@ -314,7 +318,7 @@ export function SpanInspector({
   //     covered it.
   const isLiveStreamingModelCall =
     isLive &&
-    span.kind === "model.call" &&
+    isModelSpanKind(span.kind) &&
     (isActiveSseSpan ||
       (span.streaming === true && !span.response_partial));
 
@@ -446,7 +450,7 @@ export function SpanInspector({
         ) : null}
         {span.prompt ? (
           <PullQuote label="PROMPT" body={span.prompt} accent={color.hex} glyph="›" />
-        ) : span.kind === "model.call" && (span.prompt_payload_ref || span.hash) ? (
+        ) : isModelSpanKind(span.kind) && (span.prompt_payload_ref || span.hash) ? (
           <PullQuote
             label="PROMPT"
             accent={color.hex}
@@ -539,7 +543,7 @@ export function SpanInspector({
             glyph={"“"}
             italic
           />
-        ) : span.kind === "model.call" && (span.response_payload_ref || span.response_hash) ? (
+        ) : isModelSpanKind(span.kind) && (span.response_payload_ref || span.response_hash) ? (
           <PullQuote
             label="RESPONSE"
             accent="var(--gold)"

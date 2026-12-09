@@ -33,6 +33,7 @@ export type SpanCategory =
   // matching the engine-event `risk` family — a gate row reads as a veto
   // signal, not a lifecycle event.
   | "risk_gate"
+  | "filter_eval"
   // WS-8 typed fallback: a span kind we don't recognise lands here instead of
   // being silently bucketed into `supervisor` (which read as a confident
   // "SUPER" badge). An `unknown`-category row still renders — it just shows the
@@ -82,6 +83,7 @@ export const CATEGORY_STYLES: Record<SpanCategory, CategoryStyle> = {
   // WS-13: risk.gate rows share the engine-event risk family tone so a
   // veto reads consistently across engine.event and span surfaces.
   risk_gate:  { hex: "#f87171", label: "RISK" },
+  filter_eval:{ hex: "#2dd4bf", label: "FLTR" },
 };
 
 /**
@@ -125,6 +127,7 @@ export function categoryOf(kind: SpanKind): SpanCategory {
   // WS-13 trace-obs-risk-gate: the R3 risk-veto pass span. First-class
   // red family — never let it fall into the unknown bucket.
   if (kind === "risk.gate") return "risk_gate";
+  if (kind === "filter.eval") return "filter_eval";
   if (kind === "broker.call") return "broker";
   if (kind === "artifact.write") return "artifact";
   // WS-11a OPTI scope: the autooptimizer cycle trace rows. The cycle root gets

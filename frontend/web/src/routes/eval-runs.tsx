@@ -47,9 +47,11 @@ import {
   settingsKeys,
 } from "@/api/settings";
 import {
+  getStrategy,
   listStrategies,
   strategyKeys,
   type ProviderModelPair,
+  type Strategy,
   type StrategyListItem,
 } from "@/api/strategies";
 import { isInflightRunStatus } from "@/lib/run-status";
@@ -826,6 +828,12 @@ function StartEvalPanel({
   const selectedStrategy = (strategies.data ?? []).find(
     (s) => s.agent_id === agentId,
   );
+  const selectedStrategyDetailQ = useQuery({
+    queryKey: strategyKeys.detail(agentId),
+    queryFn: () => getStrategy(agentId),
+    enabled: agentId.length > 0,
+    staleTime: 30_000,
+  });
   const selectedStrategyAssets =
     selectedStrategy?.asset_universe?.filter((asset) => asset.trim().length > 0) ?? [];
   const selectedStrategyFirstAsset = selectedStrategyAssets[0];
@@ -900,6 +908,7 @@ function StartEvalPanel({
       providers,
       brokers,
       strategy: selectedStrategy,
+      strategyDetail: selectedStrategyDetailQ.data,
     });
     if (blocked) {
       setPreflightError(blocked);
@@ -1135,7 +1144,7 @@ function StartEvalPanel({
                 />
                 <LabeledInput
                   label="Decisions"
-                  help="Optional LLM decision cap"
+                  help="Optional decision cap"
                   ariaLabel="Forward-test decision limit"
                   type="number"
                   min="1"
@@ -1308,10 +1317,12 @@ function evalPreflightError({
   providers,
   brokers,
   strategy,
+  strategyDetail,
 }: {
   providers: UseQueryResult<ProvidersReport>;
   brokers: UseQueryResult<BrokersReport>;
   strategy?: StrategyListItem;
+  strategyDetail?: Strategy;
 }): string | null {
   if (providers.isPending || brokers.isPending) {
     return "Still loading eval prerequisites.";
@@ -1321,6 +1332,25 @@ function evalPreflightError({
   }
   if (brokers.isError) {
     return "Couldn't load broker settings. Refresh and try again.";
+  }
+
+  const isMechanistic =
+    strategyDetail?.decision_mode === "mechanistic" ||
+    strategy?.activation_mode === "compiled_rules";
+  const vetoBackend = strategyDetail?.mechanistic_config?.veto_backend;
+  const legacyVetoSlot = strategyDetail?.mechanistic_config?.veto_slot;
+  const stageBLlmSlot =
+    vetoBackend?.kind === "llm_slot"
+      ? vetoBackend
+      : !vetoBackend && legacyVetoSlot?.enabled
+        ? legacyVetoSlot
+        : null;
+  const needsStageBLlm = Boolean(stageBLlmSlot?.enabled);
+
+  // Pure deterministic & ONNX meta-model strategies execute completely in Rust
+  // without any LLM provider keys or attached agent slots.
+  if (isMechanistic && !needsStageBLlm) {
+    return null;
   }
 
   const rows = providers.data?.providers ?? [];
@@ -1334,6 +1364,21 @@ function evalPreflightError({
   );
   if (!hasEnabledModel) {
     return "Enable a provider model in Settings -> Providers before running eval.";
+  }
+
+  if (isMechanistic && stageBLlmSlot) {
+    const provider = stageBLlmSlot.provider.trim();
+    const model = stageBLlmSlot.model.trim();
+    if (provider && model) {
+      const row = rows.find((candidate) => candidate.name === provider);
+      if (!row || !isProviderConfigured(row)) {
+        return `Stage-B provider '${provider}' has no API key set. Add it in Settings -> Providers before running eval.`;
+      }
+      if (!row.enabled_models.includes(model)) {
+        return `Stage-B model '${model}' is not enabled for provider '${provider}'. Enable it in Settings -> Providers before running eval.`;
+      }
+    }
+    return null;
   }
 
   if (strategy) {

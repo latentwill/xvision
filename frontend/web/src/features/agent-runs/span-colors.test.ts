@@ -66,6 +66,7 @@ const ALL_SPAN_KINDS: SpanKind[] = [
   "opti.flywheel",
   "opti.eval-run",
   "risk.gate",
+  "filter.eval",
   "engine.event",
 ];
 

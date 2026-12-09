@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 
 import { SettingsFeaturesRoute } from "./features";
 import type { FeatureFlagsSnapshot } from "@/api/features";
@@ -42,9 +43,11 @@ function renderWithClient() {
     defaultOptions: { queries: { retry: false } },
   });
   return render(
-    <QueryClientProvider client={qc}>
-      <SettingsFeaturesRoute />
-    </QueryClientProvider>,
+    <MemoryRouter>
+      <QueryClientProvider client={qc}>
+        <SettingsFeaturesRoute />
+      </QueryClientProvider>
+    </MemoryRouter>,
   );
 }
 

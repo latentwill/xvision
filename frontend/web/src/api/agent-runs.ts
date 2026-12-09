@@ -174,7 +174,11 @@ function parseErrorJson(raw: unknown): string | undefined {
   return raw;
 }
 
-function flattenExportSpans(spans: unknown, out: RunSpan[] = []): RunSpan[] {
+function flattenExportSpans(
+  spans: unknown,
+  out: RunSpan[] = [],
+  inheritedDecisionIdx?: number,
+): RunSpan[] {
   if (!Array.isArray(spans)) return out;
   for (const raw of spans) {
     if (!isObject(raw)) continue;
@@ -183,20 +187,12 @@ function flattenExportSpans(spans: unknown, out: RunSpan[] = []): RunSpan[] {
     const attrs = parseAttributes(raw.attributes_json ?? raw.attributes);
     const errorMessage = parseErrorJson(raw.error_json ?? raw.error_message);
     const kind = asString(raw.kind, "agent.run") as RunSpan["kind"];
-    // Project the on-disk `attributes_json.broker_call` blob (written
-    // by `xvision_observability::sqlite::SqliteRecorder` on the
-    // SpanStarted + BrokerCallFinished arms) onto the typed
-    // `RunSpan.broker_call` field so SpanInspector renders without
-    // re-reading attributes. `qa-trace-broker-spans`.
     const brokerCall =
       kind === "broker.call" ? extractBrokerCall(attrs) : undefined;
-    // Project the per-decision-cycle index off the broker submit's
-    // idempotency_key ("<run_id>-<decision_idx>") onto `RunSpan.decision_idx`
-    // so the FilterBar dropdown + `use-span-filter` + `deriveDecisions`
-    // can match by cycle. PR #385 followup — see decision-idx.ts header
-    // for the carrier contract.
-    const decisionIdx =
-      kind === "broker.call" ? decisionIdxFromAttributes(attrs) : undefined;
+    // Prefer explicit `decision_index` stamped on the span (e.g. `agent.decision`),
+    // fall back to broker `idempotency_key`, or inherit from an enclosing decision span.
+    const directDecisionIdx = decisionIdxFromAttributes(attrs);
+    const decisionIdx = directDecisionIdx ?? inheritedDecisionIdx;
     out.push({
       span_id: id,
       parent_span_id: asNullableString(raw.parent_span_id),
@@ -210,7 +206,7 @@ function flattenExportSpans(spans: unknown, out: RunSpan[] = []): RunSpan[] {
       ...(brokerCall ? { broker_call: brokerCall } : {}),
       ...(decisionIdx != null ? { decision_idx: decisionIdx } : {}),
     });
-    flattenExportSpans(raw.children, out);
+    flattenExportSpans(raw.children, out, decisionIdx);
   }
   return out;
 }
@@ -422,6 +418,21 @@ function normalizeAgentRunExport(payload: Record<string, unknown>): AgentRunDeta
     const responseRef = asNullableString(raw.response_payload_ref);
     if (responseRef) span.response_payload_ref = responseRef;
   }
+  // Project inlined tool I/O back onto the matching `tool.call` span so
+  // SpanInspector renders TOOL ARGS / TOOL RESULT identically on REST reload
+  // and on the live SSE stream.
+  for (const raw of toolCallsRaw) {
+    if (!isObject(raw)) continue;
+    const spanId = asString(raw.span_id);
+    const span = bySpan.get(spanId);
+    if (!span) continue;
+    if (span.args === undefined && raw.input_text !== undefined && raw.input_text !== null) {
+      span.args = raw.input_text;
+    }
+    if (span.result === undefined && raw.output_text !== undefined && raw.output_text !== null) {
+      span.result = raw.output_text;
+    }
+  }
   const status = asString(payload.status, "completed") as RunStatus;
   const startedAt = asString(payload.started_at);
   const finishedAt = asNullableString(payload.finished_at);
@@ -478,8 +489,8 @@ function normalizeAgentRunExport(payload: Record<string, unknown>): AgentRunDeta
         tool_call_id: spanId,
         span_id: spanId,
         tool_name: asString(row.tool_name),
-        input_json: row.input_payload_ref ?? row.input_hash ?? null,
-        output_json: row.output_payload_ref ?? row.output_hash ?? null,
+        input_json: row.input_text ?? row.input_payload_ref ?? row.input_hash ?? null,
+        output_json: row.output_text ?? row.output_payload_ref ?? row.output_hash ?? null,
         error: null,
         started_at: span?.started_at ?? "",
         finished_at: span?.finished_at ?? null,

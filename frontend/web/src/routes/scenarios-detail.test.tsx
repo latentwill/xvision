@@ -205,7 +205,7 @@ describe("ScenariosDetailRoute bars cache actions", () => {
     // can also override window/granularity/venue/warmup_bars;
     // submit is labelled "Create →" per the shared component.
     fireEvent.click(await screen.findByRole("button", { name: "Clone to edit" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Create/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Clone →/i }));
 
     await waitFor(() => {
       expect(scenarioApi.cloneScenario).toHaveBeenCalledWith(
@@ -238,7 +238,7 @@ describe("ScenariosDetailRoute bars cache actions", () => {
     // always "unchanged from parent" → null on the wire.
     expect(screen.queryByLabelText(/Granularity/i)).not.toBeInTheDocument();
 
-    fireEvent.click(await screen.findByRole("button", { name: /Create/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Clone →/i }));
 
     await waitFor(() => {
       expect(scenarioApi.cloneScenario).toHaveBeenCalledWith(
@@ -261,7 +261,7 @@ describe("ScenariosDetailRoute bars cache actions", () => {
     renderRoute();
 
     fireEvent.click(await screen.findByRole("button", { name: "Clone to edit" }));
-    fireEvent.click(await screen.findByRole("button", { name: /Create/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Clone →/i }));
 
     await waitFor(() => {
       expect(scenarioApi.cloneScenario).toHaveBeenCalled();

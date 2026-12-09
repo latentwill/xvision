@@ -368,6 +368,8 @@ function DetailView({
             initial={formInitial}
             submitting={isCloning}
             layout="inline"
+            submitLabel="Clone →"
+            submittingLabel="Cloning…"
             onSubmit={submitCloneFromForm}
             onCancel={() => setCloneOpen(false)}
           />

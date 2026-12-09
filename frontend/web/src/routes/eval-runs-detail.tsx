@@ -42,6 +42,7 @@ import { SignalsUsedChips } from "@/components/eval-detail/SignalsUsedChips";
 import { ActionPill } from "@/components/eval-detail/ActionPill";
 import { DecisionsTable } from "@/components/eval-detail/DecisionsTable";
 import {
+  isExitEngineAction,
   shortAsset,
   toTimelineDecisions,
   type TimelineDecision,
@@ -632,7 +633,13 @@ function SummaryCard({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const agentRunId = traceRunId(summary);
   const displayedCostUsd = displayCost(summary, totalCostUsd);
-  const verdict = summary.status === "completed" ? "PASS" : summary.status.toUpperCase();
+  const verdict = summary.status === "completed" ? "COMPLETED" : summary.status.toUpperCase();
+  const netRet = summary.net_return_pct ?? summary.total_return_pct ?? null;
+  const verdictPositive =
+    summary.status === "completed" && (netRet == null || netRet >= 0);
+  const verdictNegative =
+    summary.status === "failed" ||
+    (summary.status === "completed" && netRet != null && netRet < 0);
   const totalPnl = totalPnlUsd(equityCurve) ?? summary.unrealized_pnl_usd ?? null;
   const realizedPnl = realizedPnlUsd(decisions);
   const unrealizedPnl = summary.unrealized_pnl_usd ?? unrealizedPnlUsd(totalPnl, realizedPnl);
@@ -674,9 +681,23 @@ function SummaryCard({
           <span
             className="px-1.5 py-0.5 text-[9px] font-mono tracking-[0.18em] uppercase"
             style={{
-              color: summary.status === "completed" ? "var(--gold)" : "var(--text-2)",
-              background: summary.status === "completed" ? "var(--gold-bg)" : "var(--surface-elev)",
-              border: `1px solid ${summary.status === "completed" ? "var(--gold-soft)" : "var(--border-strong)"}`,
+              color: verdictPositive
+                ? "var(--gold)"
+                : verdictNegative
+                  ? "var(--warn)"
+                  : "var(--text-2)",
+              background: verdictPositive
+                ? "var(--gold-bg)"
+                : verdictNegative
+                  ? "rgba(255, 176, 32, 0.10)"
+                  : "var(--surface-elev)",
+              border: `1px solid ${
+                verdictPositive
+                  ? "var(--gold-soft)"
+                  : verdictNegative
+                    ? "rgba(255, 176, 32, 0.45)"
+                    : "var(--border-strong)"
+              }`,
               borderRadius: 4,
             }}
           >
@@ -1229,11 +1250,20 @@ function totalPnlUsd(
   return end - start;
 }
 
+function isCloseDecisionRow(row: DecisionRowDto): boolean {
+  return (
+    row.action === "flat" ||
+    isExitEngineAction(row.action) ||
+    (row.justification?.startsWith("exit_engine: ") ?? false) ||
+    (row.justification?.startsWith("sltp: ") ?? false)
+  );
+}
+
 function realizedPnlUsd(decisions: ReadonlyArray<DecisionRowDto>): number | null {
   let total = 0;
   let count = 0;
   for (const row of decisions) {
-    if (row.pnl_realized != null) {
+    if (isCloseDecisionRow(row) && row.pnl_realized != null) {
       total += row.pnl_realized;
       count += 1;
     }
@@ -1327,7 +1357,7 @@ function buildAssetRollups(decisions: DecisionRowDto[]): AssetRollup[] {
     // Only accumulate realized PnL on flat (close) decisions. Open decisions
     // carry pnl_realized = -fee (entry cost only, no gain/loss yet), which
     // would make this column show nothing but small negative fee noise.
-    if (row.action === "flat" && row.pnl_realized != null) {
+    if (isCloseDecisionRow(row) && row.pnl_realized != null) {
       entry.pnlRealized = (entry.pnlRealized ?? 0) + row.pnl_realized;
     }
   }

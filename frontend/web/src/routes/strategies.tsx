@@ -83,10 +83,13 @@ function filterLabel(row: StrategyListItem): string | null {
 
 function decisionMode(row: StrategyListItem): {
   label: string;
-  pillTone: "default" | "info" | "warn" | "danger";
-  badgeColor: "info" | "muted" | "warn" | "danger";
+  pillTone: "default" | "info" | "warn" | "danger" | "gold";
+  badgeColor: "info" | "muted" | "warn" | "danger" | "gold";
 } {
   const agents = agentCount(row);
+  if (row.decision_mode === "mechanistic") {
+    return { label: "mechanistic", pillTone: "gold", badgeColor: "gold" };
+  }
   if (row.activation_mode === "compiled_rules") {
     return { label: "rules-only", pillTone: "warn", badgeColor: "warn" };
   }
@@ -282,6 +285,20 @@ function StrategiesListView() {
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <span className="text-[12.5px] text-text-3">{subtitle}</span>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => navigate("/strategies/pine-library")}
+            className="inline-flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-[12.5px] text-text-2 transition-colors hover:border-text-3 hover:text-text"
+          >
+            Pine library
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate("/strategies/import-pine")}
+            className="inline-flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-[12.5px] text-text-2 transition-colors hover:border-text-3 hover:text-text"
+          >
+            Import Pine
+          </button>
           <NewStrategyButton
             pending={false}
             onClick={() => navigate("/strategies/new")}
@@ -334,7 +351,7 @@ function StrategiesListView() {
           <MListRow
             key={row.agent_id}
             onClick={() => {
-              window.location.href = `/strategies/${encodeURIComponent(row.agent_id)}`;
+              navigate(`/strategies/${encodeURIComponent(row.agent_id)}`);
             }}
             title={row.display_name || "Untitled strategy"}
             badge={decisionMode(row).label}
@@ -536,8 +553,8 @@ function DesktopRow({
                   },
                   {
                     icon: "compare",
-                    label: "Compare…",
-                    onClick: () => navigate(`/eval-runs/compare?ids=${encodeURIComponent(row.agent_id)}`),
+                    label: "Eval runs…",
+                    onClick: () => navigate(`/eval-runs?strategy=${encodeURIComponent(row.agent_id)}`),
                   },
                 ],
               },
@@ -559,6 +576,9 @@ function DesktopRow({
 }
 
 function isLegacyAgentlessExample(row: StrategyListItem): boolean {
+  if (row.decision_mode === "mechanistic" || row.activation_mode === "compiled_rules") {
+    return false;
+  }
   return row.agent_id.startsWith("example-") && agentCount(row) === 0;
 }
 

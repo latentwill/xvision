@@ -119,19 +119,31 @@ function aggregateFilterActivity(
 
 const EXIT_REASON_TONE: Record<string, string> = {
   stop_loss: "text-danger border-danger/30 bg-danger/10",
+  breakeven_stop: "text-info border-info/30 bg-info/10",
   take_profit: "text-gold border-gold/30 bg-gold/10",
   trailing_stop: "text-warn border-warn/30 bg-warn/10",
+  atr_trailing_stop: "text-warn border-warn/30 bg-warn/10",
+  vol_time_exit: "text-text-2 border-border bg-surface-elev",
+  opportunity_cost_exit: "text-text-2 border-border bg-surface-elev",
   time_expiry: "text-text-2 border-border bg-surface-elev",
   signal: "text-info border-info/30 bg-info/10",
   manual: "text-text-2 border-border bg-surface-elev",
 };
+
+function exitReasonTone(reason: string): string {
+  if (EXIT_REASON_TONE[reason]) return EXIT_REASON_TONE[reason];
+  if (reason.startsWith("partial_")) {
+    return "text-gold border-gold/30 bg-gold/10";
+  }
+  return "text-text-2 border-border bg-surface-elev";
+}
 
 function exitReasonLabel(reason: string): string {
   return reason.replace(/_/g, " ");
 }
 
 function ExitReasonTag({ reason }: { reason: string }) {
-  const tone = EXIT_REASON_TONE[reason] ?? "text-text-2 border-border bg-surface-elev";
+  const tone = exitReasonTone(reason);
   return (
     <span
       className={`inline-flex items-center px-1.5 py-0.5 text-[10px] uppercase tracking-wide rounded-sm border ${tone}`}
@@ -142,8 +154,11 @@ function ExitReasonTag({ reason }: { reason: string }) {
 }
 
 function fmtPnl(pnl: number | null | undefined): string {
-  if (pnl == null || pnl === 0) return "—";
-  const abs = Math.abs(pnl).toLocaleString("en-US", { maximumFractionDigits: 2 });
+  if (pnl == null) return "—";
+  if (pnl === 0) return "$0.00";
+  const abs = Math.abs(pnl).toLocaleString("en-US", {
+    maximumFractionDigits: 2,
+  });
   return pnl > 0 ? `+$${abs}` : `−$${abs}`;
 }
 
@@ -463,10 +478,11 @@ export function DecisionsTable({
                     <td className={`px-4 py-2 text-text-2 ${expandedIdx === d.i ? "whitespace-normal break-words" : "truncate max-w-[1px]"}`}>
                       {isFiltered ? (
                         <span className="text-text-4">—</span>
-                      ) : d.exit_reason ? (
-                        <ExitReasonTag reason={d.exit_reason} />
-                      ) : d.just ? (
-                        d.just
+                      ) : d.exit_reason || d.just ? (
+                        <span className="inline-flex items-center gap-2 max-w-full align-middle">
+                          {d.exit_reason ? <ExitReasonTag reason={d.exit_reason} /> : null}
+                          {d.just ? <span className="truncate">{d.just}</span> : null}
+                        </span>
                       ) : (
                         <span className="text-text-4">—</span>
                       )}

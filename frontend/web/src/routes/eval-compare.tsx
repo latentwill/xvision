@@ -8,7 +8,7 @@ import { SignalSelectMenu } from "@/components/primitives/SignalMenu";
 import { ApiError } from "@/api/client";
 import { compareRuns, evalKeys, listRunsPaged } from "@/api/eval";
 import { listScenarios, scenarioKeys } from "@/api/scenarios";
-import { listStrategies, strategyKeys, type ExitReason, type StrategyListItem } from "@/api/strategies";
+import { listStrategies, strategyKeys, type StrategyListItem } from "@/api/strategies";
 import { ChartFrame } from "@/components/chart/v2/primitives/ChartFrame";
 import { UplotCompareOverlayPane } from "@/components/chart/v2/primitives/UplotCompareOverlayPane";
 import { useChart2Theme } from "@/components/chart/v2/hooks/useChart2Theme";
@@ -678,17 +678,21 @@ function ErrorState({
 // ────────────────────────────────────────────────────────────────────────────
 // Exit reason breakdown
 
-const EXIT_REASONS: ExitReason[] = [
+const DEFAULT_EXIT_REASONS: string[] = [
   "stop_loss",
+  "breakeven_stop",
   "take_profit",
   "trailing_stop",
+  "atr_trailing_stop",
+  "vol_time_exit",
+  "opportunity_cost_exit",
   "time_expiry",
   "signal",
   "manual",
 ];
 
 type ComparisonRunSummaryWithExitReasons = import("@/api/types.gen").ComparisonRunSummary & {
-  exit_reason_counts?: Partial<Record<ExitReason, number>>;
+  exit_reason_counts?: Record<string, number | undefined>;
 };
 
 function ExitReasonBreakdown({
@@ -702,6 +706,21 @@ function ExitReasonBreakdown({
   const hasData = runsExt.some((r) => r.exit_reason_counts != null);
   if (!hasData) return null;
 
+  const extraReasons = new Set<string>();
+  for (const r of runsExt) {
+    for (const k of Object.keys(r.exit_reason_counts ?? {})) {
+      if (!DEFAULT_EXIT_REASONS.includes(k)) extraReasons.add(k);
+    }
+  }
+  const visibleReasons = [
+    ...DEFAULT_EXIT_REASONS.filter((reason) =>
+      runsExt.some((r) => (r.exit_reason_counts?.[reason] ?? 0) > 0),
+    ),
+    ...[...extraReasons].sort(),
+  ];
+  const columns =
+    visibleReasons.length > 0 ? visibleReasons : DEFAULT_EXIT_REASONS.slice(0, 6);
+
   return (
     <>
       <h2 className="font-sans font-semibold text-[20px] text-text mt-8 mb-3">
@@ -712,7 +731,7 @@ function ExitReasonBreakdown({
           <thead>
             <tr className="text-left text-text-2 text-[12px] border-b border-border-soft">
               <th className="font-normal py-2.5 px-5">Run</th>
-              {EXIT_REASONS.map((r) => (
+              {columns.map((r) => (
                 <th key={r} className="font-normal py-2.5 px-3 text-right capitalize">
                   {r.replace(/_/g, " ")}
                 </th>
@@ -733,7 +752,7 @@ function ExitReasonBreakdown({
                     {strategyLabel(r, strategies)}
                   </Link>
                 </td>
-                {EXIT_REASONS.map((reason) => (
+                {columns.map((reason) => (
                   <td
                     key={reason}
                     className="py-2.5 px-3 text-right font-mono text-[12px] text-text-2"

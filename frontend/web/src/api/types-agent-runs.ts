@@ -98,6 +98,7 @@ export type SpanKind =
   // surfaced by SpanInspector so operators see why an open was rewritten
   // to hold (2026-08-24 campaign postmortem).
   | "risk.gate"
+  | "filter.eval"
   | "engine.event";
 
 /**

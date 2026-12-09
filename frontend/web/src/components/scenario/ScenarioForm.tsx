@@ -46,6 +46,8 @@ export type ScenarioFormProps = {
   /** Fires whenever a preview input changes. */
   onDraftChange?: (draft: ScenarioFormDraft) => void;
   layout?: 'wizard' | 'inline';
+  submitLabel?: string;
+  submittingLabel?: string;
 };
 
 const ASSET_CLASS: AssetClass = 'Crypto';
@@ -90,8 +92,11 @@ export function ScenarioForm({
   onCancel,
   onDraftChange,
   layout = 'wizard',
+  submitLabel = 'Create →',
+  submittingLabel = 'Creating…',
 }: ScenarioFormProps) {
   const [name, setName] = useState(initial?.display_name ?? '');
+  const [description, setDescription] = useState(initial?.description ?? '');
   const [from, setFrom] = useState(
     initial?.time_window?.start?.slice(0, 10) ?? '',
   );
@@ -182,8 +187,8 @@ export function ScenarioForm({
 
     const req: CreateScenarioRequest = {
       display_name: displayName,
-      description: '',
-      asset_class: ASSET_CLASS,
+      description: description.trim(),
+      asset_class: initial?.asset_class ?? ASSET_CLASS,
       quote_currency: QUOTE_CURRENCY,
       time_window: { start: `${from}T00:00:00Z`, end: `${to}T00:00:00Z` },
       capital: SCENARIO_CAPITAL,
@@ -227,6 +232,14 @@ export function ScenarioForm({
         {nameError ? (
           <div className="mt-1 text-[12px] text-rose-300">{nameError}</div>
         ) : null}
+      </Field>
+      <Field label="Description">
+        <input
+          className="input"
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          placeholder="optional"
+        />
       </Field>
       <Field label="Notes">
         <input
@@ -327,8 +340,8 @@ export function ScenarioForm({
             />
           </label>
           <div className="mt-1 text-[12px] text-text-3">
-            Bars pre-fetched before the scenario window so indicators / the trader
-            LLM have history at decision t=0. Should be ≥ the strategy's
+            Bars pre-fetched before the scenario window so indicators and rules
+            have history at decision t=0. Should be ≥ the strategy's
             longest indicator period (e.g. 26-bar EMA → ≥ 26).
           </div>
           {warmupError ? (
@@ -390,14 +403,31 @@ export function ScenarioForm({
               <div className="text-danger text-[12px]">Fees must be whole numbers between 0 and {MAX_FEE_BPS} bps.</div>
             )}
             <Row>
-              <Field label="Slippage (linear bps)">
-                <input
-                  type="number"
-                  className="input"
-                  value={slippage.model === 'linear' ? slippage.bps : 0}
-                  onChange={(e) => setSlippage({ model: 'linear', bps: +e.target.value })}
-                />
-              </Field>
+              {slippage.model === 'volume_share' ? (
+                <Field label="Slippage (volume share)">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] font-mono text-text-2">
+                      impact {slippage.price_impact} · vol limit {slippage.volume_limit}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSlippage(DEFAULT_SLIPPAGE)}
+                      className="text-[11px] text-info hover:underline"
+                    >
+                      Switch to linear
+                    </button>
+                  </div>
+                </Field>
+              ) : (
+                <Field label="Slippage (linear bps)">
+                  <input
+                    type="number"
+                    className="input"
+                    value={slippage.model === 'linear' ? slippage.bps : 0}
+                    onChange={(e) => setSlippage({ model: 'linear', bps: +e.target.value })}
+                  />
+                </Field>
+              )}
               <Field label="Latency (ms)">
                 <input
                   type="number"
@@ -436,7 +466,7 @@ export function ScenarioForm({
           disabled={submitting}
           className="border border-border bg-surface-elev px-3 py-1.5 rounded text-[13px] hover:border-text-3"
         >
-          {submitting ? 'Creating…' : 'Create →'}
+          {submitting ? submittingLabel : submitLabel}
         </button>
       </div>
     </form>

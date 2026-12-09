@@ -75,6 +75,8 @@ export function AuthoringRoute() {
 }
 
 function InspectorPage({ id }: { id: string }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const showRawJson = searchParams.get("tab") === "json";
   const strategyQ = useQuery({
     queryKey: strategyKeys.detail(id),
     queryFn: () => getStrategy(id),
@@ -86,6 +88,18 @@ function InspectorPage({ id }: { id: string }) {
     queryKey: strategyKeys.marketplace(id),
     queryFn: () => getStrategyMarketplace(id),
   });
+
+  function setTabJson(next: boolean) {
+    setSearchParams(
+      (prev) => {
+        const nextParams = new URLSearchParams(prev);
+        if (next) nextParams.set("tab", "json");
+        else nextParams.delete("tab");
+        return nextParams;
+      },
+      { replace: true },
+    );
+  }
 
   return (
     <>
@@ -110,7 +124,43 @@ function InspectorPage({ id }: { id: string }) {
         }
       />
 
-      <InspectorActions strategyId={id} strategy={strategyQ.data ?? null} />
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="Strategy inspector view"
+          className="inline-flex rounded border border-border overflow-hidden"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!showRawJson}
+            onClick={() => setTabJson(false)}
+            className={[
+              "px-3 py-1 text-[12px] font-medium transition-colors",
+              !showRawJson
+                ? "bg-surface-elev text-text"
+                : "text-text-3 hover:text-text-2",
+            ].join(" ")}
+          >
+            Inspector
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={showRawJson}
+            onClick={() => setTabJson(true)}
+            className={[
+              "px-3 py-1 text-[12px] font-medium transition-colors",
+              showRawJson
+                ? "bg-surface-elev text-text"
+                : "text-text-3 hover:text-text-2",
+            ].join(" ")}
+          >
+            Raw JSON
+          </button>
+        </div>
+        <InspectorActions strategyId={id} strategy={strategyQ.data ?? null} />
+      </div>
 
       {marketplaceQ.data ? (
         <MarketplaceProvenanceStrip provenance={marketplaceQ.data} />
@@ -130,10 +180,22 @@ function InspectorPage({ id }: { id: string }) {
               />
             </Card>
           ) : strategyQ.data ? (
-            <>
-              <StrategyQuickPerformanceCard strategyId={id} />
-              <StrategyEditor strategy={strategyQ.data} />
-            </>
+            showRawJson ? (
+              <Card>
+                <SectionHeader
+                  label="Raw Strategy JSON"
+                  hint="Exact persisted strategy document returned by GET /api/strategy/:id."
+                />
+                <pre className="m-0 px-5 py-4 text-[11.5px] font-mono text-text-2 overflow-x-auto xvn-scroll whitespace-pre-wrap break-all">
+                  {JSON.stringify(strategyQ.data, null, 2)}
+                </pre>
+              </Card>
+            ) : (
+              <>
+                <StrategyQuickPerformanceCard strategyId={id} />
+                <StrategyEditor strategy={strategyQ.data} />
+              </>
+            )
           ) : null}
         </div>
       </div>
@@ -1285,6 +1347,7 @@ function EntryRulesEditor({
 function policyValue(p: ClosePolicy): number {
   if (p.kind === "time_exit") return p.bars;
   if (p.kind === "target_pnl") return p.usd;
+  if (p.kind === "signal_exit") return 0;
   return p.pct;
 }
 
@@ -1294,6 +1357,7 @@ const POLICY_DEFAULTS: Record<ClosePolicy["kind"], ClosePolicy> = {
   trailing_stop: { kind: "trailing_stop", pct: 1.5 },
   time_exit: { kind: "time_exit", bars: 20 },
   target_pnl: { kind: "target_pnl", usd: 100 },
+  signal_exit: { kind: "signal_exit", direction: null, conditions: null },
 };
 
 function policyWithValue(p: ClosePolicy, n: number): ClosePolicy {
@@ -1301,6 +1365,7 @@ function policyWithValue(p: ClosePolicy, n: number): ClosePolicy {
   if (p.kind === "target_pnl") return { kind: "target_pnl", usd: n };
   if (p.kind === "stop_loss") return { kind: "stop_loss", pct: n };
   if (p.kind === "take_profit") return { kind: "take_profit", pct: n };
+  if (p.kind === "signal_exit") return p;
   return { kind: "trailing_stop", pct: n };
 }
 
@@ -1347,20 +1412,27 @@ function ClosePoliciesEditor({
               { value: "trailing_stop", label: "Trailing Stop (%)" },
               { value: "time_exit", label: "Time Exit (bars)" },
               { value: "target_pnl", label: "Target PnL ($)" },
+              { value: "signal_exit", label: "Signal Exit (condition tree)" },
             ]}
             onChange={(next) => updateKind(i, next as ClosePolicy["kind"])}
             className="bg-surface-elev font-mono"
             minWidth={170}
           />
-          <input
-            type="number"
-            className="w-24 bg-surface-elev border border-border rounded px-2 py-1 text-[12px] text-text font-mono"
-            value={policyValue(p)}
-            onChange={(e) => updateValue(i, e.target.value)}
-            min={0}
-            step={p.kind === "time_exit" ? 1 : 0.1}
-            aria-label={`Close policy ${i + 1} value`}
-          />
+          {p.kind === "signal_exit" ? (
+            <span className="flex-1 text-[11px] font-mono text-text-3 truncate">
+              {p.direction ? `${p.direction} signal exit` : "Condition-tree signal exit"}
+            </span>
+          ) : (
+            <input
+              type="number"
+              className="w-24 bg-surface-elev border border-border rounded px-2 py-1 text-[12px] text-text font-mono"
+              value={policyValue(p)}
+              onChange={(e) => updateValue(i, e.target.value)}
+              min={0}
+              step={p.kind === "time_exit" ? 1 : 0.1}
+              aria-label={`Close policy ${i + 1} value`}
+            />
+          )}
           <button
             type="button"
             onClick={() => removePolicy(i)}
@@ -2254,18 +2326,35 @@ function InspectorActions({
     },
   });
 
-  function onDelete() {
-    const label = strategy?.manifest.display_name || strategyId;
-    if (!window.confirm(`Delete strategy "${label}"? This cannot be undone.`)) {
-      return;
-    }
-    deleteMut.mutate();
-  }
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
-  const deleteButton = (
+  const deleteButton = confirmDelete ? (
+    <span className="inline-flex items-center gap-1.5">
+      <button
+        type="button"
+        onClick={() => {
+          setConfirmDelete(false);
+          deleteMut.mutate();
+        }}
+        disabled={deleteMut.isPending}
+        aria-label={`Confirm delete strategy ${strategyId}`}
+        className="inline-flex items-center gap-1.5 px-3 py-2 rounded text-[13px] font-medium bg-danger/15 border border-danger text-danger hover:bg-danger/25 disabled:opacity-50"
+      >
+        {deleteMut.isPending ? "Deleting..." : "Confirm delete"}
+      </button>
+      <button
+        type="button"
+        onClick={() => setConfirmDelete(false)}
+        disabled={deleteMut.isPending}
+        className="px-2.5 py-2 rounded text-[12px] border border-border text-text-3 hover:text-text"
+      >
+        Cancel
+      </button>
+    </span>
+  ) : (
     <button
       type="button"
-      onClick={onDelete}
+      onClick={() => setConfirmDelete(true)}
       disabled={deleteMut.isPending}
       aria-label={`Delete strategy ${strategyId}`}
       className="inline-flex items-center gap-2 px-3.5 py-2 rounded text-[13px] font-medium border border-danger/40 text-danger hover:border-danger disabled:opacity-50"
@@ -2347,6 +2436,8 @@ function InspectorActions({
           Configure
         </Link>
         {deleteButton}
+        {cloneError}
+        {cloneButton}
         <button
           type="button"
           disabled
@@ -2381,7 +2472,12 @@ function InspectorActions({
 }
 
 function hasAttachedAgents(strategy: Strategy | null): boolean {
-  if (strategy?.decision_mode === "mechanistic") return true;
+  if (
+    strategy?.decision_mode === "mechanistic" ||
+    strategy?.activation_mode === "compiled_rules"
+  ) {
+    return true;
+  }
   return (strategy?.agents ?? []).length > 0;
 }
 

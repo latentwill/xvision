@@ -364,16 +364,15 @@ describe("AuthoringRoute risk editor", () => {
         daily_loss_kill_pct: 0.05,
       },
     });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-
     renderRoute();
 
+    await screen.findByText("Trend 4H");
     fireEvent.click(await screen.findByRole("button", { name: /Delete strategy 01TEST/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Confirm delete strategy 01TEST/ }));
 
     await waitFor(() => {
       expect(strategyApi.deleteStrategy).toHaveBeenCalledWith("01TEST");
     });
-    confirm.mockRestore();
   });
 
   it("edits explicit risk fields and saves them", async () => {

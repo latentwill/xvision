@@ -48,23 +48,27 @@ export function decisionIdxFromIdempotencyKey(
   // strict regex is the clearer contract.
   if (!/^\d+$/.test(tail)) return undefined;
   const n = Number.parseInt(tail, 10);
-  return Number.isFinite(n) ? n : undefined;
+  if (!Number.isFinite(n)) return undefined;
+  // Backtest/live executors emit idempotency keys like `backtest-{asset}-{bar_ts}`
+  // or `live-{asset}-{bar_ts}` where the trailing number is a Unix timestamp (>= 1e9),
+  // not a decision index. Reject those so DecisionJump doesn't display `#1735689600`.
+  if ((key.startsWith("backtest-") || key.startsWith("live-")) && n >= 1_000_000_000) {
+    return undefined;
+  }
+  return n;
 }
 
 /**
- * Read the broker-submit `idempotency_key` out of a parsed
- * `attributes_json` payload and project the trailing decision index.
- * Returns `undefined` when the span isn't a broker.call, the
- * `broker_call` blob is malformed, or the key isn't shaped as
- * `<run_id>-<decision_idx>`.
- *
- * Callers should pass the already-parsed attributes bag (the same
- * `attrs` value `flattenExportSpans` builds). This helper does not
- * re-parse `attributes_json` strings — that's the normaliser's job.
+ * Read `decision_index` directly from `attributes_json` (stamped on `agent.decision`
+ * spans) or fall back to the broker-submit `idempotency_key` (`<run_id>-<decision_idx>`).
  */
 export function decisionIdxFromAttributes(
   attrs: Record<string, unknown>,
 ): number | undefined {
+  const direct = attrs["decision_index"];
+  if (typeof direct === "number" && Number.isInteger(direct) && direct >= 0) {
+    return direct;
+  }
   const brokerCall = attrs["broker_call"];
   if (!isObject(brokerCall)) return undefined;
   const key = brokerCall["idempotency_key"];

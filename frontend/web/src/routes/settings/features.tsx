@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Card } from "@/components/primitives/Card";
 import { Pill } from "@/components/primitives/Pill";
 import { ApiError } from "@/api/client";
+import { regimeRouterKeys } from "@/api/regime-router";
 import {
   featureKeys,
   getFeatureFlags,
@@ -22,6 +24,8 @@ const FLAG_META: Array<{
   title: string;
   envVar: string;
   description: string;
+  linkTo: string;
+  linkLabel: string;
 }> = [
   {
     key: "regime_router",
@@ -29,6 +33,8 @@ const FLAG_META: Array<{
     envVar: "XVN_FEATURE_REGIME_ROUTER",
     description:
       "Deterministic Regime Classifier (trend / chop / crash / expansion using ADX, realized vol percentiles, and HTF slope) routing capital across specialized Stage-A/B strategies.",
+    linkTo: "/regime-router",
+    linkLabel: "Open Regime Router →",
   },
   {
     key: "decoupled_exit_engine",
@@ -36,6 +42,8 @@ const FLAG_META: Array<{
     envVar: "XVN_FEATURE_DECOUPLED_EXIT_ENGINE",
     description:
       "Separates Entry from dedicated ATR-scaled trailing stops, volatility-adjusted time exits, and multi-leg partial take-profits configured on each strategy.",
+    linkTo: "/strategies",
+    linkLabel: "Configure on Strategies →",
   },
   {
     key: "execution_policy",
@@ -43,6 +51,8 @@ const FLAG_META: Array<{
     envVar: "XVN_FEATURE_EXECUTION_POLICY",
     description:
       "Routes orders between passive post-only maker limits (Aster GTX / Orderly POST_ONLY) and taker market fills based on spread and urgency to cut perp fee drag.",
+    linkTo: "/strategies",
+    linkLabel: "Configure on Strategies →",
   },
 ];
 
@@ -70,6 +80,7 @@ export function SettingsFeaturesRoute() {
     mutationFn: () => updateFeatureFlags(draft),
     onSuccess: (snap: FeatureFlagsSnapshot) => {
       qc.setQueryData(featureKeys.all, snap);
+      qc.invalidateQueries({ queryKey: regimeRouterKeys.all });
       setDraft(snap.configured);
       setSavedNote("Feature flags saved.");
       window.setTimeout(() => setSavedNote(null), 2000);
@@ -159,16 +170,32 @@ export function SettingsFeaturesRoute() {
                   <p className="m-0 text-[12px] text-text-3 leading-snug">
                     {item.description}
                   </p>
-                  <div className="text-[11px] font-mono text-text-3">
-                    key: features.{item.key} · env: {item.envVar}
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-text-3">
+                    <span>
+                      key: features.{item.key} · env: {item.envVar}
+                    </span>
+                    <Link to={item.linkTo} className="text-info hover:underline">
+                      {item.linkLabel}
+                    </Link>
                   </div>
+                  {isOverridden ? (
+                    <div className="text-[11px] text-warn">
+                      Overridden at runtime by <code className="font-mono">{item.envVar}</code>. Unset the environment variable to control this flag from the dashboard.
+                    </div>
+                  ) : null}
                 </div>
 
-                <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer select-none pt-0.5">
+                <label
+                  className={[
+                    "inline-flex items-center gap-2 shrink-0 select-none pt-0.5",
+                    isOverridden ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                  ].join(" ")}
+                >
                   <input
                     type="checkbox"
                     aria-label={item.title}
-                    checked={checked}
+                    checked={isOverridden ? effective : checked}
+                    disabled={isOverridden}
                     onChange={(e) =>
                       setDraft((prev) => ({
                         ...prev,
@@ -178,7 +205,7 @@ export function SettingsFeaturesRoute() {
                     className="h-4 w-4 accent-gold"
                   />
                   <span className="text-[12px] text-text-2">
-                    {checked ? "On" : "Off"}
+                    {(isOverridden ? effective : checked) ? "On" : "Off"}
                   </span>
                 </label>
               </div>

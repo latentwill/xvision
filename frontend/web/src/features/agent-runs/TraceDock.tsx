@@ -87,6 +87,7 @@ const KNOWN_SPAN_KINDS: ReadonlySet<string> = new Set<SpanKindLike>([
   // known or `projectionToRunSpan` flattens it to `agent.run`, losing the
   // RISK GATE pull-quote / color on the trace dock.
   "risk.gate",
+  "filter.eval",
   "tool.call",
   "tool.validate_input",
   "tool.validate_output",

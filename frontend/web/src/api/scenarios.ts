@@ -28,12 +28,12 @@ export const scenarioKeys = {
   all: ["scenarios"] as const,
   /// Cache key includes the full filter (including `limit`/`offset`)
   /// so page changes refetch instead of slicing the same response.
-  list: (filter?: ListScenariosFilter) =>
+  list: (filter?: Partial<ListScenariosFilter>) =>
     [...scenarioKeys.all, "list", filter ?? {}] as const,
   detail: (id: string) => [...scenarioKeys.all, "detail", id] as const,
 };
 
-function buildScenariosListUrl(filter?: ListScenariosFilter): string {
+function buildScenariosListUrl(filter?: Partial<ListScenariosFilter>): string {
   const params = new URLSearchParams();
   if (filter?.source) params.set("source", String(filter.source));
   if (filter?.include_archived) params.set("include_archived", "true");
@@ -49,8 +49,9 @@ function buildScenariosListUrl(filter?: ListScenariosFilter): string {
   return qs ? `/api/scenarios?${qs}` : "/api/scenarios";
 }
 
-export function listScenarios(filter?: ListScenariosFilter): Promise<Scenario[]> {
-  return apiFetch<ScenariosListResponse>(buildScenariosListUrl(filter)).then(
+export function listScenarios(filter?: Partial<ListScenariosFilter>): Promise<Scenario[]> {
+  const effectiveFilter = { limit: 200, ...filter };
+  return apiFetch<ScenariosListResponse>(buildScenariosListUrl(effectiveFilter)).then(
     (r) => r.items,
   );
 }
@@ -58,7 +59,7 @@ export function listScenarios(filter?: ListScenariosFilter): Promise<Scenario[]>
 /// Paged variant — preserves the `total` field so the dashboard's
 /// pager can render "page X of N" without a second round-trip.
 export function listScenariosPaged(
-  filter?: ListScenariosFilter,
+  filter?: Partial<ListScenariosFilter>,
 ): Promise<ScenariosPage> {
   return apiFetch<ScenariosListResponse>(buildScenariosListUrl(filter)).then(
     (r) => ({ items: r.items, total: r.total }),

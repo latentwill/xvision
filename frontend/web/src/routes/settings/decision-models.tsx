@@ -117,9 +117,50 @@ export function SettingsDecisionModelsRoute() {
   }
 
   const snap = q.data!;
+  const isDirty =
+    enabled !== snap.config.enabled ||
+    defaultBackend !== snap.config.default_backend ||
+    threshold !== snap.config.default_threshold ||
+    sizingCurve !== snap.config.default_sizing_curve ||
+    onnxModelsDir !== (snap.config.onnx_models_dir ?? "") ||
+    vertex.enabled !== snap.config.vertex_ai.enabled ||
+    vertex.gcp_project !== snap.config.vertex_ai.gcp_project ||
+    vertex.location !== snap.config.vertex_ai.location ||
+    (vertex.gcp_account ?? "") !== (snap.config.vertex_ai.gcp_account ?? "") ||
+    vertex.model !== snap.config.vertex_ai.model ||
+    vertex.use_cloud_credits_adc !== snap.config.vertex_ai.use_cloud_credits_adc;
 
   return (
     <div className="space-y-5">
+      {/* Shared save bar covering Defaults, Vertex AI, and ONNX settings */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-border bg-surface-card px-4 py-3">
+        <div className="flex items-center gap-2 text-[12px]">
+          <span className="font-mono uppercase tracking-[0.14em] text-text-3">
+            Decision Models
+          </span>
+          {isDirty ? (
+            <Pill tone="warn">Unsaved changes</Pill>
+          ) : (
+            <Pill tone="default">Synced</Pill>
+          )}
+          {savedNote ? (
+            <span className="text-gold font-medium">{savedNote}</span>
+          ) : null}
+          {saveMutation.isError ? (
+            <span role="alert" className="text-danger">
+              {errText(saveMutation.error)}
+            </span>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          onClick={() => saveMutation.mutate(false)}
+          disabled={saveMutation.isPending}
+          className="px-3.5 py-1.5 rounded text-[13px] font-medium bg-gold text-bg hover:bg-gold-soft disabled:opacity-40 transition-colors"
+        >
+          {saveMutation.isPending ? "Saving…" : "Save settings"}
+        </button>
+      </div>
       {/* Feature overview & default backend */}
       <Card className="p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -276,7 +317,7 @@ export function SettingsDecisionModelsRoute() {
               type="text"
               value={vertex.gcp_account ?? ""}
               placeholder={
-                snap.vertex_auth.detected_account ?? "edkenne@gmail.com"
+                snap.vertex_auth.detected_account ?? "you@domain.com"
               }
               onChange={(e) =>
                 setVertex((v) => ({ ...v, gcp_account: e.target.value }))
@@ -302,16 +343,19 @@ export function SettingsDecisionModelsRoute() {
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={() => saveMutation.mutate(false)}
-            disabled={saveMutation.isPending}
-            className="px-3.5 py-1.5 rounded text-[13px] font-medium bg-gold text-bg hover:bg-gold-soft disabled:opacity-40"
-          >
-            {saveMutation.isPending ? "Saving…" : "Save settings"}
-          </button>
+        <label className="inline-flex items-center gap-2 text-[12.5px] text-text-2 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={vertex.use_cloud_credits_adc}
+            onChange={(e) =>
+              setVertex((v) => ({ ...v, use_cloud_credits_adc: e.target.checked }))
+            }
+            className="h-4 w-4 accent-gold rounded border-border"
+          />
+          Use GCP cloud credits via local ADC / gcloud OAuth2
+        </label>
 
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={() => saveMutation.mutate(true)}
@@ -329,15 +373,6 @@ export function SettingsDecisionModelsRoute() {
           >
             {testVertexMutation.isPending ? "Testing…" : "Test Vertex AI"}
           </button>
-
-          {savedNote ? (
-            <span className="text-[12px] text-success">{savedNote}</span>
-          ) : null}
-          {saveMutation.isError ? (
-            <span role="alert" className="text-[12px] text-danger">
-              {errText(saveMutation.error)}
-            </span>
-          ) : null}
         </div>
 
         {testReport ? (

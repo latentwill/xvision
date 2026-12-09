@@ -28,6 +28,7 @@ export type StrategyListItem = {
   agent_count?: number;
   filter_count?: number;
   activation_mode?: ActivationMode;
+  decision_mode?: DecisionMode;
   asset_universe?: string[];
   execution_mode?: string;
   /// blake3 content hash (hex) of the strategy bundle — the id older
@@ -382,6 +383,7 @@ export type EntryDirection = "long" | "short";
 export type EntryRule = {
   signal_name: string;
   direction: EntryDirection;
+  conditions?: unknown | null;
 };
 
 export type ClosePolicy =
@@ -389,7 +391,8 @@ export type ClosePolicy =
   | { kind: "take_profit"; pct: number }
   | { kind: "trailing_stop"; pct: number }
   | { kind: "time_exit"; bars: number }
-  | { kind: "target_pnl"; usd: number };
+  | { kind: "target_pnl"; usd: number }
+  | { kind: "signal_exit"; conditions?: unknown; direction?: EntryDirection | null };
 
 export type ExitReason =
   | "stop_loss"
@@ -481,15 +484,9 @@ function buildStrategiesListUrl(params?: ListStrategiesParams): string {
 }
 
 export function listStrategies(): Promise<StrategyListItem[]> {
-  // Unpaged convenience wrapper — callers that want a "names + ids"
-  // lookup table (eval-runs page, run-detail page) don't need
-  // pagination. Internally this still hits the paginated endpoint;
-  // the SPA caps at `DEFAULT_LIMIT` strategies which is plenty for the
-  // lookup tables that consume this. Callers that need true paging
-  // (the /strategies list page) use `listStrategiesPaged`.
-  return apiFetch<StrategiesListResponse>(buildStrategiesListUrl()).then(
-    (r) => r.items,
-  );
+  return apiFetch<StrategiesListResponse>(
+    buildStrategiesListUrl({ limit: 200 }),
+  ).then((r) => r.items);
 }
 
 /// Paged variant — preserves the `total` field so the dashboard's

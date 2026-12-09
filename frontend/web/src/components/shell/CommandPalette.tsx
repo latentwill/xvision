@@ -50,8 +50,15 @@ const NAV_ACTIONS: SearchHit[] = PRIMARY_NAV.map((it) => ({
 // sub-pages). Appended after the primary nav.
 const EXTRA_ACTIONS: SearchHit[] = [
   { kind: "action", artifact_id: "nav:new-strategy", title: "New strategy", summary: "Create a blank strategy draft", tags: ["nav", "create"], href: "/strategies/new", updated_at: "", bm25_score: 0 },
+  { kind: "action", artifact_id: "nav:import-pine", title: "Strategies · Import Pine Script", summary: "Compile TradingView Pine v5/v6 into deterministic strategy", tags: ["nav", "strategy", "pine"], href: "/strategies/import-pine", updated_at: "", bm25_score: 0 },
+  { kind: "action", artifact_id: "nav:pine-library", title: "Strategies · Pine library", summary: "Import curated Pine strategy templates", tags: ["nav", "strategy", "pine"], href: "/strategies/pine-library", updated_at: "", bm25_score: 0 },
+  { kind: "action", artifact_id: "nav:new-scenario", title: "New scenario", summary: "Create a backtest scenario window", tags: ["nav", "create", "scenario"], href: "/scenarios/new", updated_at: "", bm25_score: 0 },
+  { kind: "action", artifact_id: "nav:eval-compare", title: "Eval · Compare runs", summary: "Side-by-side equity, metrics & exit comparison", tags: ["nav", "eval", "compare"], href: "/eval-runs/compare", updated_at: "", bm25_score: 0 },
   { kind: "action", artifact_id: "nav:settings-providers", title: "Settings · Providers", summary: "LLM keys & providers", tags: ["nav", "settings"], href: "/settings/providers", updated_at: "", bm25_score: 0 },
-  { kind: "action", artifact_id: "nav:settings-brokers", title: "Settings · Brokers", summary: "Alpaca / Orderly credentials", tags: ["nav", "settings"], href: "/settings/brokers", updated_at: "", bm25_score: 0 },
+  { kind: "action", artifact_id: "nav:settings-brokers", title: "Settings · Brokers", summary: "Alpaca / Orderly / Aster credentials", tags: ["nav", "settings"], href: "/settings/brokers", updated_at: "", bm25_score: 0 },
+  { kind: "action", artifact_id: "nav:settings-decision-models", title: "Settings · Decision models", summary: "ONNX meta-labeling & Vertex AI defaults", tags: ["nav", "settings", "onnx", "vertex"], href: "/settings/decision-models", updated_at: "", bm25_score: 0 },
+  { kind: "action", artifact_id: "nav:settings-features", title: "Settings · Feature flags", summary: "Regime router, decoupled exit & execution policy flags", tags: ["nav", "settings", "features"], href: "/settings/features", updated_at: "", bm25_score: 0 },
+  { kind: "action", artifact_id: "nav:settings-autoresearcher", title: "Settings · Autoresearcher", summary: "Nightly evolution & optimizer configuration", tags: ["nav", "settings", "optimizer"], href: "/settings/autoresearcher", updated_at: "", bm25_score: 0 },
   { kind: "action", artifact_id: "nav:settings-danger", title: "Settings · Danger zone", summary: "Reset / destructive ops", tags: ["nav", "settings"], href: "/settings/danger", updated_at: "", bm25_score: 0 },
 ];
 
