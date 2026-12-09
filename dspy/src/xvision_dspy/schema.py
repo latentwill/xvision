@@ -42,6 +42,8 @@ class WakeupOutcome(BaseModel):
     exit_reason: str
     bars_held: int = Field(ge=0)
     won: bool
+    maker_filled_legs: int | None = None
+    partial_exits: int | None = None
 
 
 class WakeupRecord(BaseModel):
@@ -52,6 +54,8 @@ class WakeupRecord(BaseModel):
     signal_name: str = "entry"
     features: dict[str, Any]
     outcome: WakeupOutcome
+    onnx_p_win: float | None = None
+    boundary_reason: str | None = None
 
     @field_validator("features")
     @classmethod

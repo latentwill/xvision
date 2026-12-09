@@ -130,6 +130,25 @@ enum RegimeRouterAction {
         #[arg(long)]
         json: bool,
     },
+    /// Export a causal-vs-hindsight Regime-Lag & Boundary dataset (`regime_lag.jsonl`).
+    ExportLagDataset {
+        #[arg(long, default_value = "BTC/USD")]
+        asset: String,
+        #[arg(long, default_value = "1h")]
+        granularity: String,
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        start: Option<chrono::NaiveDate>,
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        end: Option<chrono::NaiveDate>,
+        #[arg(long, default_value_t = 48)]
+        horizon_bars: usize,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        xvn_home: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn resolve_config_path(xvn_home: &Path) -> PathBuf {
@@ -375,6 +394,61 @@ pub async fn run(cmd: RegimeRouterCmd) -> Result<()> {
                     println!("  {:<10} {:>5} bars ({:.1}%)", d.regime.as_str(), d.bars, d.pct);
                 }
                 println!("Transitions: {}", report.transitions.len());
+            }
+            Ok(())
+        }
+        RegimeRouterAction::ExportLagDataset {
+            asset,
+            granularity,
+            start,
+            end,
+            horizon_bars,
+            out,
+            xvn_home,
+            json,
+        } => {
+            let home = crate::commands::home::resolve_xvn_home(xvn_home)?;
+            let cfg_path = resolve_config_path(&home);
+            let ctx = open_ctx(&home).await?;
+            let snap = regime_router::get(&ctx, Some(&cfg_path))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let gran: xvision_data::alpaca::BarGranularity = granularity
+                .parse()
+                .map_err(|e: String| anyhow::anyhow!("invalid granularity '{granularity}': {e}"))?;
+            let to_utc = |d: chrono::NaiveDate| {
+                chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                    d.and_hms_opt(0, 0, 0).expect("valid midnight"),
+                    chrono::Utc,
+                )
+            };
+            let lag_cfg = xvision_engine::portfolio::RegimeLagConfig {
+                classifier: snap.config.classifier,
+                horizon_bars,
+                ..Default::default()
+            };
+            let summary = xvision_engine::portfolio::export_regime_lag_dataset_from_db(
+                &ctx.db,
+                &asset,
+                gran,
+                start.map(to_utc),
+                end.map(to_utc),
+                &lag_cfg,
+                &out,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Exported regime-lag dataset to {} (records={}, missed_crash={}, chop_whipsaw={}, missed_expansion={}, aligned={})",
+                    summary.out_dir,
+                    summary.exported_records,
+                    summary.missed_crash_lag,
+                    summary.chop_whipsaw_false_trend,
+                    summary.missed_expansion_lag,
+                    summary.aligned_controls
+                );
             }
             Ok(())
         }

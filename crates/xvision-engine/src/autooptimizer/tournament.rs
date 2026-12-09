@@ -89,6 +89,8 @@ pub struct TournamentResult {
     pub borda_scores: [u32; CANDIDATE_COUNT],
     /// Per-persona rankings from each specialist judge.
     pub per_persona_votes: Vec<(JudgePersona, BordaVote)>,
+    /// All tournament candidates (`Incumbent`, `Adversarial`, `Synthesis`) for contrast/DPO logging.
+    pub candidates: Vec<TournamentCandidate>,
 }
 
 pub struct TournamentRunner {
@@ -341,6 +343,7 @@ impl TournamentRunner {
             incumbent_wins: winner.kind == CandidateKind::Incumbent,
             borda_scores,
             per_persona_votes,
+            candidates,
         })
     }
 }

@@ -1575,6 +1575,11 @@ where
             )>,
         > = None;
         let mut tournament_winner_index: Option<usize> = None;
+        let mut tournament_candidates: Option<
+            Vec<crate::autooptimizer::tournament::TournamentCandidate>,
+        > = None;
+        let mut tournament_borda_scores: Option<[u32; crate::autooptimizer::tournament::CANDIDATE_COUNT]> =
+            None;
         let diff_result: Option<crate::autooptimizer::mutator::MutationDiff> = if config.tournament_enabled {
             use crate::autooptimizer::tournament::TournamentRunner;
             let runner = TournamentRunner::from_mutator(mutator);
@@ -1608,6 +1613,8 @@ where
                 Ok(r) => {
                     tournament_votes = Some(r.per_persona_votes);
                     tournament_winner_index = Some(r.winner_index);
+                    tournament_candidates = Some(r.candidates);
+                    tournament_borda_scores = Some(r.borda_scores);
                     Some(r.winner_diff)
                 }
                 Err(e) => {
@@ -2102,6 +2109,53 @@ where
             &cycle_config.prompt_version,
         )
         .await?;
+        if let (Some(cands), Some(scores), Some(votes), Some(winner_idx)) = (
+            tournament_candidates.take(),
+            tournament_borda_scores.take(),
+            tournament_votes.as_ref(),
+            tournament_winner_index,
+        ) {
+            let cell_label = outcome.child_pool.as_ref().map(|pe| {
+                let elite = elite_from_pool_evaluation(
+                    outcome.child_hash,
+                    cycle_config.root_bundle_hash,
+                    pe,
+                );
+                format!(
+                    "{}x{}",
+                    elite.cell.trade_frequency.as_str(),
+                    elite.cell.regime_profile.as_str()
+                )
+            });
+            let gate_passed = matches!(outcome.verdict, GateVerdict::Pass);
+            let gate_reason_opt = match &outcome.verdict {
+                GateVerdict::Fail { reason } => Some(reason.clone()),
+                GateVerdict::Pass => None,
+            };
+            let snap = crate::autooptimizer::dpo_factory::build_tournament_contrast_snapshot(
+                cycle_id,
+                &parent_node.bundle_hash,
+                &outcome.child_hash,
+                winner_idx,
+                &cands,
+                &scores,
+                votes,
+                cell_label,
+                gate_passed,
+                gate_reason_opt,
+                outcome.gate_scores.as_ref().map(|gs| gs.delta_day),
+                outcome.gate_scores.as_ref().map(|gs| gs.delta_holdout),
+            );
+            if let Err(e) =
+                crate::autooptimizer::dpo_factory::persist_tournament_contrast(pool, &snap).await
+            {
+                tracing::warn!(
+                    cycle_id,
+                    child_hash = %outcome.child_hash.to_hex(),
+                    "failed to persist tournament contrast snapshot (best-effort, ignoring): {e}"
+                );
+            }
+        }
         match resolved_status {
             LineageStatus::Active => {
                 if let (Some(ref mut archive), Some(ref pool_eval)) =

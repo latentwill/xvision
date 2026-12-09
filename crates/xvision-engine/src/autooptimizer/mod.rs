@@ -31,6 +31,7 @@ pub mod cycle_export;
 pub mod cycle_loosen;
 pub mod cycle_runs;
 pub mod diversity;
+pub mod dpo_factory;
 pub mod dspy_bridge;
 pub mod dspy_flywheel;
 pub mod dspy_slot;
@@ -102,6 +103,10 @@ pub use grid::{
 };
 pub use gepa_eval::BacktestBenchmarkEvaluator;
 pub use diversity::{compute_diversity_score, diversity_decay_for_cycle, record_embedding};
+pub use dpo_factory::{
+    build_tournament_contrast_snapshot, ensure_contrast_schema, export_dpo_pairs_from_db,
+    persist_tournament_contrast, DpoExportSummary, DpoPreferencePair, TournamentContrastSnapshot,
+};
 pub use eval_adapter::{
     BacktestPaperTester, BudgetCappedPaperTester, CachedBacktestPaperTester, PaperTestRunner, StubPaperTester,
 };

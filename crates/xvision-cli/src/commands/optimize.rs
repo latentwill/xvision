@@ -157,6 +157,8 @@ enum OptimizeAction {
     Accept(AcceptArgs),
     /// Export leak-free chronological train/val/holdout wakeup cohorts (JSONL) for Stage-B DSPy.
     ExportWakeups(ExportWakeupsArgs),
+    /// Export DPO preference pairs & PRM traces from MAP-Elites, 3-lens tournament contrasts, and JUDGE_MISMATCH findings.
+    ExportDpoPairs(ExportDpoPairsArgs),
     /// Attach a compiled DSPy Stage-B veto/sizing artifact to a mechanistic strategy and compare holdout performance.
     ApplyDspy(ApplyDspyArgs),
     /// Emit a compact evidence bundle for one optimizer cycle.
@@ -347,6 +349,32 @@ pub struct ExportWakeupsArgs {
     /// Roundtrip fee + slippage assumption in bps for mechanical outcome labels (default 35 bps).
     #[arg(long, default_value_t = 35.0)]
     pub fee_bps: f64,
+    /// Optional trained ONNX meta-model path for dual-track boundary routing (`p_win` in `[boundary_low, boundary_high]`).
+    #[arg(long)]
+    pub onnx_model: Option<PathBuf>,
+    /// Lower P(win) bound for routing ambiguous wakeups to the LLM boundary track (default 0.40).
+    #[arg(long, default_value_t = 0.40)]
+    pub boundary_low: f64,
+    /// Upper P(win) bound for routing ambiguous wakeups to the LLM boundary track (default 0.60).
+    #[arg(long, default_value_t = 0.60)]
+    pub boundary_high: f64,
+    /// Maker fee assumption in bps for passive limit fills under `execution_policy` (default 1.5 bps).
+    #[arg(long, default_value_t = 1.5)]
+    pub maker_bps: f64,
+    /// Quoted spread assumption in bps for `execution_policy` maker/taker routing (default 4.0 bps).
+    #[arg(long, default_value_t = 4.0)]
+    pub spread_bps: f64,
+    #[arg(long)]
+    pub xvn_home: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ExportDpoPairsArgs {
+    /// Output directory for `dpo_pairs.jsonl`, `prm_traces.jsonl`, and `manifest.json`.
+    #[arg(long)]
+    pub out: PathBuf,
     #[arg(long)]
     pub xvn_home: Option<PathBuf>,
     #[arg(long)]
@@ -656,6 +684,7 @@ pub async fn run(cmd: OptimizeCmd) -> CliResult<()> {
         Some(OptimizeAction::ExplainMissingData(args)) => run_explain_missing_data(args).await,
         Some(OptimizeAction::Accept(args)) => run_accept(args).await,
         Some(OptimizeAction::ExportWakeups(args)) => run_export_wakeups(args).await,
+        Some(OptimizeAction::ExportDpoPairs(args)) => run_export_dpo_pairs(args).await,
         Some(OptimizeAction::ApplyDspy(args)) => run_apply_dspy(args).await,
     }
 }
@@ -711,15 +740,25 @@ pub async fn run_export_wakeups(args: ExportWakeupsArgs) -> CliResult<()> {
         holdout_start,
         holdout_end,
     };
-    let summary = xvision_engine::autooptimizer::wakeup_cohort::export_wakeup_cohort_from_db(
-        &pool,
-        &strategy,
-        &split,
-        args.fee_bps,
-        &args.out,
-    )
-    .await
-    .map_err(|e| CliError::usage(anyhow::anyhow!("export wakeups: {e}")))?;
+    let opts = xvision_engine::autooptimizer::wakeup_cohort::DualTrackExportOptions {
+        onnx_model_path: args.onnx_model,
+        boundary_low: args.boundary_low,
+        boundary_high: args.boundary_high,
+        maker_bps: args.maker_bps,
+        spread_bps: args.spread_bps,
+        ..Default::default()
+    };
+    let summary =
+        xvision_engine::autooptimizer::wakeup_cohort::export_wakeup_cohort_dual_track_from_db(
+            &pool,
+            &strategy,
+            &split,
+            args.fee_bps,
+            &args.out,
+            &opts,
+        )
+        .await
+        .map_err(|e| CliError::usage(anyhow::anyhow!("export wakeups: {e}")))?;
 
     if args.json {
         println!(
@@ -729,8 +768,50 @@ pub async fn run_export_wakeups(args: ExportWakeupsArgs) -> CliResult<()> {
         );
     } else {
         println!(
-            "Exported wakeup cohorts to {} (train={}, val={}, holdout={})",
-            summary.out_dir, summary.train_count, summary.val_count, summary.holdout_count
+            "Exported dual-track wakeup cohorts to {} (train={}, val={}, holdout={}, boundary_train={}, boundary_val={}, boundary_holdout={})",
+            summary.out_dir,
+            summary.train_count,
+            summary.val_count,
+            summary.holdout_count,
+            summary.boundary_train_count,
+            summary.boundary_val_count,
+            summary.boundary_holdout_count
+        );
+    }
+    Ok(())
+}
+
+pub async fn run_export_dpo_pairs(args: ExportDpoPairsArgs) -> CliResult<()> {
+    let xvn_home = match args.xvn_home.as_deref() {
+        Some(p) => p.to_path_buf(),
+        None => crate::commands::home::resolve_xvn_home(None)
+            .map_err(|e| CliError::upstream(anyhow::anyhow!("resolve XVN_HOME: {e}")))?,
+    };
+    let db_path = xvn_home.join("xvn.db");
+    let pool = open_and_migrate_db(&db_path).await?;
+    let blobs = BlobStore::new(xvn_home.join("lineage").join("blobs"));
+    let summary = xvision_engine::autooptimizer::dpo_factory::export_dpo_pairs_from_db(
+        &pool,
+        &blobs,
+        &args.out,
+    )
+    .await
+    .map_err(|e| CliError::usage(anyhow::anyhow!("export dpo pairs: {e}")))?;
+
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&summary)
+                .map_err(|e| CliError::upstream(anyhow::anyhow!("serialize dpo summary: {e}")))?
+        );
+    } else {
+        println!(
+            "Exported DPO/PRM dataset to {} (total_pairs={}, tournament={}, map_elites={}, judge_mismatch={})",
+            summary.out_dir,
+            summary.total_pairs,
+            summary.tournament_contrast_pairs,
+            summary.map_elites_pairs,
+            summary.judge_mismatch_pairs
         );
     }
     Ok(())

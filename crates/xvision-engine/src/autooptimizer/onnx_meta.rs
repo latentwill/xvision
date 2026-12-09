@@ -246,16 +246,12 @@ fn prob_from_slice(shape: &[i64], data: &[f32]) -> anyhow::Result<f64> {
     Ok(raw.clamp(0.0, 1.0))
 }
 
-/// Run sub-millisecond in-process ONNX meta-labeling inference on causal
-/// closed-bar features and map `P(win)` through `sizing_curve`.
-pub fn evaluate_onnx_meta_model(
+fn run_onnx_p_win_timed(
     path: &Path,
-    threshold: f64,
-    sizing_curve: &SizingCurve,
     feature_names_override: Option<&[String]>,
     direction: &str,
     features: &Value,
-) -> anyhow::Result<VetoDecision> {
+) -> anyhow::Result<(f64, u128)> {
     let started = Instant::now();
     let entry_arc = load_or_get_session(path)?;
     let mut entry = entry_arc
@@ -281,7 +277,33 @@ pub fn evaluate_onnx_meta_model(
         .run(ort::inputs![input_tensor])
         .map_err(|e| anyhow::anyhow!("run ONNX meta-model inference: {e}"))?;
     let p_win = extract_p_win_from_outputs(&outputs)?;
-    let latency_us = started.elapsed().as_micros();
+    Ok((p_win, started.elapsed().as_micros()))
+}
+
+/// Predict calibrated `P(win)` in `[0.0, 1.0]` directly from an ONNX meta-model
+/// without applying a sizing/veto curve (used by dual-track boundary routing).
+pub fn predict_onnx_p_win(
+    path: &Path,
+    feature_names_override: Option<&[String]>,
+    direction: &str,
+    features: &Value,
+) -> anyhow::Result<f64> {
+    let (p_win, _) = run_onnx_p_win_timed(path, feature_names_override, direction, features)?;
+    Ok(p_win)
+}
+
+/// Run sub-millisecond in-process ONNX meta-labeling inference on causal
+/// closed-bar features and map `P(win)` through `sizing_curve`.
+pub fn evaluate_onnx_meta_model(
+    path: &Path,
+    threshold: f64,
+    sizing_curve: &SizingCurve,
+    feature_names_override: Option<&[String]>,
+    direction: &str,
+    features: &Value,
+) -> anyhow::Result<VetoDecision> {
+    let (p_win, latency_us) =
+        run_onnx_p_win_timed(path, feature_names_override, direction, features)?;
 
     match sizing_curve.size_mult(p_win, threshold) {
         Some(mult) => Ok(VetoDecision {

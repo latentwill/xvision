@@ -1,0 +1,23 @@
+{
+  "experiment": "qwen4-xvn-dataset-v2.2-factory",
+  "schema_version": 22,
+  "output_dir": "data/qwen4-xvn-dataset-v2.2",
+  "llm_backend": "vertex_openai",
+  "gcp_project": null,
+  "gcp_account": null,
+  "llm_model": "google/gemini-3.8-flash",
+  "reasoning_effort": "low",
+  "max_tokens": 1280,
+  "max_requests": 2400,
+  "max_estimated_usd": 8.0,
+  "input_usd_per_1m": 0.825,
+  "output_usd_per_1m": 4.125,
+  "concurrency": 8,
+  "targets": {
+    "coupled_policy_sft": 160,
+    "cli_v22_sft": 80,
+    "boundary_wakeups": 400,
+    "regime_lag": 400,
+    "dpo_prm": 400
+  }
+}

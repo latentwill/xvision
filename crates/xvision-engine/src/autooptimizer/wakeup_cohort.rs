@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
@@ -17,17 +17,27 @@ use serde_json::{Map, Value};
 use sqlx::SqlitePool;
 use xvision_core::market::Ohlcv;
 use xvision_core::trading::Direction;
+use xvision_data::alpaca::MarketBar;
 use xvision_filters::{Bar as FilterBar, IndicatorEngine, IndicatorName, IndicatorRef};
 
+use crate::autooptimizer::onnx_meta::predict_onnx_p_win;
 use crate::eval::bars::load_cached_bars_only;
 use crate::eval::executor::backtest::{
     mechanistic_action, mechanistic_session_open, mechanistic_trend,
 };
+use crate::eval::executor::exit_engine::{
+    compute_atr_period, compute_rolling_vol_pct, ExitEngineState, ExitSignal,
+};
 use crate::eval::executor::sltp::{compute_atr14, PositionRiskState, SltpTrigger};
 use crate::eval::filter_hook::FilterHook;
 use crate::eval::scenario::DEFAULT_WARMUP_BARS;
+use crate::portfolio::{
+    MarketRegime, RegimeClassification, RegimeClassifierConfig, RegimeRouterConfig,
+    RegimeRouterEngine,
+};
 use crate::strategies::{
-    bar_granularity_for_cadence, select_entry_rule, EntryDirection, MechanisticConfig, Strategy,
+    bar_granularity_for_cadence, resolve_execution_decision, select_entry_rule, EntryDirection,
+    ExecutionOrderKind, ExecutionPolicyConfig, MechanisticConfig, OrderUrgency, Strategy,
 };
 
 const FORBIDDEN_FEATURE_PREFIXES: &[&str] = &[
@@ -108,6 +118,10 @@ pub struct WakeupOutcome {
     pub exit_reason: String,
     pub bars_held: usize,
     pub won: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_filled_legs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_exits: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -119,6 +133,10 @@ pub struct WakeupRecord {
     pub signal_name: String,
     pub features: Map<String, Value>,
     pub outcome: WakeupOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_p_win: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -132,6 +150,14 @@ pub struct WakeupExportManifest {
     pub train_count: usize,
     pub val_count: usize,
     pub holdout_count: usize,
+    #[serde(default)]
+    pub boundary_train_count: usize,
+    #[serde(default)]
+    pub boundary_val_count: usize,
+    #[serde(default)]
+    pub boundary_holdout_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_model_used: Option<String>,
     pub exported_at: DateTime<Utc>,
 }
 
@@ -141,6 +167,40 @@ pub struct WakeupExportSummary {
     pub train_count: usize,
     pub val_count: usize,
     pub holdout_count: usize,
+    #[serde(default)]
+    pub boundary_train_count: usize,
+    #[serde(default)]
+    pub boundary_val_count: usize,
+    #[serde(default)]
+    pub boundary_holdout_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_model_used: Option<String>,
+}
+
+/// Configuration for dual-track wakeup exporting:
+/// - 100% of wakeups -> `train/val/holdout.jsonl` (ONNX tabular track)
+/// - High-uncertainty / regime-transition boundary cases -> `boundary_*.jsonl` (LLM STaR/GRPO track)
+#[derive(Debug, Clone)]
+pub struct DualTrackExportOptions {
+    pub onnx_model_path: Option<PathBuf>,
+    pub boundary_low: f64,
+    pub boundary_high: f64,
+    pub maker_bps: f64,
+    pub spread_bps: f64,
+    pub regime_config: RegimeClassifierConfig,
+}
+
+impl Default for DualTrackExportOptions {
+    fn default() -> Self {
+        Self {
+            onnx_model_path: None,
+            boundary_low: 0.40,
+            boundary_high: 0.60,
+            maker_bps: 1.5,
+            spread_bps: 4.0,
+            regime_config: RegimeClassifierConfig::default(),
+        }
+    }
 }
 
 /// Reject any feature key matching a forbidden future/post-entry leakage prefix.
@@ -379,6 +439,99 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+fn ohlcv_to_market_bar(bar: &Ohlcv) -> MarketBar {
+    MarketBar {
+        timestamp: bar.timestamp,
+        open: bar.open,
+        high: bar.high,
+        low: bar.low,
+        close: bar.close,
+        volume: bar.volume,
+        funding_rate_8h: bar.funding_rate_8h,
+        open_interest: bar.open_interest,
+        mark_price: bar.mark_price,
+        mark_index_basis: bar.mark_index_basis,
+        long_short_ratio: bar.long_short_ratio,
+    }
+}
+
+fn regime_id(r: MarketRegime) -> u8 {
+    match r {
+        MarketRegime::Chop => 0,
+        MarketRegime::Trend => 1,
+        MarketRegime::Expansion => 2,
+        MarketRegime::Crash => 3,
+    }
+}
+
+/// Stamp causal 5-component Regime Router telemetry and distance-to-threshold
+/// features onto a wakeup feature map (no future/outcome leakage).
+pub fn stamp_regime_features(
+    features: &mut Map<String, Value>,
+    cfg: &RegimeClassifierConfig,
+    cls: &RegimeClassification,
+    is_transition: bool,
+) {
+    let f = &cls.features;
+    if let Some(adx) = f.adx.filter(|v| v.is_finite()) {
+        features.insert("regime_adx".into(), serde_json::json!(round4(adx)));
+        features.insert(
+            "regime_dist_trend_adx".into(),
+            serde_json::json!(round4(adx - cfg.trend_adx_threshold)),
+        );
+    }
+    if let Some(dp) = f.di_plus.filter(|v| v.is_finite()) {
+        features.insert("regime_di_plus".into(), serde_json::json!(round4(dp)));
+    }
+    if let Some(dm) = f.di_minus.filter(|v| v.is_finite()) {
+        features.insert("regime_di_minus".into(), serde_json::json!(round4(dm)));
+    }
+    if let Some(rv) = f.realized_vol.filter(|v| v.is_finite()) {
+        features.insert("regime_realized_vol".into(), serde_json::json!(round4(rv)));
+    }
+    if let Some(vp) = f.realized_vol_percentile.filter(|v| v.is_finite()) {
+        features.insert(
+            "regime_realized_vol_percentile".into(),
+            serde_json::json!(round4(vp)),
+        );
+        features.insert(
+            "regime_dist_expansion_vol".into(),
+            serde_json::json!(round4(vp - cfg.expansion_vol_percentile)),
+        );
+        features.insert(
+            "regime_dist_crash_vol".into(),
+            serde_json::json!(round4(vp - cfg.crash_vol_percentile)),
+        );
+    }
+    if let Some(slope) = f.htf_slope.filter(|v| v.is_finite()) {
+        features.insert("regime_htf_slope".into(), serde_json::json!(round4(slope)));
+    }
+    if f.drawdown_from_peak_pct.is_finite() {
+        features.insert(
+            "regime_drawdown_from_peak_pct".into(),
+            serde_json::json!(round4(f.drawdown_from_peak_pct)),
+        );
+        features.insert(
+            "regime_dist_crash_dd".into(),
+            serde_json::json!(round4(cfg.crash_drawdown_pct - f.drawdown_from_peak_pct)),
+        );
+    }
+    features.insert(
+        "regime_active".into(),
+        serde_json::json!(cls.active_regime.as_str()),
+    );
+    features.insert(
+        "regime_active_id".into(),
+        serde_json::json!(regime_id(cls.active_regime)),
+    );
+    features.insert(
+        "regime_raw_id".into(),
+        serde_json::json!(regime_id(cls.raw_regime)),
+    );
+    features.insert("regime_dwell_bars".into(), serde_json::json!(cls.dwell_bars));
+    features.insert("regime_is_transition".into(), serde_json::json!(is_transition));
+}
+
 const REF_EQUITY_USD: f64 = 10_000.0;
 
 fn next_open_within_split(
@@ -395,6 +548,207 @@ fn next_open_within_split(
     (fallback_close, trigger_idx)
 }
 
+fn leg_gross_return_pct(is_long: bool, entry_price: f64, exit_price: f64) -> f64 {
+    if entry_price <= 0.0 {
+        return 0.0;
+    }
+    if is_long {
+        (exit_price - entry_price) / entry_price * 100.0
+    } else {
+        (entry_price - exit_price) / entry_price * 100.0
+    }
+}
+
+fn resolve_leg_fill(
+    exec_policy: Option<&ExecutionPolicyConfig>,
+    spread_bps: f64,
+    urgency: OrderUrgency,
+    side_is_buy: bool,
+    ref_price: f64,
+    fill_bar: &Ohlcv,
+    taker_half_fee_bps: f64,
+    maker_bps: f64,
+) -> (f64, f64, bool) {
+    if let Some(ep) = exec_policy.filter(|p| p.enabled) {
+        let dec = resolve_execution_decision(ep, spread_bps, urgency, side_is_buy, ref_price);
+        if let (ExecutionOrderKind::MakerLimit, Some(limit_px)) = (dec.order_kind, dec.limit_price) {
+            let touched = if side_is_buy {
+                fill_bar.low <= limit_px
+            } else {
+                fill_bar.high >= limit_px
+            };
+            if touched || !ep.fallback_to_taker {
+                return (limit_px, maker_bps, true);
+            }
+        }
+    }
+    (ref_price, taker_half_fee_bps, false)
+}
+
+fn simulate_exit_engine_outcome(
+    strategy: &Strategy,
+    direction: &EntryDirection,
+    bars: &[Ohlcv],
+    entry_signal_idx: usize,
+    entry_hist: &[&Ohlcv],
+    cadence_min: i64,
+    split_end: DateTime<Utc>,
+    fee_bps_roundtrip: f64,
+    opts: &DualTrackExportOptions,
+) -> Option<(WakeupOutcome, usize)> {
+    let ep = strategy.exit_policy.as_ref().filter(|p| p.enabled)?;
+    let entry_fill_idx = entry_signal_idx + 1;
+    let entry_bar = bars.get(entry_fill_idx)?;
+    if entry_bar.timestamp >= split_end || entry_bar.open <= 0.0 {
+        return None;
+    }
+    let is_long = matches!(direction, EntryDirection::Long);
+    let exec_policy = strategy.execution_policy.as_ref();
+    let taker_half_fee_bps = fee_bps_roundtrip / 2.0;
+    let entry_urgency = exec_policy
+        .map(|p| p.entry_urgency)
+        .unwrap_or(OrderUrgency::Normal);
+    let (entry_price, entry_fee_bps, entry_maker) = resolve_leg_fill(
+        exec_policy,
+        opts.spread_bps,
+        entry_urgency,
+        is_long,
+        entry_bar.open,
+        entry_bar,
+        taker_half_fee_bps,
+        opts.maker_bps,
+    );
+    let mut maker_filled_legs: u32 = u32::from(entry_maker);
+
+    let atr_period = ep
+        .atr_trailing_stop
+        .as_ref()
+        .map(|a| a.atr_period)
+        .unwrap_or(14);
+    let entry_atr = compute_atr_period(entry_hist, atr_period);
+    let dir = if is_long {
+        Direction::Long
+    } else {
+        Direction::Short
+    };
+    let mut exit_state = ExitEngineState::new(dir, entry_price, entry_atr, ep.clone());
+
+    let mut remaining_weight = 1.0_f64;
+    let mut total_gross_pct = 0.0_f64;
+    let mut total_exit_fee_bps = 0.0_f64;
+    let mut partial_exits: u32 = 0;
+    let mut exit_reason = "window_end".to_string();
+    let mut last_close = entry_bar.close;
+    let mut exit_bar_idx = entry_fill_idx;
+
+    for (j, b) in bars.iter().enumerate().skip(entry_fill_idx) {
+        if b.timestamp >= split_end {
+            break;
+        }
+        last_close = b.close;
+        exit_bar_idx = j;
+
+        if cadence_min < 1440 && (b.timestamp.timestamp() / 60) % cadence_min != 0 {
+            continue;
+        }
+
+        let hist_start = j.saturating_sub(atr_period.max(25) + 2);
+        let hist_slice: Vec<&Ohlcv> = bars[hist_start..=j].iter().collect();
+        let cur_atr = compute_atr_period(&hist_slice, atr_period);
+        let cur_vol = compute_rolling_vol_pct(&hist_slice, 20);
+
+        match exit_state.evaluate_bar(b, cur_atr, cur_vol) {
+            Some(ExitSignal::PartialExit {
+                close_fraction_of_remaining,
+                urgency,
+                trigger_price,
+                ..
+            }) => {
+                let leg_weight = (remaining_weight * close_fraction_of_remaining).clamp(0.0, remaining_weight);
+                let (ref_px, fill_bar_ref) = if let Some(tp) = trigger_price {
+                    (tp, b)
+                } else {
+                    let (px, idx) = next_open_within_split(bars, j, split_end, b.close);
+                    (px, &bars[idx])
+                };
+                let (fill_px, exit_fee_bps, is_maker) = resolve_leg_fill(
+                    exec_policy,
+                    opts.spread_bps,
+                    urgency,
+                    !is_long,
+                    ref_px,
+                    fill_bar_ref,
+                    taker_half_fee_bps,
+                    opts.maker_bps,
+                );
+                if is_maker {
+                    maker_filled_legs += 1;
+                }
+                total_gross_pct += leg_weight * leg_gross_return_pct(is_long, entry_price, fill_px);
+                total_exit_fee_bps += leg_weight * exit_fee_bps;
+                remaining_weight = (remaining_weight - leg_weight).max(0.0);
+                partial_exits += 1;
+                if remaining_weight <= 1e-6 {
+                    exit_reason = "take_profit".to_string();
+                    break;
+                }
+            }
+            Some(ExitSignal::FullExit {
+                reason,
+                urgency,
+                trigger_price,
+            }) => {
+                let (ref_px, fill_bar_ref, fill_idx) = if let Some(tp) = trigger_price {
+                    (tp, b, j)
+                } else {
+                    let (px, idx) = next_open_within_split(bars, j, split_end, b.close);
+                    (px, &bars[idx], idx)
+                };
+                let (fill_px, exit_fee_bps, is_maker) = resolve_leg_fill(
+                    exec_policy,
+                    opts.spread_bps,
+                    urgency,
+                    !is_long,
+                    ref_px,
+                    fill_bar_ref,
+                    taker_half_fee_bps,
+                    opts.maker_bps,
+                );
+                if is_maker {
+                    maker_filled_legs += 1;
+                }
+                total_gross_pct += remaining_weight * leg_gross_return_pct(is_long, entry_price, fill_px);
+                total_exit_fee_bps += remaining_weight * exit_fee_bps;
+                remaining_weight = 0.0;
+                exit_reason = reason.to_string();
+                exit_bar_idx = fill_idx;
+                break;
+            }
+            None => {}
+        }
+    }
+
+    if remaining_weight > 1e-6 {
+        total_gross_pct += remaining_weight * leg_gross_return_pct(is_long, entry_price, last_close);
+        total_exit_fee_bps += remaining_weight * taker_half_fee_bps;
+    }
+
+    let bars_held = (exit_state.bars_held as usize).max(1);
+    let net_return_pct = total_gross_pct - ((entry_fee_bps + total_exit_fee_bps) / 100.0);
+    Some((
+        WakeupOutcome {
+            net_return_pct: round4(net_return_pct),
+            gross_return_pct: round4(total_gross_pct),
+            exit_reason,
+            bars_held,
+            won: net_return_pct > 0.0,
+            maker_filled_legs: Some(maker_filled_legs),
+            partial_exits: Some(partial_exits),
+        },
+        exit_bar_idx,
+    ))
+}
+
 fn simulate_mechanical_outcome(
     strategy: &Strategy,
     cfg: &MechanisticConfig,
@@ -405,7 +759,22 @@ fn simulate_mechanical_outcome(
     cadence_min: i64,
     split_end: DateTime<Utc>,
     fee_bps_roundtrip: f64,
+    opts: &DualTrackExportOptions,
 ) -> Option<(WakeupOutcome, usize)> {
+    if strategy.exit_policy.as_ref().is_some_and(|p| p.enabled) {
+        return simulate_exit_engine_outcome(
+            strategy,
+            direction,
+            bars,
+            entry_signal_idx,
+            entry_hist,
+            cadence_min,
+            split_end,
+            fee_bps_roundtrip,
+            opts,
+        );
+    }
+
     let entry_fill_idx = entry_signal_idx + 1;
     let entry_bar = bars.get(entry_fill_idx)?;
     if entry_bar.timestamp >= split_end || entry_bar.open <= 0.0 {
@@ -510,13 +879,89 @@ fn simulate_mechanical_outcome(
             exit_reason,
             bars_held,
             won: net_return_pct > 0.0,
+            maker_filled_legs: None,
+            partial_exits: None,
         },
         exit_bar_idx,
     ))
 }
 
-/// Export leak-free `train.jsonl`, `val.jsonl`, `holdout.jsonl`, and `manifest.json`
-/// directly from an ordered slice of historical OHLCV bars.
+fn classify_boundary_case(
+    rec: &WakeupRecord,
+    cls: &RegimeClassification,
+    is_transition: bool,
+    cfg: &RegimeClassifierConfig,
+    opts: &DualTrackExportOptions,
+) -> (Option<f64>, Option<String>) {
+    if let Some(model_path) = opts.onnx_model_path.as_deref() {
+        let feat_val = Value::Object(rec.features.clone());
+        match predict_onnx_p_win(model_path, None, &rec.direction, &feat_val) {
+            Ok(p_win) => {
+                let p_rounded = round4(p_win);
+                let in_band = p_win >= opts.boundary_low && p_win <= opts.boundary_high;
+                if in_band && is_transition {
+                    return (
+                        Some(p_rounded),
+                        Some(format!("onnx_uncertainty+regime_transition(p={p_rounded:.3})")),
+                    );
+                }
+                if in_band {
+                    return (
+                        Some(p_rounded),
+                        Some(format!("onnx_uncertainty(p={p_rounded:.3})")),
+                    );
+                }
+                if is_transition {
+                    return (
+                        Some(p_rounded),
+                        Some(format!("regime_transition(active={})", cls.active_regime.as_str())),
+                    );
+                }
+                return (Some(p_rounded), None);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    model = %model_path.display(),
+                    "ONNX boundary scoring failed (falling back to regime boundary heuristic): {err}"
+                );
+            }
+        }
+    }
+
+    if is_transition {
+        return (
+            None,
+            Some(format!("regime_transition(active={})", cls.active_regime.as_str())),
+        );
+    }
+    let f = &cls.features;
+    if let Some(adx) = f.adx {
+        if (adx - cfg.trend_adx_threshold).abs() <= 4.0 {
+            return (
+                None,
+                Some(format!("regime_boundary_adx(adx={adx:.2})")),
+            );
+        }
+    }
+    if let Some(vp) = f.realized_vol_percentile {
+        if (vp - cfg.expansion_vol_percentile).abs() <= 8.0 {
+            return (
+                None,
+                Some(format!("regime_boundary_vol(vp={vp:.1})")),
+            );
+        }
+    }
+    if (cfg.crash_drawdown_pct - f.drawdown_from_peak_pct).abs() <= 3.0 {
+        return (
+            None,
+            Some(format!("regime_boundary_dd(dd={:.2})", f.drawdown_from_peak_pct)),
+        );
+    }
+    (None, None)
+}
+
+/// Export leak-free `train.jsonl`, `val.jsonl`, `holdout.jsonl`, `boundary_*.jsonl`,
+/// and `manifest.json` directly from an ordered slice of historical OHLCV bars.
 pub fn export_wakeup_cohort_from_bars(
     strategy: &Strategy,
     asset: &str,
@@ -524,6 +969,30 @@ pub fn export_wakeup_cohort_from_bars(
     split: &WakeupSplitWindows,
     fee_bps_roundtrip: f64,
     out_dir: &Path,
+) -> anyhow::Result<WakeupExportSummary> {
+    export_wakeup_cohort_dual_track_from_bars(
+        strategy,
+        asset,
+        bars,
+        split,
+        fee_bps_roundtrip,
+        out_dir,
+        &DualTrackExportOptions::default(),
+    )
+}
+
+/// Dual-track wakeup exporter:
+/// - 100% of wakeups -> `train.jsonl`, `val.jsonl`, `holdout.jsonl` (ONNX tabular track)
+/// - Boundary / regime-transition cases -> `boundary_train.jsonl`, `boundary_val.jsonl`,
+///   `boundary_holdout.jsonl` (LLM STaR/GRPO track).
+pub fn export_wakeup_cohort_dual_track_from_bars(
+    strategy: &Strategy,
+    asset: &str,
+    bars: &[Ohlcv],
+    split: &WakeupSplitWindows,
+    fee_bps_roundtrip: f64,
+    out_dir: &Path,
+    opts: &DualTrackExportOptions,
 ) -> anyhow::Result<WakeupExportSummary> {
     split.validate()?;
     let cfg = strategy.mechanistic_config.as_ref().ok_or_else(|| {
@@ -545,10 +1014,23 @@ pub fn export_wakeup_cohort_from_bars(
     let mut train = Vec::new();
     let mut val = Vec::new();
     let mut holdout = Vec::new();
+    let mut boundary_train = Vec::new();
+    let mut boundary_val = Vec::new();
+    let mut boundary_holdout = Vec::new();
     let mut active_exit_until: Option<usize> = None;
+
+    let mut regime_router_cfg = RegimeRouterConfig::default();
+    regime_router_cfg.classifier = opts.regime_config.clone();
+    let mut regime_engine = RegimeRouterEngine::new(regime_router_cfg);
+    let mut prev_active_regime: Option<MarketRegime> = None;
 
     for i in 0..bars.len() {
         let bar = &bars[i];
+        let regime_cls = regime_engine.step(&ohlcv_to_market_bar(bar));
+        let is_transition = prev_active_regime.is_some_and(|prev| prev != regime_cls.active_regime)
+            || regime_cls.raw_regime != regime_cls.active_regime;
+        prev_active_regime = Some(regime_cls.active_regime);
+
         let in_position = active_exit_until.is_some_and(|exit_idx| i <= exit_idx);
         let mut filter_active = true;
         let mut filter_ctx: Option<Value> = None;
@@ -599,18 +1081,20 @@ pub fn export_wakeup_cohort_from_bars(
             cadence_min,
             split_end,
             fee_bps_roundtrip,
+            opts,
         ) else {
             continue;
         };
 
         let features_val = build_causal_features(bar, &hist_refs, filter_ctx.as_ref());
-        let features = features_val
+        let mut features = features_val
             .as_object()
             .cloned()
             .unwrap_or_default();
+        stamp_regime_features(&mut features, &opts.regime_config, &regime_cls, is_transition);
         validate_causal_features(&features)?;
 
-        let rec = WakeupRecord {
+        let mut rec = WakeupRecord {
             strategy_id: strategy.manifest.id.clone(),
             asset: asset.to_string(),
             timestamp: bar.timestamp,
@@ -621,12 +1105,34 @@ pub fn export_wakeup_cohort_from_bars(
             signal_name: rule.signal_name.clone(),
             features,
             outcome,
+            onnx_p_win: None,
+            boundary_reason: None,
         };
+        let (onnx_p_win, boundary_reason) =
+            classify_boundary_case(&rec, &regime_cls, is_transition, &opts.regime_config, opts);
+        rec.onnx_p_win = onnx_p_win;
+        rec.boundary_reason = boundary_reason.clone();
+
         active_exit_until = Some(exit_bar_idx);
         match bucket {
-            SplitBucket::Train => train.push(rec),
-            SplitBucket::Val => val.push(rec),
-            SplitBucket::Holdout => holdout.push(rec),
+            SplitBucket::Train => {
+                if boundary_reason.is_some() {
+                    boundary_train.push(rec.clone());
+                }
+                train.push(rec);
+            }
+            SplitBucket::Val => {
+                if boundary_reason.is_some() {
+                    boundary_val.push(rec.clone());
+                }
+                val.push(rec);
+            }
+            SplitBucket::Holdout => {
+                if boundary_reason.is_some() {
+                    boundary_holdout.push(rec.clone());
+                }
+                holdout.push(rec);
+            }
         }
     }
 
@@ -635,9 +1141,16 @@ pub fn export_wakeup_cohort_from_bars(
     write_jsonl(&out_dir.join("train.jsonl"), &train)?;
     write_jsonl(&out_dir.join("val.jsonl"), &val)?;
     write_jsonl(&out_dir.join("holdout.jsonl"), &holdout)?;
+    write_jsonl(&out_dir.join("boundary_train.jsonl"), &boundary_train)?;
+    write_jsonl(&out_dir.join("boundary_val.jsonl"), &boundary_val)?;
+    write_jsonl(&out_dir.join("boundary_holdout.jsonl"), &boundary_holdout)?;
 
+    let onnx_model_used = opts
+        .onnx_model_path
+        .as_ref()
+        .map(|p| p.display().to_string());
     let manifest = WakeupExportManifest {
-        schema_version: 1,
+        schema_version: 2,
         strategy_id: strategy.manifest.id.clone(),
         asset: asset.to_string(),
         cadence_minutes: strategy.manifest.decision_cadence_minutes,
@@ -646,6 +1159,10 @@ pub fn export_wakeup_cohort_from_bars(
         train_count: train.len(),
         val_count: val.len(),
         holdout_count: holdout.len(),
+        boundary_train_count: boundary_train.len(),
+        boundary_val_count: boundary_val.len(),
+        boundary_holdout_count: boundary_holdout.len(),
+        onnx_model_used: onnx_model_used.clone(),
         exported_at: Utc::now(),
     };
     fs::write(
@@ -658,6 +1175,10 @@ pub fn export_wakeup_cohort_from_bars(
         train_count: train.len(),
         val_count: val.len(),
         holdout_count: holdout.len(),
+        boundary_train_count: boundary_train.len(),
+        boundary_val_count: boundary_val.len(),
+        boundary_holdout_count: boundary_holdout.len(),
+        onnx_model_used,
     })
 }
 
@@ -679,6 +1200,26 @@ pub async fn export_wakeup_cohort_from_db(
     split: &WakeupSplitWindows,
     fee_bps_roundtrip: f64,
     out_dir: &Path,
+) -> anyhow::Result<WakeupExportSummary> {
+    export_wakeup_cohort_dual_track_from_db(
+        pool,
+        strategy,
+        split,
+        fee_bps_roundtrip,
+        out_dir,
+        &DualTrackExportOptions::default(),
+    )
+    .await
+}
+
+/// Dual-track SQLite `bars_cache` wakeup cohort exporter.
+pub async fn export_wakeup_cohort_dual_track_from_db(
+    pool: &SqlitePool,
+    strategy: &Strategy,
+    split: &WakeupSplitWindows,
+    fee_bps_roundtrip: f64,
+    out_dir: &Path,
+    opts: &DualTrackExportOptions,
 ) -> anyhow::Result<WakeupExportSummary> {
     split.validate()?;
     let asset = strategy
@@ -720,7 +1261,15 @@ pub async fn export_wakeup_cohort_from_db(
             long_short_ratio: b.long_short_ratio,
         })
         .collect();
-    export_wakeup_cohort_from_bars(strategy, &asset, &ohlcv, split, fee_bps_roundtrip, out_dir)
+    export_wakeup_cohort_dual_track_from_bars(
+        strategy,
+        &asset,
+        &ohlcv,
+        split,
+        fee_bps_roundtrip,
+        out_dir,
+        opts,
+    )
 }
 
 #[cfg(test)]
@@ -1008,5 +1557,87 @@ mod tests {
         assert!(summary.train_count > 0);
         // Also verify min_warmup_bars().max(DEFAULT_WARMUP_BARS) == 200
         assert_eq!(strategy.min_warmup_bars().max(DEFAULT_WARMUP_BARS), 200);
+    }
+
+    #[test]
+    fn dual_track_exit_engine_partial_tp_and_maker_bps() {
+        use crate::strategies::exit_policy::{ExitPolicyConfig, PartialTpLeg};
+        use crate::strategies::execution_policy::{ExecutionPolicyConfig, ExecutionPolicyMode};
+
+        let mut strategy = sample_mech_strategy();
+        strategy.exit_policy = Some(ExitPolicyConfig {
+            enabled: true,
+            atr_trailing_stop: None,
+            vol_adjusted_time_exit: None,
+            partial_tp_legs: vec![
+                PartialTpLeg {
+                    label: "TP1".into(),
+                    target_pct: Some(5.0),
+                    target_atr_mult: None,
+                    close_fraction: 0.5,
+                    move_sl_to_breakeven: true,
+                },
+                PartialTpLeg {
+                    label: "TP2".into(),
+                    target_pct: Some(10.0),
+                    target_atr_mult: None,
+                    close_fraction: 0.5,
+                    move_sl_to_breakeven: false,
+                },
+            ],
+            hard_stop_loss_pct: Some(4.0),
+            hard_stop_loss_atr_mult: None,
+            opportunity_cost_min_progress_pct: None,
+            opportunity_cost_check_bars: None,
+        });
+        strategy.execution_policy = Some(ExecutionPolicyConfig {
+            enabled: true,
+            mode: ExecutionPolicyMode::MakerOnly,
+            maker_price_offset_bps: 0.0,
+            fallback_to_taker: false,
+            ..Default::default()
+        });
+
+        let t0 = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let bars = vec![
+            Ohlcv::new(t0, 100.0, 100.0, 100.0, 100.0, 1000.0),
+            Ohlcv::new(t0 + Duration::hours(1), 100.0, 105.5, 99.5, 104.0, 1000.0), // entry + TP1 @ 105
+            Ohlcv::new(t0 + Duration::hours(2), 104.0, 110.5, 103.5, 110.0, 1000.0), // TP2 @ 110
+        ];
+        let split = WakeupSplitWindows {
+            train_start: t0,
+            train_end: t0 + Duration::hours(3),
+            val_start: t0 + Duration::hours(3),
+            val_end: t0 + Duration::hours(4),
+            holdout_start: t0 + Duration::hours(4),
+            holdout_end: t0 + Duration::hours(5),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = DualTrackExportOptions {
+            maker_bps: 1.0,
+            ..Default::default()
+        };
+        let summary = export_wakeup_cohort_dual_track_from_bars(
+            &strategy,
+            "BTC/USD",
+            &bars,
+            &split,
+            35.0,
+            tmp.path(),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(summary.train_count, 1);
+        let line = fs::read_to_string(tmp.path().join("train.jsonl")).unwrap();
+        let rec: WakeupRecord = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        assert_eq!(rec.outcome.partial_exits, Some(1));
+        assert_eq!(rec.outcome.maker_filled_legs, Some(3)); // entry + TP1 + TP2
+        // 50% @ +5% + 50% @ +10% = +7.5% gross; maker fee = (1.0 + 1.0)/100 = 0.02% -> 7.48% net
+        assert!((rec.outcome.gross_return_pct - 7.5).abs() < 1e-3);
+        assert!((rec.outcome.net_return_pct - 7.48).abs() < 1e-3);
+        assert!(rec.features.contains_key("regime_active"));
+        assert!(rec.features.contains_key("regime_drawdown_from_peak_pct"));
+        assert!(validate_causal_features(&rec.features).is_ok());
+        assert!(tmp.path().join("boundary_train.jsonl").exists());
     }
 }
