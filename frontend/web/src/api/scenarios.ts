@@ -171,3 +171,41 @@ export function deleteScenario(id: string): Promise<void> {
       throw err;
     });
 }
+
+export type ClassifyRegimeResult = {
+  classified: boolean;
+  skipped_reason?: string | null;
+  scenario: Scenario;
+};
+
+export type SetRegimeRequest = {
+  regime_label?: string | null;
+  volatility_label?: string | null;
+  trend_direction?: string | null;
+};
+
+export function classifyScenarioRegime(
+  id: string,
+  force = false,
+): Promise<ClassifyRegimeResult> {
+  return apiFetch<ClassifyRegimeResult>(
+    `/api/scenarios/${encodeURIComponent(id)}/classify-regime`,
+    {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    },
+  );
+}
+
+export function setScenarioRegime(
+  id: string,
+  body: SetRegimeRequest,
+): Promise<Scenario> {
+  return apiFetch<Scenario>(
+    `/api/scenarios/${encodeURIComponent(id)}/regime`,
+    {
+      method: "PUT",
+      body: JSON.stringify(body),
+    },
+  );
+}

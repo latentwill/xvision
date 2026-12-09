@@ -478,8 +478,29 @@ export function DecisionsTable({
                     <td className={`px-4 py-2 text-text-2 ${expandedIdx === d.i ? "whitespace-normal break-words" : "truncate max-w-[1px]"}`}>
                       {isFiltered ? (
                         <span className="text-text-4">—</span>
-                      ) : d.exit_reason || d.just ? (
-                        <span className="inline-flex items-center gap-2 max-w-full align-middle">
+                      ) : d.exit_reason || d.just || d.telemetry ? (
+                        <span className="inline-flex items-center gap-1.5 max-w-full align-middle flex-wrap">
+                          {d.telemetry?.aggressor_side ? (
+                            <span
+                              className={`px-1 py-0.5 text-[9.5px] uppercase rounded-sm border ${
+                                d.telemetry.aggressor_side === "maker"
+                                  ? "text-gold border-gold/30 bg-gold/10"
+                                  : "text-info border-info/30 bg-info/10"
+                              }`}
+                            >
+                              {d.telemetry.aggressor_side}
+                            </span>
+                          ) : null}
+                          {d.telemetry?.onnx_p_win != null ? (
+                            <span className="px-1 py-0.5 text-[9.5px] rounded-sm border border-[#a78bfa]/35 bg-[#a78bfa]/10 text-[#a78bfa] tabular-nums">
+                              P {(d.telemetry.onnx_p_win * 100).toFixed(0)}%
+                            </span>
+                          ) : null}
+                          {d.telemetry?.regime_label ? (
+                            <span className="px-1 py-0.5 text-[9.5px] rounded-sm border border-border bg-surface-elev text-text-3">
+                              {d.telemetry.regime_label}
+                            </span>
+                          ) : null}
                           {d.exit_reason ? <ExitReasonTag reason={d.exit_reason} /> : null}
                           {d.just ? <span className="truncate">{d.just}</span> : null}
                         </span>

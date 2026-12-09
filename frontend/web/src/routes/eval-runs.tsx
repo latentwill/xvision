@@ -46,6 +46,7 @@ import {
   listProviders,
   settingsKeys,
 } from "@/api/settings";
+import { featureKeys, getFeatureFlags } from "@/api/features";
 import {
   getStrategy,
   listStrategies,
@@ -790,11 +791,18 @@ function StartEvalPanel({
     queryKey: settingsKeys.brokers(),
     queryFn: getBrokers,
   });
+  const featuresQ = useQuery({
+    queryKey: featureKeys.all,
+    queryFn: getFeatureFlags,
+    retry: false,
+    staleTime: 60_000,
+  });
 
   const [agentId, setAgentId] = useState<string>(initialAgentId);
   const [scenarioId, setScenarioId] = useState<string>(initialScenarioId);
   const [mode, setMode] = useState<RunMode>(initialMode);
   const [liveAsset, setLiveAsset] = useState("BTC/USD");
+  const [liveVenue, setLiveVenue] = useState<"alpaca_paper" | "aster_paper">("alpaca_paper");
   const [liveCapital, setLiveCapital] = useState("10000");
   const [liveBarLimit, setLiveBarLimit] = useState("");
   const [liveDecisionLimit, setLiveDecisionLimit] = useState("");
@@ -802,7 +810,6 @@ function StartEvalPanel({
   const [liveTradeLimit, setLiveTradeLimit] = useState("");
   const [liveGranularity, setLiveGranularity] = useState("1m");
   const [liveWarmupBars, setLiveWarmupBars] = useState("200");
-  const brokerCredsRef = FORWARD_TEST_BROKER;
   const [autoFireReview, setAutoFireReview] = useState<boolean>(false);
   const [reviewProvider, setReviewProvider] = useState<string>("");
   const [reviewModel, setReviewModel] = useState<string>("");
@@ -837,7 +844,12 @@ function StartEvalPanel({
   const selectedStrategyAssets =
     selectedStrategy?.asset_universe?.filter((asset) => asset.trim().length > 0) ?? [];
   const selectedStrategyFirstAsset = selectedStrategyAssets[0];
-  const effectiveLiveAsset = selectedStrategyFirstAsset ?? liveAsset;
+  const effectiveLiveAsset =
+    selectedStrategyAssets.includes(liveAsset)
+      ? liveAsset
+      : (selectedStrategyFirstAsset ?? liveAsset);
+  const brokerCredsRef =
+    liveVenue === "aster_paper" ? "aster_paper" : FORWARD_TEST_BROKER;
   const reviewProviderRows = (providers.data?.providers ?? []).filter(
     (row) => row.enabled_models.length > 0 && isProviderConfigured(row),
   );
@@ -897,9 +909,15 @@ function StartEvalPanel({
         setPreflightError("Enter a non-negative forward-test warmup bar count.");
         return;
       }
-      if (brokers.data?.alpaca.configured !== true) {
+      if (liveVenue === "alpaca_paper" && brokers.data?.alpaca.configured !== true) {
         setPreflightError(
           "Configure Alpaca paper credentials in Settings -> Brokers before starting a Forward test.",
+        );
+        return;
+      }
+      if (liveVenue === "aster_paper" && brokers.data?.aster?.configured !== true) {
+        setPreflightError(
+          "Configure Aster credentials in Settings -> Brokers before starting an Aster Forward test.",
         );
         return;
       }
@@ -986,6 +1004,44 @@ function StartEvalPanel({
               on its detail page so you can watch progress.
             </p>
           </div>
+
+          {(featuresQ.data || selectedStrategy) ? (
+            <div
+              data-testid="eval-runtime-banner"
+              className="rounded border border-border-soft bg-surface-elev/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-text-3 uppercase tracking-wider">0.40 Runtime:</span>
+                {selectedStrategy ? (
+                  <Pill tone={selectedStrategy.decision_mode === "mechanistic" ? "gold" : "info"}>
+                    {selectedStrategy.decision_mode ?? "agentic"}
+                  </Pill>
+                ) : null}
+                {selectedStrategyDetailQ.data?.mechanistic_config?.veto_backend?.enabled ? (
+                  <Pill tone="gold">
+                    {selectedStrategyDetailQ.data.mechanistic_config.veto_backend.kind === "onnx_meta_model"
+                      ? "ONNX veto"
+                      : "LLM veto"}
+                  </Pill>
+                ) : null}
+                {featuresQ.data?.flags.decoupled_exit_engine ? (
+                  <Pill tone="info">Exit Engine ON</Pill>
+                ) : null}
+                {featuresQ.data?.flags.execution_policy ? (
+                  <Pill tone="info">Maker/Taker Policy ON</Pill>
+                ) : null}
+                {featuresQ.data?.flags.regime_router ? (
+                  <Pill tone="default">Regime Router ON</Pill>
+                ) : null}
+              </div>
+              <Link
+                to="/settings/features"
+                className="text-text-3 hover:text-text underline underline-offset-2"
+              >
+                Flags
+              </Link>
+            </div>
+          ) : null}
 
           <div>
             <div className="block text-[12px] text-text-2 mb-1">Strategy</div>
@@ -1085,19 +1141,54 @@ function StartEvalPanel({
               <legend className="col-span-2 block text-[12px] text-text-2 mb-1 px-0">
                 Forward test
               </legend>
-              <div className="col-span-2 rounded-md border border-border bg-surface-elev px-3 py-2">
-                <p className="m-0 text-[12px] font-medium text-text-1">Alpaca paper</p>
-                <p className="m-0 mt-1 text-[11px] leading-snug text-text-3">
-                  Paper trading only for this launcher.
-                </p>
+              <div className="col-span-2 rounded-md border border-border bg-surface-elev px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="m-0 text-[12px] font-medium text-text-1">
+                    {liveVenue === "aster_paper" ? "Aster Perps paper" : "Alpaca paper"}
+                  </p>
+                  <p className="m-0 mt-0.5 text-[11px] leading-snug text-text-3">
+                    Paper trading only for this launcher.
+                  </p>
+                </div>
+                <select
+                  aria-label="Forward-test paper venue"
+                  value={liveVenue}
+                  onChange={(e) =>
+                    setLiveVenue(e.target.value as "alpaca_paper" | "aster_paper")
+                  }
+                  className="rounded border border-border bg-bg px-2.5 py-1 text-[11.5px] font-mono text-text"
+                >
+                  <option value="alpaca_paper">Alpaca Paper</option>
+                  <option value="aster_paper">Aster Perps Paper</option>
+                </select>
               </div>
-              <LabeledInput
-                label="Asset"
-                help="From strategy assets"
-                ariaLabel="Forward-test asset"
-                value={effectiveLiveAsset}
-                readOnly
-              />
+              {selectedStrategyAssets.length > 1 ? (
+                <div className="min-w-0">
+                  <span className="mb-1 block text-[11px] text-text-3">
+                    Asset ({selectedStrategyAssets.length} in strategy)
+                  </span>
+                  <select
+                    aria-label="Forward-test asset"
+                    value={effectiveLiveAsset}
+                    onChange={(e) => setLiveAsset(e.target.value)}
+                    className="w-full px-2.5 py-1.5 bg-surface-elev border border-border rounded text-text text-[13px] font-mono"
+                  >
+                    {selectedStrategyAssets.map((a) => (
+                      <option key={a} value={a}>
+                        {a}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <LabeledInput
+                  label="Asset"
+                  help="From strategy assets"
+                  ariaLabel="Forward-test asset"
+                  value={effectiveLiveAsset}
+                  readOnly
+                />
+              )}
               <LabeledInput
                 label="Capital"
                 ariaLabel="Forward-test capital"

@@ -81,4 +81,8 @@ evaluated: boolean,
  * `completed_at` (RFC3339) of the most recent completed eval run
  * referencing this strategy. Absent when `evaluated` is false.
  */
-last_eval_completed_at?: string, };
+last_eval_completed_at?: string,
+decision_mode?: "agentic" | "mechanistic" | null,
+has_exit_policy?: boolean,
+has_execution_policy?: boolean,
+veto_backend_kind?: string | null, };

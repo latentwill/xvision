@@ -6,10 +6,12 @@ import { ApiError } from "@/api/client";
 import {
   getDecisionModels,
   settingsKeys,
+  testOnnxModel,
   testVertexDecisionModel,
   updateDecisionModels,
   type DecisionModelBackendKind,
   type DecisionModelsSnapshot,
+  type TestOnnxResult,
   type TestVertexDecisionModelReport,
   type VertexAiDecisionConfig,
 } from "@/api/settings";
@@ -96,6 +98,25 @@ export function SettingsDecisionModelsRoute() {
         model: vertex.model,
       }),
     onSuccess: (report) => setTestReport(report),
+  });
+
+  const [onnxTestResults, setOnnxTestResults] = useState<
+    Record<string, TestOnnxResult>
+  >({});
+  const [testingOnnxPath, setTestingOnnxPath] = useState<string | null>(null);
+
+  const testOnnxMutation = useMutation({
+    mutationFn: async (path: string) => {
+      setTestingOnnxPath(path);
+      return testOnnxModel({ path, threshold });
+    },
+    onSuccess: (res) => {
+      setOnnxTestResults((prev) => ({ ...prev, [res.path]: res }));
+      setTestingOnnxPath(null);
+    },
+    onError: () => {
+      setTestingOnnxPath(null);
+    },
   });
 
   if (q.isLoading) {
@@ -459,7 +480,7 @@ export function SettingsDecisionModelsRoute() {
                     {m.path}
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <Pill tone="default">{m.embargo_hours}h embargo</Pill>
                   {m.oof_auc != null ? (
                     <Pill tone={m.oof_auc >= 0.55 ? "gold" : "warn"}>
@@ -471,6 +492,26 @@ export function SettingsDecisionModelsRoute() {
                       thr {m.recommended_threshold.toFixed(2)}
                     </Pill>
                   ) : null}
+                  {onnxTestResults[m.path] ? (
+                    onnxTestResults[m.path].ok ? (
+                      <Pill tone="gold">
+                        P(win) {(onnxTestResults[m.path].p_win ?? 0).toFixed(3)} ·{" "}
+                        {onnxTestResults[m.path].latency_us ?? 0} µs
+                      </Pill>
+                    ) : (
+                      <Pill tone="danger">
+                        {onnxTestResults[m.path].error ?? "test failed"}
+                      </Pill>
+                    )
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => testOnnxMutation.mutate(m.path)}
+                    disabled={testingOnnxPath === m.path}
+                    className="rounded border border-border px-2.5 py-1 text-[11px] font-medium text-text-2 hover:text-text hover:border-text-3 disabled:opacity-40 transition-colors"
+                  >
+                    {testingOnnxPath === m.path ? "Testing…" : "Test model"}
+                  </button>
                 </div>
               </div>
             ))}

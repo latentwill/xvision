@@ -1019,3 +1019,106 @@ export function formatEventLabel(event: CycleProgressEvent): string {
       return eventType ? eventType.replace(/_/g, " ") : "Optimizer event";
   }
 }
+
+// ─── v0.40 MAP-Elites & 3-Lens Tournament Contrasts ─────────────────────────
+
+export type MapElitesCellDto = {
+  trade_frequency: "low" | "medium" | "high" | string;
+  regime_profile:
+    | "all_weather"
+    | "trend_capture"
+    | "defensive"
+    | "opportunistic"
+    | string;
+  bundle_hash: string | null;
+  root_bundle_hash: string | null;
+  fitness: number | null;
+  trimmed_mean_net_return_pct: number | null;
+  sortino: number | null;
+  calmar: number | null;
+  profitable_fraction: number | null;
+  mean_trades_per_window: number | null;
+  window_count: number;
+  updated_at: string | null;
+};
+
+export type MapElitesArchiveResponse = {
+  total_cells: number;
+  occupied_cells: number;
+  trade_frequencies: string[];
+  regime_profiles: string[];
+  cells: MapElitesCellDto[];
+};
+
+export type ContrastCandidate = {
+  index: number;
+  kind: string;
+  bundle_hash: string;
+  borda_score: number;
+  diff_json: unknown;
+};
+
+export type LensVoteRecord = {
+  persona: string;
+  ranking: number[];
+  top_candidate: number;
+};
+
+export type TournamentContrastSnapshot = {
+  cycle_id: string;
+  parent_hash: string;
+  winner_hash: string;
+  winner_index: number;
+  candidates: ContrastCandidate[];
+  lens_votes: LensVoteRecord[];
+  map_elites_cell?: string | null;
+  gate_verdict: string;
+  gate_reason?: string | null;
+  delta_day?: number | null;
+  delta_holdout?: number | null;
+  judge_mismatch: boolean;
+  created_at: string;
+};
+
+export function getMapElitesArchive(
+  rootBundleHash?: string,
+): Promise<MapElitesArchiveResponse> {
+  const qs = rootBundleHash
+    ? `?root_bundle_hash=${encodeURIComponent(rootBundleHash)}`
+    : "";
+  return apiFetch<MapElitesArchiveResponse>(
+    `/api/autooptimizer/map-elites${qs}`,
+  );
+}
+
+export function listTournamentContrasts(params?: {
+  cycle_id?: string;
+  limit?: number;
+}): Promise<TournamentContrastSnapshot[]> {
+  const qs = new URLSearchParams();
+  if (params?.cycle_id) qs.set("cycle_id", params.cycle_id);
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return apiFetch<TournamentContrastSnapshot[]>(
+    `/api/autooptimizer/tournaments${suffix}`,
+  );
+}
+
+export function useMapElitesArchive(rootBundleHash?: string) {
+  return useQuery({
+    queryKey: ["autooptimizer", "map-elites", rootBundleHash ?? ""],
+    queryFn: () => getMapElitesArchive(rootBundleHash),
+    staleTime: 10_000,
+  });
+}
+
+export function useTournamentContrasts(params?: {
+  cycle_id?: string;
+  limit?: number;
+}) {
+  return useQuery({
+    queryKey: ["autooptimizer", "tournaments", params?.cycle_id ?? "", params?.limit ?? 50],
+    queryFn: () => listTournamentContrasts(params),
+    staleTime: 10_000,
+  });
+}

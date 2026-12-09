@@ -56,6 +56,8 @@ export type TimelineDecision = {
   /** true when the decision was accepted on a stale bar (bar age >
    *  stale-data-max-age-ms). Live/forward-test only. */
   delayed?: boolean;
+  /** v0.40 fill provenance / ONNX / exit / regime telemetry */
+  telemetry?: DecisionRowDto["telemetry"];
 };
 
 const SYNTHETIC_MARKERS = [
@@ -289,6 +291,7 @@ export function toTimelineDecisions(rows: DecisionRowDto[]): TimelineDecision[] 
       asset: row.asset,
       exit_reason,
       delayed: row.delayed,
+      telemetry: row.telemetry,
     };
   });
 }

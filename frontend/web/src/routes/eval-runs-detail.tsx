@@ -8,9 +8,13 @@ import {
   deleteRun,
   downloadEvalRunExport,
   evalKeys,
+  flattenRun,
   getRun,
   getRunReceipt,
   listRuns,
+  pauseRun,
+  reconcileRun,
+  resumeRun,
   retryRun,
   type EvalRunReceipt,
 } from "@/api/eval";
@@ -49,6 +53,7 @@ import {
 } from "@/components/eval-detail/decision-view";
 import { FilterSummaryPanel } from "@/features/eval-runs/FilterSummaryPanel";
 import { FilterEventTimeline } from "@/features/eval-runs/FilterEventTimeline";
+import { EvalTelemetryDeck } from "@/features/eval-runs/EvalTelemetryDeck";
 import {
   MobileEvalRunDetail,
   MobileEvalRunDetailError,
@@ -419,6 +424,11 @@ export function EvalRunDetailRoute() {
               deleting={remove.variables === detail.summary.id && remove.isPending}
             />
 
+            <EvalTelemetryDeck
+              summary={detail.summary}
+              decisions={detail.decisions}
+            />
+
             {/* Multi-asset: per-asset decision rollup above the decisions list. */}
             <AssetRollupPanel decisions={detail.decisions} />
 
@@ -629,6 +639,24 @@ function SummaryCard({
   const retryTooltip = isRerun
     ? "Rerun: produces a fresh trace against the same agent/scenario inputs. Useful for re-testing a fix or verifying result stability."
     : "Retry: re-enqueue with the same inputs.";
+  const qc = useQueryClient();
+  const pauseMut = useMutation({
+    mutationFn: () => pauseRun(summary.id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: evalKeys.run(summary.id) }),
+  });
+  const resumeMut = useMutation({
+    mutationFn: () => resumeRun(summary.id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: evalKeys.run(summary.id) }),
+  });
+  const flattenMut = useMutation({
+    mutationFn: () => flattenRun(summary.id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: evalKeys.run(summary.id) }),
+  });
+  const reconcileMut = useMutation({
+    mutationFn: () => reconcileRun(summary.id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: evalKeys.run(summary.id) }),
+  });
+
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const agentRunId = traceRunId(summary);
@@ -704,7 +732,60 @@ function SummaryCard({
             {verdict}
           </span>
         </div>
-        <div data-testid="eval-run-actions" className="flex items-center gap-3">
+        <div data-testid="eval-run-actions" className="flex flex-wrap items-center gap-2">
+          {summary.mode === "fwd" ? (
+            <>
+              <Link
+                to={`/fwd/runs/${encodeURIComponent(summary.id)}`}
+                className={`${ACTION_BTN} text-gold hover:border-gold/40`}
+              >
+                Live cockpit →
+              </Link>
+              {inflight ? (
+                summary.paused ? (
+                  <button
+                    type="button"
+                    onClick={() => resumeMut.mutate()}
+                    disabled={resumeMut.isPending}
+                    className={`${ACTION_BTN} text-gold hover:border-gold/40`}
+                  >
+                    {resumeMut.isPending ? "Resuming…" : "Resume"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => pauseMut.mutate()}
+                    disabled={pauseMut.isPending}
+                    className={`${ACTION_BTN} text-warn hover:border-warn/40`}
+                  >
+                    {pauseMut.isPending ? "Pausing…" : "Pause"}
+                  </button>
+                )
+              ) : null}
+              {inflight ? (
+                <button
+                  type="button"
+                  onClick={() => flattenMut.mutate()}
+                  disabled={flattenMut.isPending || summary.flatten_requested}
+                  className={`${ACTION_BTN} text-danger hover:border-danger/40`}
+                >
+                  {summary.flatten_requested
+                    ? "Flatten queued"
+                    : flattenMut.isPending
+                      ? "Flattening…"
+                      : "Flatten"}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => reconcileMut.mutate()}
+                disabled={reconcileMut.isPending}
+                className={`${ACTION_BTN} text-text-2 hover:border-text-3`}
+              >
+                {reconcileMut.isPending ? "Reconciling…" : "Reconcile"}
+              </button>
+            </>
+          ) : null}
           {inflight ? (
             <button
               type="button"

@@ -8,10 +8,12 @@ import { SignalSelectMenu } from "@/components/primitives/SignalMenu";
 import { ApiError, apiFetch } from "@/api/client";
 import {
   archiveScenario,
+  classifyScenarioRegime,
   cloneScenario,
   deleteScenario,
   getScenario,
   scenarioKeys,
+  setScenarioRegime,
 } from "@/api/scenarios";
 import { getScenarioChart, historicalBarsSource, scenarioChartKeys } from "@/api/chart";
 import { listRuns } from "@/api/eval";
@@ -58,6 +60,22 @@ function fmtSlippage(model: SlippageModel): string {
   if (model.model === "volume_share")
     return `volume share (impact=${model.price_impact}, limit=${model.volume_limit})`;
   return `linear ${model.bps} bps`;
+}
+
+function regimeBadgeTone(label?: string | null): "info" | "warn" | "danger" | "gold" | "default" {
+  switch (label) {
+    case "trend":
+      return "info";
+    case "chop":
+      return "warn";
+    case "crash":
+      return "danger";
+    case "expansion":
+    case "recovery":
+      return "gold";
+    default:
+      return "default";
+  }
 }
 
 // ── equality helpers (clone-mutations diff) ───────────────────────────────
@@ -204,7 +222,48 @@ function DetailView({
   isArchiving: boolean;
   isDeleting: boolean;
 }) {
+  const qc = useQueryClient();
   const [cloneOpen, setCloneOpen] = useState(false);
+  const [regimeOpen, setRegimeOpen] = useState(false);
+  const [regimeDraft, setRegimeDraft] = useState({
+    regime_label: s.regime_label ?? "trend",
+    volatility_label: s.volatility_label ?? "normal",
+    trend_direction: s.trend_direction ?? "up",
+  });
+  const [regimeNote, setRegimeNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRegimeDraft({
+      regime_label: s.regime_label ?? "trend",
+      volatility_label: s.volatility_label ?? "normal",
+      trend_direction: s.trend_direction ?? "up",
+    });
+  }, [s.regime_label, s.volatility_label, s.trend_direction]);
+
+  const classifyMut = useMutation({
+    mutationFn: (force: boolean) => classifyScenarioRegime(s.id, force),
+    onSuccess: (res) => {
+      qc.setQueryData(scenarioKeys.detail(s.id), res.scenario);
+      qc.invalidateQueries({ queryKey: scenarioKeys.all });
+      setRegimeNote(
+        res.classified
+          ? "Regime classified from cached bars."
+          : res.skipped_reason ?? "Classification skipped.",
+      );
+      window.setTimeout(() => setRegimeNote(null), 2600);
+    },
+  });
+
+  const setRegimeMut = useMutation({
+    mutationFn: () => setScenarioRegime(s.id, regimeDraft),
+    onSuccess: (updated) => {
+      qc.setQueryData(scenarioKeys.detail(s.id), updated);
+      qc.invalidateQueries({ queryKey: scenarioKeys.all });
+      setRegimeOpen(false);
+      setRegimeNote("Operator regime labels saved.");
+      window.setTimeout(() => setRegimeNote(null), 2200);
+    },
+  });
 
   // Pre-fill the form from the parent scenario so the operator only
   // needs to touch fields they actually want to override. ScenarioForm
@@ -259,9 +318,32 @@ function DetailView({
     <div>
       <div className="flex items-start justify-between mb-4">
         <div>
-          <h1 className="text-text font-sans text-[28px] m-0 leading-tight">
-            {s.display_name}
-          </h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-text font-sans text-[28px] m-0 leading-tight">
+              {s.display_name}
+            </h1>
+            <Pill
+              tone={
+                s.venue_label === "live"
+                  ? "danger"
+                  : s.venue_label === "testnet"
+                    ? "warn"
+                    : "default"
+              }
+            >
+              {s.venue_label}
+            </Pill>
+            {s.regime_label ? (
+              <Pill tone={regimeBadgeTone(s.regime_label)}>
+                {s.regime_label}
+                {s.volatility_label ? ` · ${s.volatility_label}` : ""}
+                {s.trend_direction ? ` · ${s.trend_direction}` : ""}
+                {s.regime_derived ? " (auto)" : " (pinned)"}
+              </Pill>
+            ) : (
+              <Pill tone="default">unclassified regime</Pill>
+            )}
+          </div>
           <div
             data-testid="scenario-detail-id"
             className="font-mono text-[12px] text-text-3 mt-1 break-all select-all"
@@ -269,6 +351,118 @@ function DetailView({
           >
             {s.id}
           </div>
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+            <Link
+              to={`/eval-runs?scenario=${encodeURIComponent(s.id)}`}
+              className="rounded border border-gold/50 bg-gold/[0.08] px-2.5 py-1 font-medium text-gold hover:bg-gold/[0.15] transition-colors"
+            >
+              Run eval →
+            </Link>
+            <Link
+              to={`/regime-router?scenario=${encodeURIComponent(s.id)}`}
+              className="rounded border border-info/45 bg-info/[0.08] px-2.5 py-1 font-medium text-info hover:bg-info/[0.15] transition-colors"
+            >
+              Simulate in Regime Router →
+            </Link>
+            <button
+              type="button"
+              onClick={() => classifyMut.mutate(false)}
+              disabled={classifyMut.isPending}
+              className="rounded border border-border px-2.5 py-1 text-text-2 hover:text-text hover:border-text-3 disabled:opacity-40 transition-colors"
+            >
+              {classifyMut.isPending ? "Classifying…" : "Classify regime"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setRegimeOpen((v) => !v)}
+              className="rounded border border-border px-2.5 py-1 text-text-2 hover:text-text hover:border-text-3 transition-colors"
+            >
+              {regimeOpen ? "Close regime edit" : "Override regime"}
+            </button>
+            {regimeNote ? (
+              <span className="font-mono text-[11px] text-gold">{regimeNote}</span>
+            ) : null}
+          </div>
+          {regimeOpen ? (
+            <div className="mt-2.5 flex flex-wrap items-end gap-2 rounded border border-border-soft bg-surface-elev p-3 text-[12px]">
+              <div>
+                <label className="block text-[10.5px] text-text-3 mb-1">
+                  Regime
+                </label>
+                <select
+                  aria-label="Regime label"
+                  value={regimeDraft.regime_label}
+                  onChange={(e) =>
+                    setRegimeDraft((d) => ({ ...d, regime_label: e.target.value }))
+                  }
+                  className="rounded border border-border bg-bg px-2 py-1 text-text"
+                >
+                  <option value="trend">trend</option>
+                  <option value="chop">chop</option>
+                  <option value="crash">crash</option>
+                  <option value="expansion">expansion</option>
+                  <option value="recovery">recovery</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10.5px] text-text-3 mb-1">
+                  Volatility
+                </label>
+                <select
+                  aria-label="Volatility label"
+                  value={regimeDraft.volatility_label}
+                  onChange={(e) =>
+                    setRegimeDraft((d) => ({
+                      ...d,
+                      volatility_label: e.target.value,
+                    }))
+                  }
+                  className="rounded border border-border bg-bg px-2 py-1 text-text"
+                >
+                  <option value="low">low</option>
+                  <option value="normal">normal</option>
+                  <option value="high">high</option>
+                  <option value="extreme">extreme</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10.5px] text-text-3 mb-1">
+                  Trend
+                </label>
+                <select
+                  aria-label="Trend direction"
+                  value={regimeDraft.trend_direction}
+                  onChange={(e) =>
+                    setRegimeDraft((d) => ({
+                      ...d,
+                      trend_direction: e.target.value,
+                    }))
+                  }
+                  className="rounded border border-border bg-bg px-2 py-1 text-text"
+                >
+                  <option value="up">up</option>
+                  <option value="down">down</option>
+                  <option value="sideways">sideways</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRegimeMut.mutate()}
+                disabled={setRegimeMut.isPending}
+                className="rounded bg-gold px-3 py-1 font-medium text-bg hover:bg-gold-soft disabled:opacity-40"
+              >
+                {setRegimeMut.isPending ? "Saving…" : "Save regime"}
+              </button>
+              <button
+                type="button"
+                onClick={() => classifyMut.mutate(true)}
+                disabled={classifyMut.isPending}
+                className="rounded border border-border px-2.5 py-1 text-text-2 hover:text-text"
+              >
+                Force auto-classify
+              </button>
+            </div>
+          ) : null}
           {s.parent_scenario_id ? (
             <div className="mt-1 text-[12px] text-text-3">
               forked from{" "}
@@ -525,6 +719,51 @@ function DefinitionTab({ s }: { s: Scenario }) {
         )}
       </div>
 
+      <div className="px-5 pb-4">
+        <div className="rounded border border-border-soft bg-surface-elev/80 p-3.5 grid grid-cols-2 sm:grid-cols-5 gap-3 text-[12px]">
+          <div>
+            <div className="text-[10.5px] uppercase tracking-wider text-text-3">
+              Maker fee
+            </div>
+            <div className="mt-0.5 font-mono text-[14px] text-gold tabular-nums">
+              {s.venue.fees.maker_bps} bps
+            </div>
+          </div>
+          <div>
+            <div className="text-[10.5px] uppercase tracking-wider text-text-3">
+              Taker fee
+            </div>
+            <div className="mt-0.5 font-mono text-[14px] text-text tabular-nums">
+              {s.venue.fees.taker_bps} bps
+            </div>
+          </div>
+          <div>
+            <div className="text-[10.5px] uppercase tracking-wider text-text-3">
+              Maker savings
+            </div>
+            <div className="mt-0.5 font-mono text-[14px] text-info tabular-nums">
+              {Math.max(0, s.venue.fees.taker_bps - s.venue.fees.maker_bps)} bps
+            </div>
+          </div>
+          <div>
+            <div className="text-[10.5px] uppercase tracking-wider text-text-3">
+              Slippage model
+            </div>
+            <div className="mt-0.5 font-mono text-[12px] text-text-2">
+              {fmtSlippage(s.venue.slippage)}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10.5px] uppercase tracking-wider text-text-3">
+              Borrow / Latency
+            </div>
+            <div className="mt-0.5 font-mono text-[12px] text-text-2 tabular-nums">
+              {s.venue.borrow_bps_per_day} bps/d · {s.venue.latency.decision_to_fill_ms} ms
+            </div>
+          </div>
+        </div>
+      </div>
+
       <dl className="grid grid-cols-[180px_1fr] gap-y-2.5 text-[13px] px-5 pb-5">
         <dt className="text-text-3 self-center">Market</dt>
         <dd className="font-mono m-0">{marketLabel}</dd>
@@ -636,7 +875,7 @@ function RunsTab({ scenarioId }: { scenarioId: string }) {
   const navigate = useNavigate();
   const runs = useQuery({
     queryKey: ["runs", "by-scenario", scenarioId],
-    queryFn: () => listRuns(),
+    queryFn: () => listRuns({ scenario_id: scenarioId, limit: 200 }),
   });
 
   // Fetch all strategies once to build a display_name lookup map. The query is

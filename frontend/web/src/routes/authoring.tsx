@@ -43,6 +43,8 @@ import { createAgent, listAgents, type Agent } from "@/api/agents";
 import { FilterCard, RouteBuilderCard, StrategyRequirementChip } from "@/components/strategy";
 import { ExitPolicyCard } from "@/components/strategy/ExitPolicyCard";
 import { ExecutionPolicyCard } from "@/components/strategy/ExecutionPolicyCard";
+import { SizingCurvePreview } from "@/components/strategy/SizingCurvePreview";
+import { StrategyPipelineStrip } from "@/components/strategy/StrategyPipelineStrip";
 import {
   getDecisionModels,
   getProfile,
@@ -330,6 +332,7 @@ function StrategyEditor({ strategy }: { strategy: Strategy }) {
   const isMechanistic = strategy.decision_mode === "mechanistic";
   return (
     <>
+      <StrategyPipelineStrip strategy={strategy} />
       <ManifestCard strategy={strategy} />
       <RequirementsCard strategyId={strategy.manifest.id} />
       <FilterCard strategy={strategy} />
@@ -1303,34 +1306,66 @@ function EntryRulesEditor({
       {rules.map((rule, i) => (
         <div
           key={i}
-          className="flex items-center gap-2 border border-border-soft rounded px-3 py-2"
+          className="space-y-2 border border-border-soft rounded px-3 py-2"
         >
-          <input
-            className="flex-1 bg-surface-elev border border-border rounded px-2 py-1 text-[12px] text-text font-mono"
-            value={rule.signal_name}
-            onChange={(e) => updateRule(i, { signal_name: e.target.value })}
-            placeholder="signal_name"
-            aria-label={`Entry rule ${i + 1} signal name`}
-          />
-          <SignalSelectMenu
-            ariaLabel={`Entry rule ${i + 1} direction`}
-            value={rule.direction}
-            options={[
-              { value: "long", label: "Long" },
-              { value: "short", label: "Short" },
-            ]}
-            onChange={(next) => updateRule(i, { direction: next as EntryDirection })}
-            className="bg-surface-elev font-mono"
-            minWidth={96}
-          />
-          <button
-            type="button"
-            onClick={() => removeRule(i)}
-            aria-label={`Remove entry rule ${i + 1}`}
-            className="text-[12px] text-danger hover:opacity-70"
-          >
-            ×
-          </button>
+          <div className="flex items-center gap-2">
+            <input
+              className="flex-1 bg-surface-elev border border-border rounded px-2 py-1 text-[12px] text-text font-mono"
+              value={rule.signal_name}
+              onChange={(e) => updateRule(i, { signal_name: e.target.value })}
+              placeholder="signal_name"
+              aria-label={`Entry rule ${i + 1} signal name`}
+            />
+            <SignalSelectMenu
+              ariaLabel={`Entry rule ${i + 1} direction`}
+              value={rule.direction}
+              options={[
+                { value: "long", label: "Long" },
+                { value: "short", label: "Short" },
+              ]}
+              onChange={(next) => updateRule(i, { direction: next as EntryDirection })}
+              className="bg-surface-elev font-mono"
+              minWidth={96}
+            />
+            {rule.conditions ? (
+              <span className="rounded border border-info/40 bg-info/[0.08] px-1.5 py-0.5 font-mono text-[10px] text-info">
+                tree
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => removeRule(i)}
+              aria-label={`Remove entry rule ${i + 1}`}
+              className="text-[12px] text-danger hover:opacity-70"
+            >
+              ×
+            </button>
+          </div>
+          {rule.conditions != null ? (
+            <details className="text-[11px] font-mono text-text-3">
+              <summary className="cursor-pointer hover:text-text-2">
+                Condition AST JSON
+              </summary>
+              <textarea
+                spellCheck={false}
+                rows={3}
+                defaultValue={JSON.stringify(rule.conditions, null, 2)}
+                onBlur={(e) => {
+                  const raw = e.target.value.trim();
+                  if (!raw) {
+                    updateRule(i, { conditions: null });
+                    return;
+                  }
+                  try {
+                    updateRule(i, { conditions: JSON.parse(raw) });
+                  } catch {
+                    // keep previous valid tree on syntax typo
+                  }
+                }}
+                className="mt-1 w-full rounded border border-border bg-bg p-2 text-[11px] font-mono text-text"
+              />
+            </details>
+          ) : null}
         </div>
       ))}
       <button
@@ -1419,9 +1454,38 @@ function ClosePoliciesEditor({
             minWidth={170}
           />
           {p.kind === "signal_exit" ? (
-            <span className="flex-1 text-[11px] font-mono text-text-3 truncate">
-              {p.direction ? `${p.direction} signal exit` : "Condition-tree signal exit"}
-            </span>
+            <div className="flex flex-1 flex-wrap items-center gap-2">
+              <SignalSelectMenu
+                ariaLabel={`Signal exit ${i + 1} direction`}
+                value={p.direction ?? "both"}
+                options={[
+                  { value: "both", label: "Any direction" },
+                  { value: "long", label: "Long only" },
+                  { value: "short", label: "Short only" },
+                ]}
+                onChange={(next) =>
+                  onChange(
+                    policies.map((x, idx) =>
+                      idx === i
+                        ? {
+                            kind: "signal_exit",
+                            direction:
+                              next === "both"
+                                ? null
+                                : (next as EntryDirection),
+                            conditions: x.kind === "signal_exit" ? x.conditions : null,
+                          }
+                        : x,
+                    ),
+                  )
+                }
+                className="bg-surface-elev font-mono"
+                minWidth={130}
+              />
+              <span className="text-[11px] font-mono text-text-3">
+                {p.conditions ? "condition tree set" : "filter signal tree"}
+              </span>
+            </div>
           ) : (
             <input
               type="number"
@@ -1636,6 +1700,143 @@ function StageBVetoEditor({
               <option value="step">Step</option>
             </select>
           </div>
+
+          {backend.sizing_curve.kind === "quarter_kelly" ? (
+            <div className="grid grid-cols-3 gap-2 sm:col-span-2">
+              <div className="flex flex-col gap-1">
+                <span className="text-[10.5px] text-text-3">p_max</span>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={0.99}
+                  step={0.01}
+                  value={backend.sizing_curve.p_max}
+                  onChange={(e) =>
+                    onChange({
+                      ...backend,
+                      sizing_curve: {
+                        ...backend.sizing_curve,
+                        kind: "quarter_kelly",
+                        p_max: parseFloat(e.target.value) || 0.8,
+                        min_size_mult:
+                          backend.sizing_curve.kind === "quarter_kelly"
+                            ? backend.sizing_curve.min_size_mult
+                            : 0.25,
+                        max_size_mult:
+                          backend.sizing_curve.kind === "quarter_kelly"
+                            ? backend.sizing_curve.max_size_mult
+                            : 1.0,
+                      },
+                    })
+                  }
+                  className="rounded border border-border bg-bg px-2 py-1 text-[12px] font-mono text-text"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[10.5px] text-text-3">min_size_mult</span>
+                <input
+                  type="number"
+                  min={0.05}
+                  max={2}
+                  step={0.05}
+                  value={backend.sizing_curve.min_size_mult}
+                  onChange={(e) =>
+                    onChange({
+                      ...backend,
+                      sizing_curve: {
+                        kind: "quarter_kelly",
+                        p_max:
+                          backend.sizing_curve.kind === "quarter_kelly"
+                            ? backend.sizing_curve.p_max
+                            : 0.8,
+                        min_size_mult: parseFloat(e.target.value) || 0.25,
+                        max_size_mult:
+                          backend.sizing_curve.kind === "quarter_kelly"
+                            ? backend.sizing_curve.max_size_mult
+                            : 1.0,
+                      },
+                    })
+                  }
+                  className="rounded border border-border bg-bg px-2 py-1 text-[12px] font-mono text-text"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[10.5px] text-text-3">max_size_mult</span>
+                <input
+                  type="number"
+                  min={0.1}
+                  max={3}
+                  step={0.05}
+                  value={backend.sizing_curve.max_size_mult}
+                  onChange={(e) =>
+                    onChange({
+                      ...backend,
+                      sizing_curve: {
+                        kind: "quarter_kelly",
+                        p_max:
+                          backend.sizing_curve.kind === "quarter_kelly"
+                            ? backend.sizing_curve.p_max
+                            : 0.8,
+                        min_size_mult:
+                          backend.sizing_curve.kind === "quarter_kelly"
+                            ? backend.sizing_curve.min_size_mult
+                            : 0.25,
+                        max_size_mult: parseFloat(e.target.value) || 1.0,
+                      },
+                    })
+                  }
+                  className="rounded border border-border bg-bg px-2 py-1 text-[12px] font-mono text-text"
+                />
+              </div>
+            </div>
+          ) : backend.sizing_curve.kind === "linear" ? (
+            <div className="flex flex-col gap-1 sm:col-span-2">
+              <span className="text-[10.5px] text-text-3">max_size_mult</span>
+              <input
+                type="number"
+                min={0.1}
+                max={3}
+                step={0.05}
+                value={backend.sizing_curve.max_size_mult}
+                onChange={(e) =>
+                  onChange({
+                    ...backend,
+                    sizing_curve: {
+                      kind: "linear",
+                      max_size_mult: parseFloat(e.target.value) || 1.0,
+                    },
+                  })
+                }
+                className="w-36 rounded border border-border bg-bg px-2 py-1 text-[12px] font-mono text-text"
+              />
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1 sm:col-span-2">
+              <span className="text-[10.5px] text-text-3">step size_mult</span>
+              <input
+                type="number"
+                min={0.1}
+                max={3}
+                step={0.05}
+                value={backend.sizing_curve.size_mult}
+                onChange={(e) =>
+                  onChange({
+                    ...backend,
+                    sizing_curve: {
+                      kind: "step",
+                      size_mult: parseFloat(e.target.value) || 1.0,
+                    },
+                  })
+                }
+                className="w-36 rounded border border-border bg-bg px-2 py-1 text-[12px] font-mono text-text"
+              />
+            </div>
+          )}
+
+          <SizingCurvePreview
+            threshold={backend.threshold}
+            curve={backend.sizing_curve}
+          />
         </div>
       ) : null}
 
@@ -1698,6 +1899,9 @@ function MechanisticConfigCard({ strategy }: { strategy: Strategy }) {
   const [policies, setPolicies] = useState<ClosePolicy[]>(
     initial.close_policies,
   );
+  const [entrySessionUtc, setEntrySessionUtc] = useState<string>(
+    initial.entry_session_utc ?? "",
+  );
   const [vetoBackend, setVetoBackend] = useState<VetoBackend | null>(
     initial.veto_backend ??
       (initial.veto_slot ? { kind: "llm_slot", ...initial.veto_slot } : null),
@@ -1711,6 +1915,7 @@ function MechanisticConfigCard({ strategy }: { strategy: Strategy }) {
     };
     setRules(cfg.entry_rules);
     setPolicies(cfg.close_policies);
+    setEntrySessionUtc(cfg.entry_session_utc ?? "");
     setVetoBackend(
       cfg.veto_backend ??
         (cfg.veto_slot ? { kind: "llm_slot", ...cfg.veto_slot } : null),
@@ -1724,7 +1929,7 @@ function MechanisticConfigCard({ strategy }: { strategy: Strategy }) {
         mechanistic_config: {
           entry_rules: rules,
           close_policies: policies,
-          entry_session_utc: strategy.mechanistic_config?.entry_session_utc ?? null,
+          entry_session_utc: entrySessionUtc.trim() || null,
           veto_slot:
             vetoBackend?.kind === "llm_slot"
               ? {
@@ -1758,6 +1963,39 @@ function MechanisticConfigCard({ strategy }: { strategy: Strategy }) {
       <div className="px-5 pt-4 pb-5 space-y-5">
         <EntryRulesEditor rules={rules} onChange={setRules} />
         <ClosePoliciesEditor policies={policies} onChange={setPolicies} />
+        <div className="flex flex-col gap-1">
+          <label
+            htmlFor="entry-session-utc"
+            className="text-[12px] text-text-2 font-medium"
+          >
+            Entry session UTC window (optional)
+          </label>
+          <input
+            id="entry-session-utc"
+            type="text"
+            value={entrySessionUtc}
+            onChange={(e) => setEntrySessionUtc(e.target.value)}
+            placeholder="00:00-23:59 (leave empty for 24/7)"
+            className="w-full sm:w-72 rounded border border-border bg-surface-elev px-2.5 py-1.5 text-[12px] font-mono text-text"
+          />
+        </div>
+        {(strategy.tunable_bounds?.length ?? 0) > 0 ? (
+          <div className="rounded border border-border-soft bg-surface-elev p-3 space-y-1.5">
+            <div className="text-[11.5px] font-medium text-text-2">
+              Tunable search-space bounds ({strategy.tunable_bounds!.length})
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {strategy.tunable_bounds!.map((b) => (
+                <span
+                  key={b.path}
+                  className="rounded border border-border bg-bg px-2 py-0.5 font-mono text-[10.5px] text-text-2 tabular-nums"
+                >
+                  {b.path}: {String(b.min)}..{String(b.max)}
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
         <StageBVetoEditor backend={vetoBackend} onChange={setVetoBackend} />
         <div className="flex items-center gap-3">
           <button
@@ -1874,7 +2112,7 @@ function ManifestCard({ strategy }: { strategy: Strategy }) {
     timeframeMinutes !== m.decision_cadence_minutes;
 
   return (
-    <Card>
+    <Card id="strategy-manifest">
       <SectionHeader
         label="Manifest"
         hint="Editable strategy identity and run defaults. The strategy ID stays stable for eval history."
@@ -2086,7 +2324,7 @@ function RiskCard({ strategy }: { strategy: Strategy }) {
   }
 
   return (
-    <Card>
+    <Card id="strategy-risk">
       <SectionHeader label="Risk" hint={`Currently: ${currentBasis}`} />
       <div className="px-5 pt-4 pb-5 space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

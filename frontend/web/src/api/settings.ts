@@ -933,3 +933,27 @@ export function testVertexDecisionModel(
     },
   );
 }
+
+export type TestOnnxRequest = {
+  path: string;
+  threshold?: number;
+  direction?: "long" | "short";
+};
+
+export type TestOnnxResult = {
+  ok: boolean;
+  path: string;
+  p_win?: number | null;
+  latency_us?: number | null;
+  feature_count?: number | null;
+  action?: string | null;
+  size_mult?: number | null;
+  error?: string | null;
+};
+
+export function testOnnxModel(req: TestOnnxRequest): Promise<TestOnnxResult> {
+  return apiFetch<TestOnnxResult>("/api/settings/decision-models/test-onnx", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}

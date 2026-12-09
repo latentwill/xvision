@@ -5,6 +5,8 @@ import { Topbar } from "@/components/shell/Topbar";
 import { LaunchPanel } from "../ui/LaunchPanel";
 import { RecentCyclesTableBody } from "../panels/RecentCyclesTable";
 import { ExperimentWritersPanel } from "../panels/ExperimentWritersPanel";
+import { MapElitesGrid } from "../panels/MapElitesGrid";
+import { TournamentPanel } from "../panels/TournamentPanel";
 import { EditorialHeadline } from "../ui/EditorialHeadline";
 import { ConsoleModule } from "../ui/ConsoleModule";
 import { RunStatusBar } from "../ui/RunStatusBar";
@@ -68,6 +70,7 @@ function SessionScopeBanner({ sessionId }: { sessionId: string }) {
 export function OptimizerHome() {
   const [params] = useSearchParams();
   const sessionId = params.get("session");
+  const initialStrategy = params.get("strategy") ?? "";
 
   // The one truthful run signal — server status, live SSE, or an in-flight
   // cycle's persisted log — shared with the console so they never disagree.
@@ -118,7 +121,7 @@ export function OptimizerHome() {
   );
 
   // Contextual action: Launch (idle) | Pause+Cancel (running) | Resume+Cancel (paused)
-  const [launcherOpen, setLauncherOpen] = useState(false);
+  const [launcherOpen, setLauncherOpen] = useState(Boolean(initialStrategy));
   useEffect(() => {
     if (isActive) setLauncherOpen(false);
   }, [isActive]);
@@ -229,7 +232,7 @@ export function OptimizerHome() {
             {sessionId && <SessionScopeBanner sessionId={sessionId} />}
 
             {/* Inline launch panel — the launch form extracted from LiveCycleView */}
-            {launcherOpen && !isActive && <LaunchPanel />}
+            {launcherOpen && !isActive && <LaunchPanel initialStrategyId={initialStrategy} />}
 
             {/* The headline already carries the contextual action; hand the launch
                 button to the console only for the never-ran explainer. */}
@@ -256,6 +259,10 @@ export function OptimizerHome() {
                 </div>
               </div>
             </section>
+
+            <MapElitesGrid />
+
+            <TournamentPanel />
 
             <ExperimentWritersPanel />
 

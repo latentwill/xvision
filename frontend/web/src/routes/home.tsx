@@ -26,7 +26,9 @@
 // `features/home/`; this route only wires queries to components.
 
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Pill } from "@/components/primitives/Pill";
 
 import { Topbar } from "@/components/shell/Topbar";
 import { SafetyPauseBanner } from "@/components/home/SafetyPauseBanner";
@@ -49,7 +51,9 @@ import { costKeys, getCostBudget, getCostRollup } from "@/api/cost";
 import { evalKeys, listRuns } from "@/api/eval";
 import { deploymentKeys, listDeployments } from "@/api/live-deployments";
 import { strategyKeys, listStrategies } from "@/api/strategies";
-import { getBrokers, settingsKeys } from "@/api/settings";
+import { featureKeys, getFeatureFlags } from "@/api/features";
+import { getRegimeRouter, regimeRouterKeys } from "@/api/regime-router";
+import { getDecisionModels, getBrokers, settingsKeys } from "@/api/settings";
 import { agentRunKeys, listAgentRuns } from "@/api/agent-runs";
 import { listCriticalFindings } from "@/api/eval-review";
 import { livenessCounts } from "@/features/live/strip-status";
@@ -113,6 +117,24 @@ export function HomeRoute() {
     queryKey: agentRunKeys.list(LIVENESS_PARAMS),
     queryFn: () => listAgentRuns(LIVENESS_PARAMS),
     refetchInterval: 10_000,
+  });
+  const featuresQ = useQuery({
+    queryKey: featureKeys.all,
+    queryFn: getFeatureFlags,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const routerQ = useQuery({
+    queryKey: regimeRouterKeys.all,
+    queryFn: getRegimeRouter,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const decisionModelsQ = useQuery({
+    queryKey: settingsKeys.decisionModels(),
+    queryFn: getDecisionModels,
+    retry: false,
+    staleTime: 60_000,
   });
 
 
@@ -255,6 +277,56 @@ export function HomeRoute() {
         </div>
 
         <HomeOutcomeStrip runs={windowedRuns} strategies={strategies.data ?? []} />
+
+        {(featuresQ.data || routerQ.data || decisionModelsQ.data) ? (
+          <div
+            data-testid="home-core-status-strip"
+            className="rounded-card border border-border-soft bg-surface-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-mono"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-text-3 uppercase tracking-wider text-[10.5px]">
+                0.40 Core
+              </span>
+              {routerQ.data ? (
+                <Link to="/regime-router" className="hover:opacity-80">
+                  <Pill tone={routerQ.data.feature_enabled && routerQ.data.config.enabled ? "gold" : "default"}>
+                    Regime Router:{" "}
+                    {routerQ.data.feature_enabled && routerQ.data.config.enabled
+                      ? `${routerQ.data.config.routes.filter((r) => r.enabled && r.strategy_id).length} routes`
+                      : "standby"}
+                  </Pill>
+                </Link>
+              ) : null}
+              {decisionModelsQ.data ? (
+                <Link to="/settings/decision-models" className="hover:opacity-80">
+                  <Pill tone={decisionModelsQ.data.onnx_models.length > 0 ? "info" : "default"}>
+                    ONNX Meta: {decisionModelsQ.data.onnx_models.length} models
+                  </Pill>
+                </Link>
+              ) : null}
+              {featuresQ.data ? (
+                <Link to="/settings/features" className="hover:opacity-80">
+                  <Pill tone={featuresQ.data.flags.decoupled_exit_engine ? "gold" : "default"}>
+                    Exit Engine {featuresQ.data.flags.decoupled_exit_engine ? "ON" : "OFF"}
+                  </Pill>
+                </Link>
+              ) : null}
+              {featuresQ.data ? (
+                <Link to="/settings/features" className="hover:opacity-80">
+                  <Pill tone={featuresQ.data.flags.execution_policy ? "info" : "default"}>
+                    Maker/Taker {featuresQ.data.flags.execution_policy ? "ON" : "OFF"}
+                  </Pill>
+                </Link>
+              ) : null}
+            </div>
+            <Link
+              to="/optimizer"
+              className="text-text-3 hover:text-gold transition-colors text-[11px]"
+            >
+              AutoOptimizer →
+            </Link>
+          </div>
+        ) : null}
 
         <div className="xvn-card-in" style={{ animationDelay: "0ms" }}>
           <PulseBand

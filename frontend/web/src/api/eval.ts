@@ -408,3 +408,10 @@ export function startRun(req: StartRunReq): Promise<RunDetail> {
       throw err;
     });
 }
+
+export function reconcileRun(id: string): Promise<RunSummary> {
+  return apiFetch<RunSummary>(
+    `/api/eval/runs/${encodeURIComponent(id)}/reconcile`,
+    { method: "POST" },
+  );
+}

@@ -39,9 +39,10 @@ type OptimizerModelSelection = {
   judgeModel: string;
 };
 
-function LaunchStrip({ modelSelection, modelsReady }: {
+function LaunchStrip({ modelSelection, modelsReady, initialStrategyId = "" }: {
   modelSelection: OptimizerModelSelection;
   modelsReady: boolean;
+  initialStrategyId?: string;
 }) {
   const queryClient = useQueryClient();
   const launch = useMutation({
@@ -49,7 +50,10 @@ function LaunchStrip({ modelSelection, modelsReady }: {
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["optimizer/status"] }),
   });
   const isRunning = launch.isPending || launch.isSuccess;
-  const [strategyId, setStrategyId] = useState("");
+  const [strategyId, setStrategyId] = useState(initialStrategyId);
+  useEffect(() => {
+    if (initialStrategyId) setStrategyId(initialStrategyId);
+  }, [initialStrategyId]);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [budgetUsd, setBudgetUsd] = useState("");
   const [experimentsPerCycle, setExperimentsPerCycle] = useState("");
@@ -172,14 +176,26 @@ function LaunchStrip({ modelSelection, modelsReady }: {
       />
       <span className="text-[12px] text-text-3">Evaluation window (optional)</span>
       <div className="grid grid-cols-2 gap-2">
-        <input type="date" value={dayStart} onChange={(e) => setDayStart(e.target.value)}
-          disabled={isRunning} aria-label="Day window start" className={inp} />
-        <input type="date" value={dayEnd} onChange={(e) => setDayEnd(e.target.value)}
-          disabled={isRunning} aria-label="Day window end" className={inp} />
-        <input type="date" value={baselineStart} onChange={(e) => setBaselineStart(e.target.value)}
-          disabled={isRunning} aria-label="Baseline window start" className={inp} />
-        <input type="date" value={baselineEnd} onChange={(e) => setBaselineEnd(e.target.value)}
-          disabled={isRunning} aria-label="Baseline window end" className={inp} />
+        <div className="flex flex-col gap-1">
+          <span className="text-[10.5px] text-text-3">Day window start</span>
+          <input type="date" value={dayStart} onChange={(e) => setDayStart(e.target.value)}
+            disabled={isRunning} aria-label="Day window start" className={inp} />
+        </div>
+        <div className="flex flex-col gap-1">
+          <span className="text-[10.5px] text-text-3">Day window end</span>
+          <input type="date" value={dayEnd} onChange={(e) => setDayEnd(e.target.value)}
+            disabled={isRunning} aria-label="Day window end" className={inp} />
+        </div>
+        <div className="flex flex-col gap-1">
+          <span className="text-[10.5px] text-text-3">Baseline window start</span>
+          <input type="date" value={baselineStart} onChange={(e) => setBaselineStart(e.target.value)}
+            disabled={isRunning} aria-label="Baseline window start" className={inp} />
+        </div>
+        <div className="flex flex-col gap-1">
+          <span className="text-[10.5px] text-text-3">Baseline window end</span>
+          <input type="date" value={baselineEnd} onChange={(e) => setBaselineEnd(e.target.value)}
+            disabled={isRunning} aria-label="Baseline window end" className={inp} />
+        </div>
       </div>
       <div className="flex gap-2">
         <button
@@ -338,7 +354,7 @@ function ModelSelectRow({
   );
 }
 
-export function LaunchPanel() {
+export function LaunchPanel({ initialStrategyId = "" }: { initialStrategyId?: string } = {}) {
   const providers = useQuery({ queryKey: settingsKeys.providers(), queryFn: listProviders });
   const [selection, setSelection] = useState<OptimizerModelSelection>({
     mutatorProvider: getStoredMutatorProvider(),
@@ -355,7 +371,11 @@ export function LaunchPanel() {
       <span className="uppercase tracking-[0.22em] text-[9.5px] text-text-3 font-medium block">
         Optimizer Run
       </span>
-      <LaunchStrip modelSelection={selection} modelsReady={providers.isSuccess || !(selection.mutatorModel || selection.judgeModel)} />
+      <LaunchStrip
+        modelSelection={selection}
+        modelsReady={providers.isSuccess || !(selection.mutatorModel || selection.judgeModel)}
+        initialStrategyId={initialStrategyId}
+      />
       <ModelSelectRow selection={selection} onSelectionChange={setSelection} providers={providers} />
     </div>
   );

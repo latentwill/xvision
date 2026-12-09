@@ -100,7 +100,7 @@ export function ExitPolicyCard({ strategy }: { strategy: Strategy }) {
   };
 
   return (
-    <Card className="p-5">
+    <Card id="strategy-exit-policy" className="p-5">
       <div className="flex items-start justify-between gap-4 mb-3">
         <div>
           <div className="flex items-center gap-2 flex-wrap">

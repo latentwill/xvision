@@ -128,7 +128,7 @@ export function FilterCard({ strategy }: { strategy: Strategy }) {
   const canSave = source.trim().length > 0 && source !== initial && !busy;
 
   return (
-    <Card data-testid="strategy-filter-card">
+    <Card id="strategy-filter" data-testid="strategy-filter-card">
       <header className="px-5 pt-4 pb-3 border-b border-border-soft">
         <div className="flex flex-wrap items-center gap-2">
           <div className="text-[12px] uppercase tracking-wide text-text-3">
@@ -212,6 +212,31 @@ export function FilterCard({ strategy }: { strategy: Strategy }) {
           rows={10}
           className="w-full min-h-[180px] bg-surface-elev border border-border rounded px-3 py-2 text-[12px] text-text font-mono leading-relaxed focus:outline-none focus:border-text-3"
         />
+
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="text-text-3 mr-1">0.40 fields:</span>
+          {[
+            { label: "HTF 1h EMA", snippet: `"lhs": "htf_1h_ema_20"` },
+            { label: "HTF 4h RSI", snippet: `"lhs": "htf_4h_rsi_14"` },
+            { label: "Funding 8h", snippet: `"lhs": "funding_rate_8h"` },
+            { label: "Open Interest", snippet: `"lhs": "open_interest"` },
+            { label: "Basis", snippet: `"lhs": "mark_index_basis"` },
+          ].map((chip) => (
+            <button
+              key={chip.label}
+              type="button"
+              onClick={() => {
+                const insertion = chip.snippet;
+                setSource((prev) =>
+                  prev.trim().length > 0 ? `${prev}\n// ${insertion}` : `{ "conditions": { "all": [{ ${insertion}, "op": ">", "rhs": 0 }] } }`,
+                );
+              }}
+              className="rounded border border-border-soft bg-surface-elev px-2 py-0.5 font-mono text-text-2 hover:border-info/50 hover:text-info transition-colors"
+            >
+              + {chip.label}
+            </button>
+          ))}
+        </div>
 
         <div className="flex flex-wrap items-center gap-3">
           <button

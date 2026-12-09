@@ -97,4 +97,6 @@ win_rate: number | null,
  * `n_bars` was tracked (`MetricsSummary::n_bars == 0`) or when the run
  * has no metrics yet — surfaced as "—", never a faked 0.
  */
-n_bars: number | null, };
+n_bars: number | null,
+realized_pnl_pct?: number | null,
+baselines?: Record<string, unknown> | null, };

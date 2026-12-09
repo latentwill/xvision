@@ -51,6 +51,19 @@ const SHAPE_FILTER: FilterDef = {
   ],
 };
 
+const CAPABILITY_FILTER: FilterDef = {
+  id: "capability",
+  label: "0.40 stack",
+  options: [
+    { value: "all", label: "All stacks" },
+    { value: "mechanistic", label: "Mechanistic" },
+    { value: "agentic", label: "Agentic" },
+    { value: "onnx", label: "ONNX Veto" },
+    { value: "exit", label: "Exit Engine" },
+    { value: "exec", label: "Exec Policy" },
+  ],
+};
+
 /** True if a `StrategyListItem` looks like a multi-agent strategy.
  *
  * Newer backends expose `agent_count`, which is the only trustworthy
@@ -230,11 +243,17 @@ function StrategiesListView() {
 
   const list = useListState<StrategyListItem>({
     rows: items,
-    filters: [SHAPE_FILTER],
+    filters: [SHAPE_FILTER, CAPABILITY_FILTER],
     sortOptions: SORT_OPTIONS,
     filterFn: (row, query, values) => {
       const shape = values.shape ?? "all";
       if (shape !== "all" && shapeOf(row) !== shape) return false;
+      const cap = values.capability ?? "all";
+      if (cap === "mechanistic" && row.decision_mode !== "mechanistic") return false;
+      if (cap === "agentic" && row.decision_mode === "mechanistic") return false;
+      if (cap === "onnx" && row.veto_backend_kind !== "onnx_meta_model") return false;
+      if (cap === "exit" && !row.has_exit_policy) return false;
+      if (cap === "exec" && !row.has_execution_policy) return false;
       const needle = query.trim().toLowerCase();
       if (needle.length === 0) return true;
       return strategySearchTerms(row).some((term) =>
@@ -501,6 +520,25 @@ function DesktopRow({
           {shape === "multi" ? (
             <span className="ml-1.5">
               <Pill tone="default">{agentCount(row)} agents</Pill>
+            </span>
+          ) : null}
+          {row.veto_backend_kind === "onnx_meta_model" ? (
+            <span className="ml-1.5">
+              <Pill tone="gold">ONNX veto</Pill>
+            </span>
+          ) : row.veto_backend_kind === "llm_slot" ? (
+            <span className="ml-1.5">
+              <Pill tone="info">LLM veto</Pill>
+            </span>
+          ) : null}
+          {row.has_exit_policy ? (
+            <span className="ml-1.5">
+              <Pill tone="info">Exit Engine</Pill>
+            </span>
+          ) : null}
+          {row.has_execution_policy ? (
+            <span className="ml-1.5">
+              <Pill tone="default">Maker/Taker</Pill>
             </span>
           ) : null}
         </td>

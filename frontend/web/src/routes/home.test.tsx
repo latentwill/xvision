@@ -117,8 +117,10 @@ vi.mock("@/api/settings", () => ({
   settingsKeys: {
     providers: () => ["settings", "providers"],
     brokers: () => ["settings", "brokers"],
+    decisionModels: () => ["settings", "decision-models"],
   },
   listProviders: vi.fn().mockResolvedValue({ providers: [] }),
+  getDecisionModels: vi.fn().mockResolvedValue(null),
   getBrokers: vi.fn().mockResolvedValue({
     executor: "paper",
     alpaca: {

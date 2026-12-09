@@ -4,11 +4,12 @@ import { useCycleRun, type CycleRunDetail } from "../api";
 import { Breadcrumb } from "../ui/Breadcrumb";
 import { ConsoleModule } from "../ui/ConsoleModule";
 import { EditorialHeadline } from "../ui/EditorialHeadline";
-import { EmptyPanel } from "../ui/EmptyPanel";
 import { CycleExperimentsTable } from "../panels/CycleExperimentsTable";
 import { LineageTreePanel } from "../panels/LineageTreePanel";
 import { GateBuckets } from "../panels/GateBuckets";
 import { EvalMatrix } from "../panels/EvalMatrix";
+import { MapElitesGrid } from "../panels/MapElitesGrid";
+import { TournamentPanel } from "../panels/TournamentPanel";
 
 /** The cycle's best kept node: highest gate delta among `active` nodes (null-safe). */
 function bestKeptFind(cycle: CycleRunDetail): { hash: string; delta: number } | null {
@@ -71,18 +72,18 @@ export function CycleDetail() {
             <EvalMatrix nodes={cycle.nodes ?? []} />
           </>
         ) : (
-          <>
-            <EmptyPanel title="Anti-overfit gate" phase={2} hint="Kept / Suspect / Dropped buckets appear once experiments are gated across the regime set." />
-            <EmptyPanel title="Eval matrix" phase={2} hint="Experiments × regimes heat-map of Δ-Sharpe — lights up when the regime matrix runs." />
-          </>
+          <div className="rounded-md border border-border bg-surface-card p-5 text-[12px] text-text-3">
+            Loading cycle gate & eval matrix…
+          </div>
         )}
 
         <CycleExperimentsTable cycleId={cycleId} />
 
         <LineageTreePanel cycleId={cycleId} />
 
-        <EmptyPanel title="Attester activity" phase={4} hint="Local attester sign-offs (endorse / question / reject) per experiment, once attesters ship." />
-        <EmptyPanel title="Evening summary preview" phase={4} hint="The local, unpublished nightly summary of kept experiments, once sign-off ships." />
+        <MapElitesGrid />
+
+        <TournamentPanel cycleId={cycleId} />
       </div>
     </>
   );

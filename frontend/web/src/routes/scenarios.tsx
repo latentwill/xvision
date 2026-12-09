@@ -96,6 +96,22 @@ function marketOf(row: Scenario): string {
   return `${row.asset_class} / ${row.quote_currency}`;
 }
 
+function regimeTone(label?: string | null): "info" | "warn" | "danger" | "gold" | "default" {
+  switch (label) {
+    case "trend":
+      return "info";
+    case "chop":
+      return "warn";
+    case "crash":
+      return "danger";
+    case "expansion":
+    case "recovery":
+      return "gold";
+    default:
+      return "default";
+  }
+}
+
 export function ScenariosRoute() {
   const [sourceToken, setSourceToken] = useState<string>("any");
   const [archivedToken, setArchivedToken] = useState<string>("exclude");
@@ -202,7 +218,8 @@ export function ScenariosRoute() {
   // glance — also a QA item from the same session.
   const desktopColumns = [
     { key: "name",    label: "Name",    essential: true, estWidth: 200 },
-    { key: "market",  label: "Market",  priority: 4,     estWidth: 130 },
+    { key: "regime",  label: "Regime",  priority: 4,     estWidth: 130 },
+    { key: "market",  label: "Market",  priority: 3,     estWidth: 120 },
     { key: "window",  label: "Window",  priority: 3,     estWidth: 110 },
     { key: "created", label: "Created", priority: 1,     estWidth: 100 },
     { key: "source",  label: "Source",  priority: 2,     estWidth: 100 },
@@ -334,6 +351,22 @@ function DesktopRow({
           </div>
         ) : null}
       </td>
+      {visibleKeys.has("regime") ? (
+        <td className="px-3 py-3">
+          {row.regime_label ? (
+            <div className="flex flex-wrap items-center gap-1">
+              <Pill tone={regimeTone(row.regime_label)}>{row.regime_label}</Pill>
+              {row.volatility_label ? (
+                <span className="font-mono text-[10.5px] text-text-3">
+                  {row.volatility_label}
+                </span>
+              ) : null}
+            </div>
+          ) : (
+            <span className="text-[11px] text-text-3">unclassified</span>
+          )}
+        </td>
+      ) : null}
       {visibleKeys.has("market") ? (
         <td className="px-3 py-3 font-mono text-[12px] text-text-2">
           {marketOf(row)}

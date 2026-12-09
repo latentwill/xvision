@@ -66,6 +66,7 @@ export type { DaemonReport } from "./types.gen/DaemonReport";
 export type { DaemonStatus } from "./types.gen/DaemonStatus";
 export type { DataSource } from "./types.gen/DataSource";
 export type { DecisionRowDto } from "./types.gen/DecisionRowDto";
+export type { DecisionTelemetry } from "./types.gen/DecisionTelemetry";
 export type { DecisionTrace } from "./types.gen/DecisionTrace";
 export type { DeploymentMetricsTick } from "./types.gen/DeploymentMetricsTick";
 export type { DeploymentMode } from "./types.gen/DeploymentMode";

@@ -29,6 +29,9 @@ export type StrategyListItem = {
   filter_count?: number;
   activation_mode?: ActivationMode;
   decision_mode?: DecisionMode;
+  has_exit_policy?: boolean;
+  has_execution_policy?: boolean;
+  veto_backend_kind?: string | null;
   asset_universe?: string[];
   execution_mode?: string;
   /// blake3 content hash (hex) of the strategy bundle — the id older
