@@ -1,15 +1,68 @@
 # xvision
 
-**Non-custodial AI trading agents.** xvision runs LLM-driven trading strategies
-against your own broker account, with explicit scope enforcement so xvision
-itself never holds your funds. An overnight optimizer mutates and
-evaluates new strategy variants automatically.
+**Deterministic-core quant trading engine, targeted LLM layer, and causal dataset factory.**
+xvision runs non-custodial trading strategies against your own broker account with a
+deterministic Rust core (indicators, 5-component regime router, decoupled exit/execution
+policies, and sub-millisecond ONNX meta-labeling), reserving LLMs for Stage-B boundary
+escalation, offline strategy synthesis, and multi-lens judging — while exporting
+leak-free SFT, DPO, PRM, and RL datasets from every stage.
 
 > ⚠️ **This is alpha software. Use at your own risk.** xvision executes real
 > trades against real money on whatever broker account you connect. The
 > non-custodial design means xvision can't drain your account, but a buggy
 > strategy or risk-engine misconfiguration absolutely can lose money. Read the
 > safety section below before connecting a non-trivial balance.
+
+## The Pivot: How xvision Uses LLMs Now
+
+xvision originally ran an LLM loop on every trading bar (`briefing → trader → risk gate → execution`).
+Starting in **v0.40.0**, the repository pivoted to a **Deterministic Core + Targeted LLMs + Causal Dataset Factory** architecture:
+
+1. **Deterministic Rust core on the hot path:**
+   - **Indicators & filters (`xvision-indicators`, `xvision-filters`):** causal closed-bar evaluation across timeframes.
+   - **5-Component Regime Router (`RegimeRouterEngine`):** classifies `trend | chop | crash | expansion` via Wilder ADX/+DI/-DI, rolling realized-volatility percentile, causal HTF slope, peak drawdown, and dwell hysteresis (with immediate crash bypass).
+   - **Decoupled Exit & Execution Policy (`ExitEngine`, `ExecutionPolicyConfig`):** deterministic trailing/stop/target exits and maker-vs-taker routing.
+   - **Sub-ms ONNX Meta-Labeling (`xvn decision-model`):** evaluates LightGBM/XGBoost `.onnx` models in-process via `ort` and sizes positions via calibrated `P(win)` curves (`quarter_kelly`, `linear`, `step`).
+2. **Targeted LLM usage where reasoning adds edge:**
+   - **Stage-B boundary escalation:** DSPy `veto_slot` or fast Vertex AI / native `genai` models are called *only* on ambiguous boundary wakeups (e.g. `onnx_p_win` inside `[boundary_low, boundary_high]`), avoiding expensive and noisy per-bar LLM calls.
+   - **Offline synthesis & 3-Lens Borda Judging:** LLMs mutate/synthesize candidate strategies and judge them blindly across three specialist lenses (Risk/Drawdown, Regime Generalization, Execution Friction) inside a 12-cell MAP-Elites `(trade_frequency × regime_profile)` archive, anchored by deterministic backtest/holdout gates.
+
+## Using xvision for Dataset Generation
+
+Because every decision, regime transition, tournament contrast, and deterministic gate verdict is recorded causally, `xvn` doubles as a **leak-free multi-modal dataset factory** for training fast decision models and fine-tuning trading/critic LLMs:
+
+1. **Dual-track causal wakeup cohorts (ONNX meta-labeling + Stage-B boundary SFT/STaR):**
+   ```bash
+   xvn optimize export-wakeups \
+     --strategy <strategy-id> \
+     --out runs/datasets/wakeups \
+     --onnx-model models/meta.onnx \
+     --boundary-low 0.40 --boundary-high 0.60
+   ```
+   Exports strictly chronological `train`/`val`/`holdout` JSONL cohorts (`validate_causal_features` blocks `next_bar_open`, `future_*`, `forward_*`, `outcome*`, `exit_*`, `target_*`) plus `boundary_*.jsonl` for ambiguous ONNX predictions.
+
+2. **Regime-Lag & Boundary Critic datasets:**
+   ```bash
+   xvn regime-router export-lag-dataset \
+     --asset BTC/USD --granularity 1h --horizon-bars 48 \
+     --out runs/datasets/regime_lag
+   ```
+   Replays the 5-component `RegimeRouterEngine` causally and compares against 24h–72h hindsight metrics (`regime_lag.jsonl`), labeling `missed_crash_lag`, `chop_whipsaw_false_trend`, `missed_expansion_lag`, `false_crash_overreaction`, and `aligned` controls.
+
+3. **DPO preference pairs & Process Reward Model (PRM) traces:**
+   ```bash
+   xvn optimize export-dpo-pairs --out runs/datasets/dpo
+   ```
+   Harvests `dpo_pairs.jsonl` and `prm_traces.jsonl` from 3-Lens tournament contrasts, MAP-Elites archive comparisons, and `JUDGE_MISMATCH` findings where deterministic backtest gates exposed judge bias.
+
+4. **v2.2 Multi-Modal Factory orchestration (SFT + DPO/PRM + CLI/MCP traces):**
+   ```bash
+   python3 scripts/xvn_dataset_v2/run_v22_factory.py \
+     --wakeups-dir runs/datasets/wakeups \
+     --regime-lag-jsonl runs/datasets/regime_lag/regime_lag.jsonl \
+     --dpo-dir runs/datasets/dpo
+   ```
+   Produces unified training tracks (`coupled_policy_sft.jsonl`, `xvn_cli_api_mcp_sft.jsonl`, `boundary_wakeups_sft.jsonl`, `regime_boundary_critic_sft.jsonl`, `meta_mutator_dpo_prm.jsonl`).
 
 ## What it does
 
@@ -25,6 +78,57 @@ evaluates new strategy variants automatically.
 - Runs an overnight optimizer that mutates seed strategies, evaluates
   variants on held-out backtests, and seals survivors as immutable lineage
   artifacts.
+
+## The Pivot: How xvision Uses LLMs Now
+
+xvision originally ran an LLM loop on every trading bar (`briefing → trader → risk gate → execution`).
+Starting in **v0.40.0**, the repository pivoted to a **Deterministic Core + Targeted LLMs + Causal Dataset Factory** architecture:
+
+1. **Deterministic Rust core on the hot path:**
+   - **Indicators & filters (`xvision-indicators`, `xvision-filters`):** causal closed-bar evaluation across timeframes.
+   - **5-Component Regime Router (`RegimeRouterEngine`):** classifies `trend | chop | crash | expansion` via Wilder ADX/+DI/-DI, rolling realized-volatility percentile, causal HTF slope, peak drawdown, and dwell hysteresis (with immediate crash bypass).
+   - **Decoupled Exit & Execution Policy (`ExitEngine`, `ExecutionPolicyConfig`):** deterministic trailing/stop/target exits and maker-vs-taker routing.
+   - **Sub-ms ONNX Meta-Labeling (`xvn decision-model`):** evaluates LightGBM/XGBoost `.onnx` models in-process via `ort` and sizes positions via calibrated `P(win)` curves (`quarter_kelly`, `linear`, `step`).
+2. **Targeted LLM usage where reasoning adds edge:**
+   - **Stage-B boundary escalation:** DSPy `veto_slot` or fast Vertex AI / native `genai` models are called *only* on ambiguous boundary wakeups (e.g. `onnx_p_win` inside `[boundary_low, boundary_high]`), avoiding expensive and noisy per-bar LLM calls.
+   - **Offline synthesis & 3-Lens Borda Judging:** LLMs mutate/synthesize candidate strategies and judge them blindly across three specialist lenses (Risk/Drawdown, Regime Generalization, Execution Friction) inside a 12-cell MAP-Elites `(trade_frequency × regime_profile)` archive, anchored by deterministic backtest/holdout gates.
+
+## Using xvision for Dataset Generation
+
+Because every decision, regime transition, tournament contrast, and deterministic gate verdict is recorded causally, `xvn` doubles as a **leak-free multi-modal dataset factory** for training fast decision models and fine-tuning trading/critic LLMs:
+
+1. **Dual-track causal wakeup cohorts (ONNX meta-labeling + Stage-B boundary SFT/STaR):**
+   ```bash
+   xvn optimize export-wakeups \
+     --strategy <strategy-id> \
+     --out runs/datasets/wakeups \
+     --onnx-model models/meta.onnx \
+     --boundary-low 0.40 --boundary-high 0.60
+   ```
+   Exports strictly chronological `train`/`val`/`holdout` JSONL cohorts (`validate_causal_features` blocks `next_bar_open`, `future_*`, `forward_*`, `outcome*`, `exit_*`, `target_*`) plus `boundary_*.jsonl` for ambiguous ONNX predictions.
+
+2. **Regime-Lag & Boundary Critic datasets:**
+   ```bash
+   xvn regime-router export-lag-dataset \
+     --asset BTC/USD --granularity 1h --horizon-bars 48 \
+     --out runs/datasets/regime_lag
+   ```
+   Replays the 5-component `RegimeRouterEngine` causally and compares against 24h–72h hindsight metrics (`regime_lag.jsonl`), labeling `missed_crash_lag`, `chop_whipsaw_false_trend`, `missed_expansion_lag`, `false_crash_overreaction`, and `aligned` controls.
+
+3. **DPO preference pairs & Process Reward Model (PRM) traces:**
+   ```bash
+   xvn optimize export-dpo-pairs --out runs/datasets/dpo
+   ```
+   Harvests `dpo_pairs.jsonl` and `prm_traces.jsonl` from 3-Lens tournament contrasts, MAP-Elites archive comparisons, and `JUDGE_MISMATCH` findings where deterministic backtest gates exposed judge bias.
+
+4. **v2.2 Multi-Modal Factory orchestration (SFT + DPO/PRM + CLI/MCP traces):**
+   ```bash
+   python3 scripts/xvn_dataset_v2/run_v22_factory.py \
+     --wakeups-dir runs/datasets/wakeups \
+     --regime-lag-jsonl runs/datasets/regime_lag/regime_lag.jsonl \
+     --dpo-dir runs/datasets/dpo
+   ```
+   Produces unified training tracks (`coupled_policy_sft.jsonl`, `xvn_cli_api_mcp_sft.jsonl`, `boundary_wakeups_sft.jsonl`, `regime_boundary_critic_sft.jsonl`, `meta_mutator_dpo_prm.jsonl`).
 
 ## What it does NOT do
 
@@ -111,14 +215,14 @@ cp .env.example .env
 # Edit .env — add at least one LLM provider key
 
 # Pull and run (the image is private — docker login ghcr.io first)
-docker pull ghcr.io/latentwill/xvision:0.39.0
+docker pull ghcr.io/latentwill/xvision:0.40.0
 docker run --rm \
   -e XVN_AUTOMIGRATE=1 \
   -e XVN_DASHBOARD_TOKEN="$(openssl rand -hex 32)" \
   -v xvision-data:/data \
   --env-file .env \
   -p 8788:8788 \
-  ghcr.io/latentwill/xvision:0.39.0
+  ghcr.io/latentwill/xvision:0.40.0
 ```
 
 Then open **http://localhost:8788?token=YOUR_TOKEN** — the `?token=` query param

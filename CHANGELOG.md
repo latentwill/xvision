@@ -12,6 +12,72 @@ container reports must match the tag pulled.
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-09
+
+### Architectural Pivot — Deterministic Core, Targeted LLMs & Causal Dataset Factory
+
+This release formalizes xvision's architectural pivot from per-bar LLM trading
+loops to a **deterministic Rust trading core with targeted LLM usage and a
+multi-modal causal dataset generation factory**:
+
+- **How LLM usage changed:** LLMs are off the per-bar hot execution path.
+  Core indicators (`xvision-indicators`), 5-component portfolio regime routing
+  (`RegimeRouterEngine`: Wilder ADX/+DI/-DI, realized-vol percentile, HTF
+  slope, peak drawdown, and dwell hysteresis with immediate crash bypass),
+  decoupled exit management (`ExitEngine`), and maker/taker execution policy
+  (`ExecutionPolicyConfig`) execute deterministically in Rust. Sub-millisecond
+  in-process ONNX meta-labeling (`ort` / LightGBM & XGBoost via
+  `xvn decision-model`) handles clear signals using calibrated `P(win)` sizing
+  curves (`quarter_kelly`, `linear`, `step`). LLMs are now focused on:
+  1. **Stage-B boundary escalation:** DSPy veto/sizing or fast Vertex AI /
+     native `genai` models invoked only on ambiguous `P(win)` boundary wakeups.
+  2. **Offline evolution & multi-lens judging:** strategy mutation, coupled
+     policy synthesis, and 3-Lens Borda tournament judging (Risk/Drawdown
+     Auditor, Regime Generalization Critic, Execution Friction Skeptic) inside
+     a 12-cell MAP-Elites `(trade_frequency × regime_profile)` archive checked
+     against deterministic backtest/holdout gates (`JUDGE_MISMATCH` tracking).
+
+### Added
+
+- **5-component Regime Router & Decoupled Exit/Execution Policy Engine** —
+  `RegimeRouterEngine` (`xvision-engine::portfolio`), `ExitEngine`,
+  `ExecutionPolicyConfig`, runtime feature flags (`xvn features`:
+  `regime_router`, `decoupled_exit_engine`, `execution_policy`), dashboard
+  `/regime-router` & `/settings/features` routes, and exit/execution authoring
+  cards.
+- **Fast Decision Models (`xvn decision-model`)** — sub-ms in-process ONNX
+  meta-labeling (`ort`) with sidecar `.onnx.meta.json` feature/embargo
+  validation, Quarter-Kelly/linear/step sizing curves, and local Google Vertex
+  AI ADC/gcloud auth support (`vertex_auth.rs`).
+- **MAP-Elites & 3-Lens Tournament Judging** — 12-cell `(trade_frequency ×
+  regime_profile)` archive (`map_elites.rs`) paired with specialist Borda judges
+  and deterministic holdout verification.
+- **Multi-Modal Causal Dataset Generation Factory** —
+  - `xvn optimize export-wakeups`: dual-track causal wakeup exporter
+    (`--onnx-model`, `--boundary-low`, `--boundary-high`, `--maker-bps`,
+    `--spread-bps`) enforcing `validate_causal_features` anti-leakage checks
+    and chronological `train`/`val`/`holdout` splits.
+  - `xvn regime-router export-lag-dataset`: causal vs 24h–72h hindsight
+    `RegimeLagRecord` exporter labeling `missed_crash_lag`,
+    `chop_whipsaw_false_trend`, `missed_expansion_lag`,
+    `false_crash_overreaction`, and `aligned` controls.
+  - `xvn optimize export-dpo-pairs`: automatic DPO preference pairs
+    (`dpo_pairs.jsonl`) and step-level PRM traces (`prm_traces.jsonl`) from
+    `autooptimizer_tournament_contrasts`, `autooptimizer_map_elites` archive
+    contrasts, and `JUDGE_MISMATCH` findings.
+  - `scripts/xvn_dataset_v2/run_v22_factory.py`: v2.2 orchestrator combining
+    Rust-exported boundary wakeups, regime-lag records, and DPO/PRM pairs with
+    coupled strategy-policy SFT and CLI/API/MCP multi-turn traces.
+
+### Changed
+
+- **Hot-path execution & indicators** — extracted unified `xvision-indicators`
+  crate and moved regime routing, exit management, and order-type routing to
+  deterministic Rust hooks gated by runtime feature flags.
+- **CLI & API surfaces** — added `xvn decision-model`, `xvn features`,
+  `xvn regime-router`, and expanded `xvn optimize` with `export-dpo-pairs`
+  and dual-track `export-wakeups` flags.
+
 ### Fixed
 
 - **0.39.0 runtime documentation** — setup examples and the architecture
