@@ -151,6 +151,7 @@ mod tests {
                 low: close_price,
                 close: close_price,
                 volume: 1_000.0,
+                ..Default::default()
             })
             .collect();
         MarketSnapshot {
@@ -182,6 +183,7 @@ mod tests {
                 low: 100.0,
                 close: 100.0,
                 volume: 1_000.0,
+                ..Default::default()
             })
             .collect();
         bars.extend((0..30).map(|_| Ohlcv {
@@ -191,6 +193,7 @@ mod tests {
             low: 200.0,
             close: 200.0,
             volume: 1_000.0,
+            ..Default::default()
         }));
         MarketSnapshot {
             cycle_id: Uuid::new_v4(),

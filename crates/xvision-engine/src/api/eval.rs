@@ -2474,7 +2474,8 @@ async fn dispatch_from_provider(xvn_home: &Path, entry: &ProviderEntry) -> ApiRe
     // `provider check` uses, so a fresh `docker exec xvn-app xvn ...` (no key
     // bridged into env) still finds the key persisted in
     // `$XVN_HOME/secrets/providers.toml`. Env wins when both are present.
-    let api_key = if entry.api_key_env.is_empty() {
+    let is_vertex = crate::providers::is_vertex_ai_endpoint(&entry.base_url);
+    let api_key = if entry.api_key_env.is_empty() && !is_vertex {
         String::new()
     } else {
         crate::api::settings::providers::resolve_provider_key_value(xvn_home, entry)
@@ -4241,6 +4242,11 @@ fn market_bars_to_ohlcv(bars: Vec<xvision_data::alpaca::MarketBar>) -> Vec<Ohlcv
             low: b.low,
             close: b.close,
             volume: b.volume,
+            funding_rate_8h: b.funding_rate_8h,
+            open_interest: b.open_interest,
+            mark_price: b.mark_price,
+            mark_index_basis: b.mark_index_basis,
+            long_short_ratio: b.long_short_ratio,
         })
         .collect()
 }
@@ -7063,10 +7069,12 @@ mod tests {
             entry_rules: vec![EntryRule {
                 signal_name: "gate".into(),
                 direction: EntryDirection::Long,
+                conditions: None,
             }],
             close_policies: vec![ClosePolicy::TimeExit { bars: 10 }],
             entry_session_utc: None,
             veto_slot: None,
+            veto_backend: None,
         });
 
         let (dispatch, findings_model) = build_eval_dispatch(&ctx, &strategy, &[], None).await.unwrap();

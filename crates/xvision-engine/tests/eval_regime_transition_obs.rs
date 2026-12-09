@@ -101,6 +101,7 @@ fn regime_crossing_bars() -> Vec<Ohlcv> {
             low: 99.5,
             close: 100.0,
             volume: 1_000.0,
+            ..Default::default()
         });
     }
 
@@ -117,6 +118,7 @@ fn regime_crossing_bars() -> Vec<Ohlcv> {
             low: c - 1.0,
             close: c,
             volume: 2_000.0,
+            ..Default::default()
         });
     }
 
@@ -132,6 +134,7 @@ fn to_market_bars(bars: &[Ohlcv]) -> Vec<MarketBar> {
             low: b.low,
             close: b.close,
             volume: b.volume,
+            ..Default::default()
         })
         .collect()
 }

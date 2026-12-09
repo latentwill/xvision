@@ -569,6 +569,7 @@ pub async fn build_run_payload_with(
                     low: *l,
                     close: *c,
                     volume: *v,
+                    ..Default::default()
                 })
                 .collect();
             if bars.len() > MAX_BARS {
@@ -2011,6 +2012,7 @@ mod baseline_tests {
             low: close - 1.0,
             close,
             volume: 1_000.0,
+            ..Default::default()
         }
     }
 

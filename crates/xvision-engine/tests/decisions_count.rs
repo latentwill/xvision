@@ -205,6 +205,7 @@ fn daily_bars(count: usize) -> Vec<Ohlcv> {
                 low: px - 250.0,
                 close: px + 50.0,
                 volume: 1_000.0 + i as f64,
+                ..Default::default()
             }
         })
         .collect()
@@ -579,6 +580,7 @@ async fn mechanistic_daily_strategy_fires_on_05z_bars() {
                 low: close - 1.0,
                 close,
                 volume: 1_000.0,
+                ..Default::default()
             }
         })
         .collect();
@@ -613,10 +615,12 @@ async fn mechanistic_daily_strategy_fires_on_05z_bars() {
         entry_rules: vec![EntryRule {
             signal_name: "trend_follow".into(),
             direction: EntryDirection::Long,
+            conditions: None,
         }],
         close_policies: vec![ClosePolicy::TimeExit { bars: 3 }],
         entry_session_utc: None,
         veto_slot: None,
+        veto_backend: None,
     });
 
     let mut run = Run::new_queued(

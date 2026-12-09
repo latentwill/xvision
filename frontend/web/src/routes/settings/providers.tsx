@@ -98,6 +98,16 @@ const KIND_OPTIONS: ReadonlyArray<KindOption> = [
     keyHelp: "Google AI Studio key (AIza…).",
   },
   {
+    value: "vertex-ai",
+    label: "Google Vertex AI (Cloud Credits)",
+    wireKind: "openai-compat",
+    defaultName: "vertex-ai",
+    defaultBaseUrl:
+      "https://aiplatform.googleapis.com/v1/projects/gen-lang-client-0394571659/locations/global/endpoints/openapi",
+    isCustom: false,
+    keyHelp: "Optional — leave blank to use local ADC / gcloud OAuth2 credits.",
+  },
+  {
     value: "nous-research",
     label: "Nous Research",
     wireKind: "openai-compat",
@@ -148,7 +158,14 @@ const KIND_OPTIONS: ReadonlyArray<KindOption> = [
 ];
 
 function keyRequired(meta: KindOption, baseUrl: string): boolean {
-  if (meta.value === "ollama" || meta.value === "llama-cpp" || meta.value === "vllm") return false;
+  if (
+    meta.value === "vertex-ai" ||
+    meta.value === "ollama" ||
+    meta.value === "llama-cpp" ||
+    meta.value === "vllm"
+  ) {
+    return false;
+  }
   if (meta.value === "custom" && /localhost|127\.0\.0\.1/.test(baseUrl)) {
     return false;
   }

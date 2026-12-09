@@ -261,6 +261,8 @@ pub enum Command {
     ///   xvn config get autoresearch.promotion_epsilon
     ///   xvn config set autoresearch.promotion_epsilon 0.02
     Config(commands::config::ConfigCmd),
+    /// Configure, test, train, and attach fast decision models (ONNX meta-labeling + local Vertex AI).
+    DecisionModel(commands::decision_model::DecisionModelCmd),
 }
 
 impl Cli {
@@ -367,6 +369,7 @@ impl Cli {
                 .map_err(Into::into),
             Command::Update(cmd) => commands::update::run(cmd).await.map_err(Into::into),
             Command::Config(cmd) => commands::config::run(cmd).await.map_err(Into::into),
+            Command::DecisionModel(cmd) => commands::decision_model::run(cmd).await.map_err(Into::into),
         }
     }
 }

@@ -3,7 +3,7 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use reqwest::{Client, StatusCode};
 use serde::{de::Error as _, Serialize};
@@ -81,6 +81,7 @@ struct KlineQuery<'a> {
 
 pub struct AsterBarsFetcher {
     http: Client,
+    base_url: String,
     klines_url: String,
     limiter: Option<DefaultDirectRateLimiter>,
 }
@@ -99,9 +100,11 @@ impl AsterBarsFetcher {
     }
 
     pub fn with_client(http: Client, base_url: impl Into<String>, rpm: u32) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
         Self {
             http,
-            klines_url: format!("{}/fapi/v1/klines", base_url.into().trim_end_matches('/')),
+            klines_url: format!("{base_url}/fapi/v1/klines"),
+            base_url,
             limiter: NonZeroU32::new(rpm)
                 .map(|rpm| RateLimiter::direct(Quota::per_minute(rpm).allow_burst(NonZeroU32::MIN))),
         }
@@ -195,6 +198,7 @@ impl AsterBarsFetcher {
                     low: number(3)?,
                     close: number(4)?,
                     volume: number(5)?,
+                    ..Default::default()
                 });
             }
             if rows.len() < ASTER_MAX_KLINES_LIMIT || next_cursor <= query.start_time {
@@ -205,6 +209,357 @@ impl AsterBarsFetcher {
         bars.sort_by_key(|bar| bar.timestamp);
         bars.dedup_by_key(|bar| bar.timestamp);
         Ok(bars)
+    }
+
+    async fn get_json_checked(&self, url: &str, query: &[(&str, String)]) -> Result<Value, FetchError> {
+        if let Some(limiter) = &self.limiter {
+            limiter.until_ready().await;
+        }
+        let response = self
+            .http
+            .get(url)
+            .query(query)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?;
+        if matches!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::IM_A_TEAPOT
+        ) {
+            let retry_after_secs = response
+                .headers()
+                .get("Retry-After")
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .unwrap_or(60);
+            return Err(FetchError::RateLimited { retry_after_secs });
+        }
+        let response = response.error_for_status()?;
+        Ok(serde_json::from_slice(&response.bytes().await?)?)
+    }
+
+    /// Fetch historical 8h funding rate settlements in `[start - 8h, end)`.
+    pub async fn fetch_funding_rates(
+        &self,
+        asset: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, f64)>, FetchError> {
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        let symbol = aster_symbol_for(asset)?;
+        let url = format!("{}/fapi/v1/fundingRate", self.base_url);
+        let lookback_start = start - ChronoDuration::hours(8);
+        let end_ms = end.timestamp_millis();
+        let mut cursor_ms = lookback_start.timestamp_millis();
+        let mut out = Vec::new();
+        while cursor_ms <= end_ms {
+            let val = self
+                .get_json_checked(
+                    &url,
+                    &[
+                        ("symbol", symbol.clone()),
+                        ("startTime", cursor_ms.to_string()),
+                        ("endTime", end_ms.to_string()),
+                        ("limit", "1000".to_string()),
+                    ],
+                )
+                .await?;
+            let rows = val
+                .as_array()
+                .ok_or_else(|| invalid("fundingRate response is not an array"))?;
+            let mut max_ts = cursor_ms;
+            for row in rows {
+                let Some(ts_ms) = row.get("fundingTime").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let Some(ts) = DateTime::from_timestamp_millis(ts_ms) else {
+                    continue;
+                };
+                let Some(rate) = row.get("fundingRate").and_then(aster_number) else {
+                    continue;
+                };
+                max_ts = max_ts.max(ts_ms.saturating_add(1));
+                if ts <= end {
+                    out.push((ts, rate));
+                }
+            }
+            if rows.len() < 1000 || max_ts <= cursor_ms {
+                break;
+            }
+            cursor_ms = max_ts;
+        }
+        out.sort_by_key(|(ts, _)| *ts);
+        out.dedup_by_key(|(ts, _)| *ts);
+        Ok(out)
+    }
+
+    async fn fetch_aux_kline_closes(
+        &self,
+        endpoint: &str,
+        key_name: &str,
+        key_val: &str,
+        granularity: BarGranularity,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, f64)>, FetchError> {
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        let interval = aster_interval_for(granularity)?;
+        let interval_ms = (granularity.seconds() * 1000) as i64;
+        let end_ms = end.timestamp_millis() - i64::from(end.timestamp_subsec_nanos() % 1_000_000 == 0);
+        let url = format!("{}/fapi/v1/{endpoint}", self.base_url);
+        let mut cursor_ms = start.timestamp_millis();
+        let mut out = Vec::new();
+        while cursor_ms <= end_ms {
+            let val = self
+                .get_json_checked(
+                    &url,
+                    &[
+                        (key_name, key_val.to_string()),
+                        ("interval", interval.to_string()),
+                        ("startTime", cursor_ms.to_string()),
+                        ("endTime", end_ms.to_string()),
+                        ("limit", ASTER_MAX_KLINES_LIMIT.to_string()),
+                    ],
+                )
+                .await?;
+            let rows = val
+                .as_array()
+                .ok_or_else(|| invalid(format!("{endpoint} response is not an array")))?;
+            let mut next_cursor = cursor_ms;
+            for row in rows {
+                let Some(arr) = row.as_array() else { continue };
+                let Some(ts_ms) = arr.first().and_then(Value::as_i64) else {
+                    continue;
+                };
+                let Some(ts) = DateTime::from_timestamp_millis(ts_ms) else {
+                    continue;
+                };
+                let close_ms = arr.get(6).and_then(Value::as_i64).unwrap_or(ts_ms + interval_ms - 1);
+                let next = if interval == "1M" {
+                    close_ms.saturating_add(1)
+                } else {
+                    ts_ms + interval_ms
+                };
+                next_cursor = next_cursor.max(next);
+                if ts >= start && ts < end {
+                    if let Some(close) = arr.get(4).and_then(aster_number) {
+                        out.push((ts, close));
+                    }
+                }
+            }
+            if rows.len() < ASTER_MAX_KLINES_LIMIT || next_cursor <= cursor_ms {
+                break;
+            }
+            cursor_ms = next_cursor;
+        }
+        out.sort_by_key(|(ts, _)| *ts);
+        out.dedup_by_key(|(ts, _)| *ts);
+        Ok(out)
+    }
+
+    pub async fn fetch_mark_price_klines(
+        &self,
+        asset: &str,
+        granularity: BarGranularity,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, f64)>, FetchError> {
+        let symbol = aster_symbol_for(asset)?;
+        self.fetch_aux_kline_closes("markPriceKlines", "symbol", &symbol, granularity, start, end)
+            .await
+    }
+
+    pub async fn fetch_index_price_klines(
+        &self,
+        asset: &str,
+        granularity: BarGranularity,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, f64)>, FetchError> {
+        let symbol = aster_symbol_for(asset)?;
+        self.fetch_aux_kline_closes("indexPriceKlines", "pair", &symbol, granularity, start, end)
+            .await
+    }
+
+    /// Fetch historical open interest USD notional series.
+    pub async fn fetch_open_interest_hist(
+        &self,
+        asset: &str,
+        granularity: BarGranularity,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, f64)>, FetchError> {
+        if end <= start {
+            return Ok(Vec::new());
+        }
+        let Some(period) = oi_period_for(granularity) else {
+            return Ok(Vec::new());
+        };
+        let symbol = aster_symbol_for(asset)?;
+        let url = format!("{}/futures/data/openInterestHist", self.base_url);
+        let lookback_start = start - ChronoDuration::hours(2);
+        let end_ms = end.timestamp_millis();
+        let mut cursor_ms = lookback_start.timestamp_millis();
+        let mut out = Vec::new();
+        while cursor_ms <= end_ms {
+            let val = self
+                .get_json_checked(
+                    &url,
+                    &[
+                        ("symbol", symbol.clone()),
+                        ("period", period.to_string()),
+                        ("startTime", cursor_ms.to_string()),
+                        ("endTime", end_ms.to_string()),
+                        ("limit", "500".to_string()),
+                    ],
+                )
+                .await?;
+            let rows = val
+                .as_array()
+                .ok_or_else(|| invalid("openInterestHist response is not an array"))?;
+            let mut max_ts = cursor_ms;
+            for row in rows {
+                let Some(ts_ms) = row.get("timestamp").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let Some(ts) = DateTime::from_timestamp_millis(ts_ms) else {
+                    continue;
+                };
+                let Some(oi) = row.get("sumOpenInterestValue").and_then(aster_number) else {
+                    continue;
+                };
+                max_ts = max_ts.max(ts_ms.saturating_add(1));
+                if ts <= end {
+                    out.push((ts, oi));
+                }
+            }
+            if rows.len() < 500 || max_ts <= cursor_ms {
+                break;
+            }
+            cursor_ms = max_ts;
+        }
+        out.sort_by_key(|(ts, _)| *ts);
+        out.dedup_by_key(|(ts, _)| *ts);
+        Ok(out)
+    }
+
+    /// Fetch OHLCV bars and enrich them causally with funding rate, open
+    /// interest, mark price, and mark/index basis. Aux endpoints are
+    /// best-effort: OHLCV bars are always returned even if a perps endpoint
+    /// is unavailable or omits historical coverage.
+    pub async fn fetch_bars_with_perps(
+        &self,
+        asset: &str,
+        granularity: BarGranularity,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<MarketBar>, FetchError> {
+        let mut bars = self.fetch_bars(asset, granularity, start, end).await?;
+        if bars.is_empty() {
+            return Ok(bars);
+        }
+        let (funding_res, oi_res, mark_res, index_res) = tokio::join!(
+            self.fetch_funding_rates(asset, start, end),
+            self.fetch_open_interest_hist(asset, granularity, start, end),
+            self.fetch_mark_price_klines(asset, granularity, start, end),
+            self.fetch_index_price_klines(asset, granularity, start, end),
+        );
+        let funding = funding_res.unwrap_or_else(|e| {
+            tracing::debug!(asset, error = %e, "historical fundingRate fetch failed; continuing without");
+            Vec::new()
+        });
+        let oi = oi_res.unwrap_or_else(|e| {
+            tracing::debug!(asset, error = %e, "historical openInterestHist fetch failed; continuing without");
+            Vec::new()
+        });
+        let mark = mark_res.unwrap_or_else(|e| {
+            tracing::debug!(asset, error = %e, "historical markPriceKlines fetch failed; continuing without");
+            Vec::new()
+        });
+        let index = index_res.unwrap_or_else(|e| {
+            tracing::debug!(asset, error = %e, "historical indexPriceKlines fetch failed; continuing without");
+            Vec::new()
+        });
+        enrich_bars_with_perps(&mut bars, &funding, &oi, &mark, &index);
+        Ok(bars)
+    }
+}
+
+fn oi_period_for(granularity: BarGranularity) -> Option<&'static str> {
+    use BarGranularityUnit::*;
+    match (granularity.amount(), granularity.unit()) {
+        (5, Minute) | (1, Minute) | (3, Minute) => Some("5m"),
+        (15, Minute) => Some("15m"),
+        (30, Minute) => Some("30m"),
+        (1, Hour) => Some("1h"),
+        (2, Hour) => Some("2h"),
+        (4, Hour) => Some("4h"),
+        (6, Hour) | (8, Hour) => Some("6h"),
+        (12, Hour) => Some("12h"),
+        (1, Day) => Some("1d"),
+        _ => None,
+    }
+}
+
+/// Causally align perps series onto `bars` (zero lookahead).
+///
+/// * `funding` and `open_interest`: forward-fill the most recent reading with
+///   `ts <= bar.timestamp` (up to 24h staleness).
+/// * `mark_prices` and `index_prices`: matched at exact `bar.timestamp`, and
+///   `mark_index_basis = (mark - index) / index` when `index > 0.0`.
+pub fn enrich_bars_with_perps(
+    bars: &mut [MarketBar],
+    funding: &[(DateTime<Utc>, f64)],
+    open_interest: &[(DateTime<Utc>, f64)],
+    mark_prices: &[(DateTime<Utc>, f64)],
+    index_prices: &[(DateTime<Utc>, f64)],
+) {
+    let max_staleness = ChronoDuration::hours(24);
+
+    let mut funding_sorted = funding.to_vec();
+    funding_sorted.sort_by_key(|(ts, _)| *ts);
+
+    let mut oi_sorted = open_interest.to_vec();
+    oi_sorted.sort_by_key(|(ts, _)| *ts);
+
+    let mark_map: std::collections::HashMap<DateTime<Utc>, f64> =
+        mark_prices.iter().copied().collect();
+    let index_map: std::collections::HashMap<DateTime<Utc>, f64> =
+        index_prices.iter().copied().collect();
+
+    let mut f_idx = 0usize;
+    let mut oi_idx = 0usize;
+
+    for bar in bars.iter_mut() {
+        while f_idx + 1 < funding_sorted.len() && funding_sorted[f_idx + 1].0 <= bar.timestamp {
+            f_idx += 1;
+        }
+        if let Some(&(fts, rate)) = funding_sorted.get(f_idx) {
+            if fts <= bar.timestamp && bar.timestamp - fts <= max_staleness {
+                bar.funding_rate_8h = Some(rate);
+            }
+        }
+
+        while oi_idx + 1 < oi_sorted.len() && oi_sorted[oi_idx + 1].0 <= bar.timestamp {
+            oi_idx += 1;
+        }
+        if let Some(&(oits, oi)) = oi_sorted.get(oi_idx) {
+            if oits <= bar.timestamp && bar.timestamp - oits <= max_staleness {
+                bar.open_interest = Some(oi);
+            }
+        }
+
+        if let Some(&mark) = mark_map.get(&bar.timestamp) {
+            bar.mark_price = Some(mark);
+            if let Some(&index) = index_map.get(&bar.timestamp) {
+                if index > 0.0 && index.is_finite() && mark.is_finite() {
+                    bar.mark_index_basis = Some((mark - index) / index);
+                }
+            }
+        }
     }
 }
 
@@ -407,5 +762,102 @@ mod tests {
             mock.assert_async().await;
             mock.remove_async().await;
         }
+    }
+
+    #[test]
+    fn enrich_bars_with_perps_aligns_causally_without_lookahead() {
+        let mut bars = vec![
+            MarketBar {
+                timestamp: ts(0),
+                close: 100.0,
+                ..Default::default()
+            },
+            MarketBar {
+                timestamp: ts(60_000),
+                close: 101.0,
+                ..Default::default()
+            },
+            MarketBar {
+                timestamp: ts(120_000),
+                close: 102.0,
+                ..Default::default()
+            },
+        ];
+        // Funding starts at ts(60_000) so ts(0) must remain None (no lookahead!).
+        let funding = vec![(ts(60_000), 0.0005), (ts(180_000), 0.0099)];
+        let oi = vec![(ts(0), 1_000_000.0), (ts(120_000), 1_250_000.0)];
+        let mark = vec![(ts(60_000), 101.5), (ts(120_000), 102.0)];
+        let index = vec![(ts(60_000), 100.0)];
+
+        enrich_bars_with_perps(&mut bars, &funding, &oi, &mark, &index);
+
+        assert_eq!(bars[0].funding_rate_8h, None);
+        assert_eq!(bars[0].open_interest, Some(1_000_000.0));
+        assert_eq!(bars[0].mark_price, None);
+        assert_eq!(bars[0].mark_index_basis, None);
+
+        assert_eq!(bars[1].funding_rate_8h, Some(0.0005));
+        assert_eq!(bars[1].open_interest, Some(1_000_000.0));
+        assert_eq!(bars[1].mark_price, Some(101.5));
+        assert!((bars[1].mark_index_basis.unwrap() - 0.015).abs() < 1e-12);
+
+        assert_eq!(bars[2].funding_rate_8h, Some(0.0005));
+        assert_eq!(bars[2].open_interest, Some(1_250_000.0));
+        assert_eq!(bars[2].mark_price, Some(102.0));
+        assert_eq!(bars[2].mark_index_basis, None);
+    }
+
+    #[tokio::test]
+    async fn fetch_bars_with_perps_populates_perps_and_degrades_gracefully() {
+        let mut server = Server::new_async().await;
+        let klines = server
+            .mock("GET", "/fapi/v1/klines")
+            .match_query(Matcher::Any)
+            .with_body(json!([row(0), row(1)]).to_string())
+            .create_async()
+            .await;
+        let funding = server
+            .mock("GET", "/fapi/v1/fundingRate")
+            .match_query(Matcher::Any)
+            .with_body(json!([{"fundingTime": 0, "fundingRate": "0.00025"}]).to_string())
+            .create_async()
+            .await;
+        let mark = server
+            .mock("GET", "/fapi/v1/markPriceKlines")
+            .match_query(Matcher::Any)
+            .with_body(json!([[0, "4", "5", "2", "100.5", "0", STEP - 1]]).to_string())
+            .create_async()
+            .await;
+        let index = server
+            .mock("GET", "/fapi/v1/indexPriceKlines")
+            .match_query(Matcher::Any)
+            .with_body(json!([[0, "4", "5", "2", "100.0", "0", STEP - 1]]).to_string())
+            .create_async()
+            .await;
+        // Simulate missing openInterestHist endpoint (404): bars must still load!
+        let oi = server
+            .mock("GET", "/futures/data/openInterestHist")
+            .match_query(Matcher::Any)
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let fetcher = AsterBarsFetcher::with_rate_limit_rpm(server.url(), 0);
+        let bars = fetcher
+            .fetch_bars_with_perps("BTC/USDT", BarGranularity::Minute1, ts(0), ts(2 * STEP))
+            .await
+            .unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].funding_rate_8h, Some(0.00025));
+        assert_eq!(bars[1].funding_rate_8h, Some(0.00025));
+        assert_eq!(bars[0].mark_price, Some(100.5));
+        assert!((bars[0].mark_index_basis.unwrap() - 0.005).abs() < 1e-12);
+        assert_eq!(bars[0].open_interest, None);
+
+        klines.assert_async().await;
+        funding.assert_async().await;
+        mark.assert_async().await;
+        index.assert_async().await;
+        oi.assert_async().await;
     }
 }

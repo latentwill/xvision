@@ -24,6 +24,8 @@ pub struct PerpSnapshot {
     pub open_interest: f64,
     /// Venue mark price.
     pub mark_price: f64,
+    /// `(mark_price - index_price) / index_price` when index/oracle price is present.
+    pub mark_index_basis: Option<f64>,
 }
 
 /// Hyperliquid asset-context wire shape (string-typed numerics).
@@ -34,6 +36,8 @@ struct AssetCtx {
     open_interest: String,
     #[serde(rename = "markPx")]
     mark_px: String,
+    #[serde(rename = "oraclePx", default)]
+    oracle_px: Option<String>,
 }
 
 /// Parse a single Hyperliquid asset-context JSON object into a
@@ -42,10 +46,18 @@ struct AssetCtx {
 /// fields stay `None`/stale rather than erroring the decision cycle).
 pub fn parse_perp_snapshot(body: &str) -> Option<PerpSnapshot> {
     let ctx: AssetCtx = serde_json::from_str(body).ok()?;
+    let mark_price: f64 = ctx.mark_px.parse().ok()?;
+    let mark_index_basis = ctx
+        .oracle_px
+        .as_deref()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|&oracle| oracle > 0.0 && oracle.is_finite() && mark_price.is_finite())
+        .map(|oracle| (mark_price - oracle) / oracle);
     Some(PerpSnapshot {
         funding_rate: ctx.funding.parse().ok()?,
         open_interest: ctx.open_interest.parse().ok()?,
-        mark_price: ctx.mark_px.parse().ok()?,
+        mark_price,
+        mark_index_basis,
     })
 }
 
@@ -87,11 +99,43 @@ pub fn parse_aster_perp_snapshot(premium_index_body: &str, open_interest_body: &
     let mark_price = aster_number(premium.get("markPrice")?)?;
     let funding_rate = aster_number(premium.get("lastFundingRate")?)?;
     let open_interest = aster_number(interest.get("openInterest")?)? * mark_price;
+    let mark_index_basis = premium
+        .get("indexPrice")
+        .and_then(aster_number)
+        .filter(|&index| index > 0.0)
+        .map(|index| (mark_price - index) / index);
     open_interest.is_finite().then_some(PerpSnapshot {
         funding_rate,
         open_interest,
         mark_price,
+        mark_index_basis,
     })
+}
+
+/// Best-effort live snapshot with a 3-second cap: queries Aster FAPI first and
+/// falls back to Hyperliquid if unavailable.
+pub async fn fetch_live_perp_snapshot(
+    client: &reqwest::Client,
+    symbol: &str,
+    aster_base_url: Option<&str>,
+) -> Option<PerpSnapshot> {
+    let base = aster_base_url.unwrap_or(crate::aster_bars::ASTER_MAINNET_FAPI);
+    let fut = async {
+        if let Some(snap) = fetch_aster_perp_snapshot(client, base, symbol).await {
+            return Some(snap);
+        }
+        let bare = symbol
+            .split(['/', '-'])
+            .next()
+            .unwrap_or(symbol)
+            .trim()
+            .to_ascii_uppercase();
+        fetch_perp_snapshot(client, &bare).await
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Read both sides of an Aster snapshot; never publish a partial reading.
@@ -191,6 +235,7 @@ mod tests {
             funding_rate: 0.0003,
             open_interest: 12_000_000.0,
             mark_price: 61_000.0,
+            mark_index_basis: None,
         };
         let mut panel = OnchainPanel::default();
         apply_to_onchain(&snap, &mut panel);
@@ -198,5 +243,18 @@ mod tests {
         assert_eq!(panel.open_interest_usd, Some(12_000_000.0));
         // Mark price is not a panel field — must remain untouched elsewhere.
         assert_eq!(panel.long_short_ratio, None);
+    }
+
+    #[test]
+    fn computes_mark_index_basis_for_aster_and_hyperliquid() {
+        let aster_premium =
+            r#"{"lastFundingRate":"0.0001","markPrice":"50250.0","indexPrice":"50000.0"}"#;
+        let aster = parse_aster_perp_snapshot(aster_premium, INTEREST).unwrap();
+        assert!((aster.mark_index_basis.unwrap() - 0.005).abs() < 1e-12);
+
+        let hl_body =
+            r#"{ "funding": "0.0001", "openInterest": "100", "markPx": "49900.0", "oraclePx": "50000.0" }"#;
+        let hl = parse_perp_snapshot(hl_body).unwrap();
+        assert!((hl.mark_index_basis.unwrap() - (-0.002)).abs() < 1e-12);
     }
 }

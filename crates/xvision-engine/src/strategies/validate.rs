@@ -62,6 +62,8 @@ pub enum ValidationError {
     MechanisticEntryRulesMissing,
     #[error("mechanistic strategy's mechanistic_config must have at least one entry rule or close policy")]
     MechanisticConfigEmpty,
+    #[error("mechanistic condition tree invalid: {0}")]
+    InvalidMechanisticCondition(String),
     #[error("slot '{role}' has both `checkpoint` and `model_override` set; they are mutually exclusive")]
     CheckpointAndModelOverrideConflict { role: String },
     #[error(
@@ -89,7 +91,7 @@ pub enum ValidationError {
 
 pub fn validate_strategy(b: &Strategy) -> Result<(), ValidationError> {
     if b.decision_mode == DecisionMode::Mechanistic {
-        match b.mechanistic_config.as_ref() {
+        let cfg = match b.mechanistic_config.as_ref() {
             None => return Err(ValidationError::MechanisticConfigMissing),
             Some(cfg) if cfg.entry_rules.is_empty() => {
                 if cfg.close_policies.is_empty() {
@@ -97,7 +99,35 @@ pub fn validate_strategy(b: &Strategy) -> Result<(), ValidationError> {
                 }
                 return Err(ValidationError::MechanisticEntryRulesMissing);
             }
-            _ => {}
+            Some(cfg) => cfg,
+        };
+        let tf = b
+            .filter
+            .as_ref()
+            .map(|f| f.timeframe.clone())
+            .unwrap_or_else(|| xvision_filters::Timeframe::new("1m"));
+        for rule in &cfg.entry_rules {
+            if let Some(tree) = &rule.conditions {
+                xvision_filters::validate_condition_tree(tree, &tf).map_err(|e| {
+                    ValidationError::InvalidMechanisticCondition(format!(
+                        "entry rule '{}': {e}",
+                        rule.signal_name
+                    ))
+                })?;
+            }
+        }
+        for (idx, policy) in cfg.close_policies.iter().enumerate() {
+            if let crate::strategies::ClosePolicy::SignalExit {
+                conditions: Some(tree),
+                ..
+            } = policy
+            {
+                xvision_filters::validate_condition_tree(tree, &tf).map_err(|e| {
+                    ValidationError::InvalidMechanisticCondition(format!(
+                        "close policy[{idx}]: {e}"
+                    ))
+                })?;
+            }
         }
         return validate_common(b);
     }
@@ -1390,10 +1420,12 @@ mod preflight_tests {
             entry_rules: vec![EntryRule {
                 signal_name: "gate".into(),
                 direction: EntryDirection::Long,
+                conditions: None,
             }],
             close_policies: vec![ClosePolicy::StopLoss { pct: 2.0 }],
             entry_session_utc: None,
             veto_slot: None,
+            veto_backend: None,
         });
         s.agents.clear();
         s.trader_slot = None;
@@ -1410,6 +1442,7 @@ mod preflight_tests {
             close_policies: vec![ClosePolicy::StopLoss { pct: 2.0 }],
             entry_session_utc: None,
             veto_slot: None,
+            veto_backend: None,
         });
         s.agents.clear();
         s.trader_slot = None;

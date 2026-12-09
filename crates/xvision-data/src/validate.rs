@@ -493,6 +493,7 @@ mod tests {
             low: l,
             close: c,
             volume: v,
+            ..Default::default()
         }
     }
 

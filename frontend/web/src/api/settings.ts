@@ -59,6 +59,7 @@ export const settingsKeys = {
   memory: () => [...settingsKeys.all, "memory"] as const,
   memoryStatus: () => [...settingsKeys.all, "memory", "status"] as const,
   profile: () => [...settingsKeys.all, "profile"] as const,
+  decisionModels: () => [...settingsKeys.all, "decision-models"] as const,
   providers: () => [...settingsKeys.all, "providers"] as const,
   providerModels: (name: string) =>
     [...settingsKeys.all, "providers", name, "models"] as const,
@@ -825,4 +826,110 @@ export function dangerFactoryReset(
     method: "POST",
     body: JSON.stringify({ confirm: typedPhrase }),
   });
+}
+
+// ─── Decision models (ONNX meta-labeling + local Google Vertex AI) ─────────
+
+export type DecisionModelBackendKind =
+  | "onnx_meta_model"
+  | "vertex_ai"
+  | "dspy_llm";
+
+export type VertexAiDecisionConfig = {
+  enabled: boolean;
+  gcp_project: string;
+  location: string;
+  gcp_account?: string | null;
+  model: string;
+  use_cloud_credits_adc: boolean;
+};
+
+export type DecisionModelsConfig = {
+  enabled: boolean;
+  default_backend: DecisionModelBackendKind;
+  default_threshold: number;
+  default_sizing_curve: string;
+  onnx_models_dir?: string | null;
+  vertex_ai: VertexAiDecisionConfig;
+};
+
+export type VertexAuthStatus = {
+  available: boolean;
+  source: string;
+  detected_project?: string | null;
+  detected_account?: string | null;
+};
+
+export type OnnxMetaModelInfo = {
+  name: string;
+  path: string;
+  strategy_id?: string | null;
+  model_type: string;
+  feature_count: number;
+  embargo_hours: number;
+  oof_auc?: number | null;
+  oof_brier?: number | null;
+  recommended_threshold?: number | null;
+  train_count: number;
+  trained_at?: string | null;
+};
+
+export type DecisionModelsSnapshot = {
+  config: DecisionModelsConfig;
+  vertex_auth: VertexAuthStatus;
+  vertex_provider_registered: boolean;
+  onnx_models: OnnxMetaModelInfo[];
+  onnx_models_dir: string;
+};
+
+export type UpdateDecisionModelsRequest = {
+  enabled?: boolean;
+  default_backend?: DecisionModelBackendKind;
+  default_threshold?: number;
+  default_sizing_curve?: string;
+  onnx_models_dir?: string;
+  vertex_ai?: VertexAiDecisionConfig;
+  register_vertex_provider?: boolean;
+};
+
+export type TestVertexDecisionModelRequest = {
+  gcp_project?: string;
+  location?: string;
+  gcp_account?: string | null;
+  model?: string;
+};
+
+export type TestVertexDecisionModelReport = {
+  ok: boolean;
+  model: string;
+  endpoint: string;
+  latency_ms: number;
+  auth_source: string;
+  response_preview?: string | null;
+  error?: string | null;
+};
+
+export function getDecisionModels(): Promise<DecisionModelsSnapshot> {
+  return apiFetch<DecisionModelsSnapshot>("/api/settings/decision-models");
+}
+
+export function updateDecisionModels(
+  req: UpdateDecisionModelsRequest,
+): Promise<DecisionModelsSnapshot> {
+  return apiFetch<DecisionModelsSnapshot>("/api/settings/decision-models", {
+    method: "PUT",
+    body: JSON.stringify(req),
+  });
+}
+
+export function testVertexDecisionModel(
+  req: TestVertexDecisionModelRequest,
+): Promise<TestVertexDecisionModelReport> {
+  return apiFetch<TestVertexDecisionModelReport>(
+    "/api/settings/decision-models/test-vertex",
+    {
+      method: "POST",
+      body: JSON.stringify(req),
+    },
+  );
 }

@@ -213,6 +213,121 @@ pub struct RuntimeConfig {
     #[serde(default)]
     #[garde(dive)]
     pub data_tools: Vec<DataToolEntry>,
+    /// Fast decision model configuration (in-process ONNX meta-labeling and
+    /// local Google Vertex AI cloud-credit dispatch).
+    #[serde(default)]
+    #[garde(skip)]
+    pub decision_models: DecisionModelsConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_vertex_location() -> String {
+    "global".to_string()
+}
+
+fn default_vertex_model() -> String {
+    "google/gemini-3.8-flash".to_string()
+}
+
+fn default_meta_threshold() -> f64 {
+    0.52
+}
+
+fn default_meta_sizing_curve() -> String {
+    "quarter_kelly".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionModelBackendKind {
+    #[default]
+    OnnxMetaModel,
+    VertexAi,
+    DspyLlm,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct VertexAiDecisionConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub gcp_project: String,
+    #[serde(default = "default_vertex_location")]
+    pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_account: Option<String>,
+    #[serde(default = "default_vertex_model")]
+    pub model: String,
+    #[serde(default = "default_true")]
+    pub use_cloud_credits_adc: bool,
+}
+
+impl Default for VertexAiDecisionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            gcp_project: String::new(),
+            location: default_vertex_location(),
+            gcp_account: None,
+            model: default_vertex_model(),
+            use_cloud_credits_adc: true,
+        }
+    }
+}
+
+impl VertexAiDecisionConfig {
+    pub fn openai_compat_base_url(&self) -> Option<String> {
+        let project = self.gcp_project.trim();
+        if project.is_empty() {
+            return None;
+        }
+        let location = {
+            let loc = self.location.trim();
+            if loc.is_empty() {
+                "global"
+            } else {
+                loc
+            }
+        };
+        Some(format!(
+            "https://aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/endpoints/openapi"
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct DecisionModelsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub default_backend: DecisionModelBackendKind,
+    #[serde(default = "default_meta_threshold")]
+    pub default_threshold: f64,
+    #[serde(default = "default_meta_sizing_curve")]
+    pub default_sizing_curve: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_models_dir: Option<String>,
+    #[serde(default)]
+    pub vertex_ai: VertexAiDecisionConfig,
+}
+
+impl Default for DecisionModelsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_backend: DecisionModelBackendKind::OnnxMetaModel,
+            default_threshold: default_meta_threshold(),
+            default_sizing_curve: default_meta_sizing_curve(),
+            onnx_models_dir: None,
+            vertex_ai: VertexAiDecisionConfig::default(),
+        }
+    }
 }
 
 /// Top-level `[data]` section. Holds per-fetcher knobs; today only Alpaca.
@@ -1931,5 +2046,64 @@ decimals = 8
             load_spot_assets(&path),
             Err(ConfigError::Validation { .. })
         ));
+    }
+
+    #[test]
+    fn decision_models_config_defaults_and_roundtrips() {
+        let min_toml = r#"
+[runtime]
+mode = "backtest"
+executor = "alpaca"
+random_seed = 42
+
+[trader]
+model_path = "models/x.gguf"
+temperature = 0.0
+forward_paper_temperature = 0.4
+max_tokens = 512
+[trader.vectors]
+enabled = false
+config = "off"
+
+[backtest]
+step = 16
+horizon = 8
+bootstrap_resamples = 1000
+bootstrap_block_size = 8
+
+[paths]
+data_root = "data"
+vectors = "data/vectors"
+probes = "data/probes"
+sqlite_url = "sqlite://x.db"
+"#;
+        let cfg = toml::from_str::<RuntimeConfig>(min_toml).expect("minimal runtime loads");
+        assert!(cfg.decision_models.enabled);
+        assert_eq!(
+            cfg.decision_models.default_backend,
+            DecisionModelBackendKind::OnnxMetaModel
+        );
+        assert!((cfg.decision_models.default_threshold - 0.52).abs() < 1e-9);
+        assert_eq!(cfg.decision_models.default_sizing_curve, "quarter_kelly");
+        assert_eq!(cfg.decision_models.vertex_ai.location, "global");
+        assert_eq!(cfg.decision_models.vertex_ai.model, "google/gemini-3.8-flash");
+        assert!(cfg.decision_models.vertex_ai.use_cloud_credits_adc);
+        assert_eq!(cfg.decision_models.vertex_ai.openai_compat_base_url(), None);
+
+        let with_dm = format!(
+            "{min_toml}\n[decision_models]\nenabled = true\ndefault_backend = \"vertex_ai\"\ndefault_threshold = 0.55\ndefault_sizing_curve = \"linear\"\nonnx_models_dir = \"models/meta\"\n\n[decision_models.vertex_ai]\nenabled = true\ngcp_project = \"my-proj\"\nlocation = \"global\"\ngcp_account = \"user@example.com\"\nmodel = \"google/gemini-3.8-flash\"\nuse_cloud_credits_adc = true\n"
+        );
+        let parsed = toml::from_str::<RuntimeConfig>(&with_dm).expect("decision_models roundtrips");
+        assert_eq!(
+            parsed.decision_models.default_backend,
+            DecisionModelBackendKind::VertexAi
+        );
+        assert_eq!(
+            parsed.decision_models.vertex_ai.openai_compat_base_url().as_deref(),
+            Some("https://aiplatform.googleapis.com/v1/projects/my-proj/locations/global/endpoints/openapi")
+        );
+        let serialized = toml::to_string(&parsed).expect("serialize");
+        let reparsed = toml::from_str::<RuntimeConfig>(&serialized).expect("reparse");
+        assert_eq!(parsed.decision_models, reparsed.decision_models);
     }
 }

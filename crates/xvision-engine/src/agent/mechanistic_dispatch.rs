@@ -642,10 +642,12 @@ mod tests {
             entry_rules: vec![crate::strategies::EntryRule {
                 signal_name: "gate".into(),
                 direction: EntryDirection::Long,
+                conditions: None,
             }],
             entry_session_utc: None,
             close_policies: vec![policy],
             veto_slot: None,
+            veto_backend: None,
         }
     }
 
@@ -686,10 +688,12 @@ mod tests {
             entry_rules: vec![crate::strategies::EntryRule {
                 signal_name: "gate".into(),
                 direction: EntryDirection::Short,
+                conditions: None,
             }],
             entry_session_utc: None,
             close_policies: vec![],
             veto_slot: None,
+            veto_backend: None,
         });
         assert_eq!(
             action(&dispatch, request("BTC/USD", 100.0, None)).await,
@@ -765,15 +769,18 @@ mod tests {
                 crate::strategies::EntryRule {
                     signal_name: "long_gate".into(),
                     direction: EntryDirection::Long,
+                    conditions: None,
                 },
                 crate::strategies::EntryRule {
                     signal_name: "short_gate".into(),
                     direction: EntryDirection::Short,
+                    conditions: None,
                 },
             ],
             entry_session_utc: None,
             close_policies: vec![],
             veto_slot: None,
+            veto_backend: None,
         });
         let mut req = request("BTC/USD", 110.0, None);
         req.messages = vec![Message::user_text(

@@ -13,6 +13,7 @@ fn bar(ts_secs: i64, o: f64, h: f64, l: f64, c: f64) -> Ohlcv {
         low: l,
         close: c,
         volume: 1_000.0,
+        ..Default::default()
     }
 }
 
@@ -34,6 +35,7 @@ fn high_less_than_close_hard_fails_with_ts() {
         low: 98.0,
         close: 100.0,
         volume: 1.0,
+        ..Default::default()
     };
     let err: IntegrityError = validate_bar_series(&[b], None).unwrap_err();
     assert_eq!(err.bar_ts, ts, "error must name the offending bar ts");
@@ -60,6 +62,7 @@ fn nan_open_hard_fails() {
         low: 98.0,
         close: 100.0,
         volume: 1.0,
+        ..Default::default()
     };
     let err = validate_bar_series(&[b], None).unwrap_err();
     assert!(
@@ -78,6 +81,7 @@ fn inf_close_hard_fails() {
         low: 98.0,
         close: f64::INFINITY,
         volume: 1.0,
+        ..Default::default()
     };
     let err = validate_bar_series(&[b], None).unwrap_err();
     assert!(
@@ -107,6 +111,7 @@ fn negative_close_hard_fails() {
         low: -200.0,
         close: -50.0,
         volume: 1.0,
+        ..Default::default()
     };
     let err = validate_bar_series(&[b], None).unwrap_err();
     assert!(

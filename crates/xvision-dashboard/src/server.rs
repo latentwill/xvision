@@ -73,6 +73,8 @@
 // 35c. POST   /api/settings/brokers/aster/test         settings::brokers::test_aster
 // 36. PUT    /api/settings/observability              settings::observability::put
 // 36b. PUT   /api/settings/data-tools                settings::data_tools::put
+// 36c. PUT   /api/settings/decision-models           settings::decision_models::put
+// 36d. POST  /api/settings/decision-models/test-vertex settings::decision_models::test_vertex
 // 37. POST   /api/settings/providers                  settings::providers::add
 // 38. PUT    /api/settings/providers/:name            settings::providers::update
 // 39. DELETE /api/settings/providers/:name            settings::providers::remove
@@ -158,6 +160,7 @@
 //  R44. GET  /api/settings/identity
 //  R45. GET  /api/settings/observability
 //  R45b. GET /api/settings/data-tools
+//  R45c. GET /api/settings/decision-models
 //  R46. GET  /api/settings/providers
 //  R47. GET  /api/settings/providers/:name
 //  R48. GET  /api/settings/providers/:name/models
@@ -511,6 +514,7 @@ fn readonly_router(state: AppState) -> Router {
         .route("/api/settings/identity", get(settings::identity::get))
         .route("/api/settings/observability", get(settings::observability::get))
         .route("/api/settings/data-tools", get(settings::data_tools::get))
+        .route("/api/settings/decision-models", get(settings::decision_models::get))
         .route("/api/settings/memory", get(settings::memory::get))
         .route("/api/settings/memory/status", get(settings::memory::status))
         .route(
@@ -915,6 +919,14 @@ fn mutating_router(state: AppState) -> Router {
         .route(
             "/api/settings/data-tools",
             put(settings::data_tools::put),
+        )
+        .route(
+            "/api/settings/decision-models",
+            put(settings::decision_models::put),
+        )
+        .route(
+            "/api/settings/decision-models/test-vertex",
+            post(settings::decision_models::test_vertex),
         )
         // ── Settings: providers ───────────────────────────────────────────
         .route("/api/settings/providers", post(settings::providers::add))

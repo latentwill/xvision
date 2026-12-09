@@ -17,6 +17,55 @@ pub struct Ohlcv {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_rate_8h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_index_basis: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_short_ratio: Option<f64>,
+}
+
+impl Default for Ohlcv {
+    fn default() -> Self {
+        Self {
+            timestamp: DateTime::UNIX_EPOCH,
+            open: 0.0,
+            high: 0.0,
+            low: 0.0,
+            close: 0.0,
+            volume: 0.0,
+            funding_rate_8h: None,
+            open_interest: None,
+            mark_price: None,
+            mark_index_basis: None,
+            long_short_ratio: None,
+        }
+    }
+}
+
+impl Ohlcv {
+    pub fn new(
+        timestamp: DateTime<Utc>,
+        open: f64,
+        high: f64,
+        low: f64,
+        close: f64,
+        volume: f64,
+    ) -> Self {
+        Self {
+            timestamp,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            ..Default::default()
+        }
+    }
 }
 
 /// Snapshot of an asset at a point in time. The agent receives this
@@ -102,6 +151,7 @@ mod tests {
                 low: 69_400.0,
                 close: 70_000.0,
                 volume: 1_000_000_000.0,
+                ..Default::default()
             }],
             indicators: IndicatorPanel {
                 rsi_14: Some(52.3),

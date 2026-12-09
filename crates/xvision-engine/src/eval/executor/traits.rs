@@ -588,6 +588,7 @@ mod tests {
             low: close - 2.0,
             close,
             volume: 100.0,
+            ..Default::default()
         }
     }
 

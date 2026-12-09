@@ -24,11 +24,15 @@ use crate::autooptimizer::evidence::{
 };
 use crate::autooptimizer::grid::{mutation_diff_for_combination, GridCombination};
 use crate::autooptimizer::gate::{
-    aggregate_regime_verdicts, check_net_return, check_pool_consistency, check_simplicity_equal_or_simpler,
-    evaluate, has_safety_failure, GateInput, GateVerdict, Objective, SimplicityStats,
+    aggregate_regime_verdicts, check_map_elites_pool_gate, check_net_return, check_pool_consistency,
+    check_simplicity_equal_or_simpler, evaluate, has_safety_failure, GateInput, GateVerdict,
+    Objective, SimplicityStats,
 };
 use crate::autooptimizer::judge::{run_judge, Finding, Judge};
 use crate::autooptimizer::lineage::{LineageNode, LineageStatus, LineageStore};
+use crate::autooptimizer::map_elites::{
+    elite_from_pool_evaluation, load_archive, upsert_archive_elite, MapElitesArchive,
+};
 use crate::autooptimizer::mutator::{MutationDiff, MutationKind, Mutator};
 use crate::autooptimizer::mutator_ladder::{record_outcome, record_proposal};
 use crate::autooptimizer::parent_policy::{select_parents_for_root, ParentPolicy};
@@ -178,6 +182,7 @@ pub async fn run_grid_evaluation(
             &cycle_config.day_scenario,
             &cycle_config.baseline_scenario,
             pool_comparison.as_ref(),
+            None,
             Some(simplicity.clone()),
             low_trade_rescue,
             &progress,
@@ -592,6 +597,15 @@ pub async fn run_cycle(
                     let evaluation =
                         evaluate_pool(paper_tester, &parent_strategy, &cycle_config.scenario_pool)
                             .await?;
+                    if is_map_elites_active(config, cycle_config) {
+                        seed_parent_archive_if_empty(
+                            pool,
+                            parent_node.bundle_hash,
+                            cycle_config.root_bundle_hash,
+                            &evaluation,
+                        )
+                        .await;
+                    }
                     parent_pool_cache.insert(parent_node.bundle_hash, evaluation);
                 }
                 parent_pool_cache.get(&parent_node.bundle_hash)
@@ -862,6 +876,36 @@ fn simplicity_stats(diff: &MutationDiff) -> SimplicityStats {
     SimplicityStats { added, removed }
 }
 
+fn is_map_elites_active(config: &AutoOptimizerConfig, cycle_config: &CycleConfig) -> bool {
+    config.map_elites.enabled || cycle_config.objective == Objective::MapElites
+}
+
+async fn seed_parent_archive_if_empty(
+    pool: &SqlitePool,
+    parent_hash: ContentHash,
+    root_bundle_hash: Option<ContentHash>,
+    evaluation: &PoolEvaluation,
+) {
+    match load_archive(pool, root_bundle_hash.as_ref()).await {
+        Ok(archive) if archive.elites().is_empty() => {
+            let elite = elite_from_pool_evaluation(parent_hash, root_bundle_hash, evaluation);
+            if let Err(e) = upsert_archive_elite(pool, &elite).await {
+                tracing::warn!(
+                    parent_hash = %parent_hash.to_hex(),
+                    "failed to seed parent into MAP-Elites archive (best-effort, ignoring): {e}"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(
+                parent_hash = %parent_hash.to_hex(),
+                "failed to check MAP-Elites archive before seeding parent: {e}"
+            );
+        }
+    }
+}
+
 fn objective_metric(
     objective: Objective,
     child_day: &MetricsSummary,
@@ -869,12 +913,14 @@ fn objective_metric(
     added: usize,
     simplicity_penalty: f64,
 ) -> f64 {
-    let base = if matches!(objective, Objective::Consistency) {
-        child_pool
+    let base = match objective {
+        Objective::Consistency => child_pool
             .map(|pool| pool.mean_net_return_pct + pool.profitable_fraction)
-            .unwrap_or_else(|| objective.oriented_value(child_day))
-    } else {
-        objective.oriented_value(child_day)
+            .unwrap_or_else(|| objective.oriented_value(child_day)),
+        Objective::MapElites => child_pool
+            .map(|pool| pool.composite_fitness)
+            .unwrap_or_else(|| objective.oriented_value(child_day)),
+        _ => objective.oriented_value(child_day),
     };
     base - simplicity_penalty * added as f64
 }
@@ -1114,6 +1160,11 @@ where
     let mut errored_count: usize = 0;
     let mut breaker = ConsecutiveErrors::new(cycle_config.max_consecutive_errors);
     let scenario_pool_active = cycle_config.regime_set.is_empty() && !cycle_config.scenario_pool.is_empty();
+    let mut map_elites_archive: Option<MapElitesArchive> = if is_map_elites_active(config, cycle_config) {
+        load_archive(pool, cycle_config.root_bundle_hash.as_ref()).await.ok()
+    } else {
+        None
+    };
     // Per-parent cache of the sampled scenario pair's parent metrics, keyed by
     // (day id, baseline id). Filled lazily on first use per pair so repeated
     // mutations on the same round-robin pair don't re-run the parent backtest.
@@ -1523,6 +1574,7 @@ where
                 crate::autooptimizer::tournament::BordaVote,
             )>,
         > = None;
+        let mut tournament_winner_index: Option<usize> = None;
         let diff_result: Option<crate::autooptimizer::mutator::MutationDiff> = if config.tournament_enabled {
             use crate::autooptimizer::tournament::TournamentRunner;
             let runner = TournamentRunner::from_mutator(mutator);
@@ -1555,6 +1607,7 @@ where
                 }
                 Ok(r) => {
                     tournament_votes = Some(r.per_persona_votes);
+                    tournament_winner_index = Some(r.winner_index);
                     Some(r.winner_diff)
                 }
                 Err(e) => {
@@ -1805,6 +1858,18 @@ where
         } else {
             None
         };
+        let improves_archive_cell = match (map_elites_archive.as_ref(), pool_comparison.as_ref()) {
+            (Some(archive), Some(comparison)) => {
+                let probe_hash = candidate_hash.unwrap_or(parent_node.bundle_hash);
+                let probe = elite_from_pool_evaluation(
+                    probe_hash,
+                    cycle_config.root_bundle_hash,
+                    &comparison.child,
+                );
+                Some(archive.would_improve_cell(&probe.cell, probe.fitness))
+            }
+            _ => None,
+        };
         if scenario_pool_active {
             // B19 observability: the proposal currently gives operators no way to
             // tell which regime a candidate was scored on. Emit the sampled pair's
@@ -1839,6 +1904,7 @@ where
             sampled_day,
             sampled_baseline,
             pool_comparison.as_ref(),
+            improves_archive_cell,
             Some(simplicity),
             low_trade_rescue,
             progress,
@@ -2038,6 +2104,23 @@ where
         .await?;
         match resolved_status {
             LineageStatus::Active => {
+                if let (Some(ref mut archive), Some(ref pool_eval)) =
+                    (map_elites_archive.as_mut(), outcome.child_pool.as_ref())
+                {
+                    let elite = elite_from_pool_evaluation(
+                        outcome.child_hash,
+                        cycle_config.root_bundle_hash,
+                        pool_eval,
+                    );
+                    archive.try_insert(elite.clone());
+                    if let Err(e) = upsert_archive_elite(pool, &elite).await {
+                        tracing::warn!(
+                            cycle_id,
+                            child_hash = %outcome.child_hash.to_hex(),
+                            "failed to upsert MAP-Elites archive elite (best-effort, ignoring): {e}"
+                        );
+                    }
+                }
                 record_outcome(pool, &outcome.child_hash, outcome.delta_sharpe).await?;
                 // P2: pass the recorder + eval scenario start so judge recall is
                 // temporally safe (Patterns trained inside the scenario can't leak).
@@ -2068,12 +2151,14 @@ where
                 });
                 // Phase 5a: emit JUDGE_MISMATCH findings when persona rankings
                 // disagree with the numeric gate verdict.
-                if let Some(votes) = tournament_votes.take() {
+                if let (Some(votes), Some(winner_index)) =
+                    (tournament_votes.take(), tournament_winner_index.take())
+                {
                     let _gate_active = true; // LineageStatus::Active block — only active candidates get here
                     for (persona, vote) in &votes {
                         let label = persona.label();
                         let judge_top = vote.ranking[0];
-                        let persona_preferred_winner = judge_top == 0;
+                        let persona_preferred_winner = judge_top == winner_index;
                         if !persona_preferred_winner {
                             findings.push(crate::autooptimizer::judge::Finding {
                                 code: "JUDGE_MISMATCH".to_string(),
@@ -2085,7 +2170,7 @@ where
                                     outcome.delta_sharpe,
                                 ),
                                 detail: Some(format!(
-                                    "persona={label} judge_top={judge_top} winner=0 \
+                                    "persona={label} judge_top={judge_top} winner={winner_index} \
                                      delta_sharpe={:.4} min_improvement={:.4}",
                                     outcome.delta_sharpe, min_improvement,
                                 )),
@@ -2191,6 +2276,7 @@ async fn gate_and_classify<F>(
     sampled_day: &Scenario,
     sampled_baseline: &Scenario,
     pool_comparison: Option<&PoolComparison>,
+    improves_archive_cell: Option<bool>,
     simplicity: Option<SimplicityStats>,
     low_trade_rescue: bool,
     progress: &F,
@@ -2424,6 +2510,15 @@ where
                         "low-trade rescue (pool): drawdown {dd_worst:.2}% exceeds 15% safety ceiling"
                     ),
                 };
+            }
+        } else if let Some(improves_cell) = improves_archive_cell {
+            if let Some(reason) = check_map_elites_pool_gate(
+                comparison,
+                improves_cell,
+                cycle_config.noise_floor_min_delta,
+            ) {
+                honesty_failed = true;
+                raw_verdict = GateVerdict::Fail { reason };
             }
         } else if let Some(reason) = check_net_return(&child_day, sampled_day.capital.initial) {
             honesty_failed = true;

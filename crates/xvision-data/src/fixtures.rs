@@ -104,6 +104,7 @@ pub fn load_ohlcv_fixture_with_hash(
                 low: f64_value(batch.column(low_idx).as_ref(), row, "low")?,
                 close: f64_value(batch.column(close_idx).as_ref(), row, "close")?,
                 volume: f64_value(batch.column(volume_idx).as_ref(), row, "volume")?,
+                ..Default::default()
             });
         }
     }

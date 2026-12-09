@@ -221,6 +221,29 @@ pub struct MarketBar {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+    pub funding_rate_8h: Option<f64>,
+    pub open_interest: Option<f64>,
+    pub mark_price: Option<f64>,
+    pub mark_index_basis: Option<f64>,
+    pub long_short_ratio: Option<f64>,
+}
+
+impl Default for MarketBar {
+    fn default() -> Self {
+        Self {
+            timestamp: DateTime::UNIX_EPOCH,
+            open: 0.0,
+            high: 0.0,
+            low: 0.0,
+            close: 0.0,
+            volume: 0.0,
+            funding_rate_8h: None,
+            open_interest: None,
+            mark_price: None,
+            mark_index_basis: None,
+            long_short_ratio: None,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -367,6 +390,7 @@ impl AlpacaBarsFetcher {
                 low: b.l,
                 close: b.c,
                 volume: b.v,
+                ..Default::default()
             }));
             match payload.next_page_token {
                 Some(t) if !t.is_empty() => page_token = Some(t),

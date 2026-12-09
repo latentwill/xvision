@@ -80,6 +80,97 @@ fn aggregate_bar(target: &mut Ohlcv, next: &Ohlcv) {
     target.low = target.low.min(next.low);
     target.close = next.close;
     target.volume += next.volume;
+    if next.funding_rate_8h.is_some() {
+        target.funding_rate_8h = next.funding_rate_8h;
+    }
+    if next.open_interest.is_some() {
+        target.open_interest = next.open_interest;
+    }
+    if next.mark_price.is_some() {
+        target.mark_price = next.mark_price;
+    }
+    if next.mark_index_basis.is_some() {
+        target.mark_index_basis = next.mark_index_basis;
+    }
+    if next.long_short_ratio.is_some() {
+        target.long_short_ratio = next.long_short_ratio;
+    }
+}
+
+fn ohlcv_to_filter_bar(bar: &Ohlcv) -> Bar {
+    let mut local = Bar::with_timestamp(bar.open, bar.high, bar.low, bar.close, bar.volume, bar.timestamp);
+    local.funding_rate = bar.funding_rate_8h;
+    local.open_interest = bar.open_interest;
+    local.mark_price = bar.mark_price;
+    local.mark_index_basis = bar.mark_index_basis;
+    local.long_short_ratio = bar.long_short_ratio;
+    local
+}
+
+struct BarResampler {
+    target_timeframe_secs: Option<i64>,
+    input_interval_secs: Option<i64>,
+    last_input_ts: Option<DateTime<Utc>>,
+    pending_bucket: Option<i64>,
+    pending_bar: Option<Ohlcv>,
+}
+
+impl BarResampler {
+    fn new(timeframe: &str) -> Self {
+        Self {
+            target_timeframe_secs: parse_timeframe_secs(timeframe),
+            input_interval_secs: None,
+            last_input_ts: None,
+            pending_bucket: None,
+            pending_bar: None,
+        }
+    }
+
+    /// Push a base bar; returns `Some(bar_to_evaluate)` when a completed bar
+    /// at the target timeframe is ready (`Cow::Borrowed` when no resampling
+    /// is needed, `Cow::Owned` when a pending HTF bucket closed).
+    fn push<'a>(&mut self, bar: &'a Ohlcv) -> Option<std::borrow::Cow<'a, Ohlcv>> {
+        let Some(target_secs) = self.target_timeframe_secs else {
+            return Some(std::borrow::Cow::Borrowed(bar));
+        };
+        if let Some(previous) = self.last_input_ts {
+            let delta = bar.timestamp.timestamp() - previous.timestamp();
+            if delta > 0 {
+                self.input_interval_secs = Some(delta);
+            }
+        }
+        self.last_input_ts = Some(bar.timestamp);
+        let Some(input_secs) = self.input_interval_secs else {
+            self.pending_bar = Some(bar.clone());
+            return None;
+        };
+        if target_secs <= input_secs {
+            return Some(std::borrow::Cow::Borrowed(bar));
+        }
+        let bucket = timeframe_bucket(bar.timestamp, target_secs);
+        match (self.pending_bucket, self.pending_bar.as_mut()) {
+            (Some(pending_bucket), Some(pending)) if pending_bucket == bucket => {
+                aggregate_bar(pending, bar);
+                None
+            }
+            (None, Some(pending)) => {
+                self.pending_bucket = Some(bucket);
+                aggregate_bar(pending, bar);
+                None
+            }
+            (Some(_), Some(_)) => {
+                let completed = self.pending_bar.take().expect("pending bar");
+                self.pending_bucket = Some(bucket);
+                self.pending_bar = Some(bar.clone());
+                Some(std::borrow::Cow::Owned(completed))
+            }
+            _ => {
+                self.pending_bucket = Some(bucket);
+                self.pending_bar = Some(bar.clone());
+                None
+            }
+        }
+    }
 }
 fn timeframe_bucket(timestamp: DateTime<Utc>, target_secs: i64) -> i64 {
     timestamp.timestamp().div_euclid(target_secs)
@@ -200,8 +291,7 @@ impl FilterHook {
     /// whether to skip the agent pipeline.
     pub fn evaluate(&mut self, bar: &Ohlcv, in_position: bool) -> FilterEvaluationRecord {
         let runtime = RuntimeFilter::from_validated(&self.filter);
-        let local_bar =
-            Bar::with_timestamp(bar.open, bar.high, bar.low, bar.close, bar.volume, bar.timestamp);
+        let local_bar = ohlcv_to_filter_bar(bar);
         let ctx = EvalContext {
             ts: bar.timestamp,
             in_position,
@@ -360,6 +450,163 @@ impl FilterHook {
     }
 }
 
+/// Per-bar evaluation result for decoupled `EntryRule` and `ClosePolicy::SignalExit`
+/// condition trees on a mechanistic strategy.
+#[derive(Debug, Clone, Default)]
+pub struct MechanisticRuleSignals {
+    /// Indices into `MechanisticConfig.entry_rules` whose `conditions` evaluated active.
+    pub entry_triggered: Vec<usize>,
+    /// Indices into `MechanisticConfig.close_policies` whose `SignalExit.conditions`
+    /// evaluated active.
+    pub exit_triggered: Vec<usize>,
+    /// True if at least one `EntryRule` defines its own `ConditionTree`.
+    pub has_entry_trees: bool,
+    /// True if at least one `ClosePolicy::SignalExit` defines its own `ConditionTree`.
+    pub has_exit_trees: bool,
+}
+
+struct CompiledRuleTree {
+    index: usize,
+    filter: Filter,
+    state: FilterState,
+}
+
+/// Evaluates per-rule `Option<ConditionTree>` trees attached to
+/// `EntryRule`s and `ClosePolicy::SignalExit`s alongside `FilterHook`.
+pub struct MechanisticRuleEvaluator {
+    entry_trees: Vec<CompiledRuleTree>,
+    exit_trees: Vec<CompiledRuleTree>,
+    resampler: BarResampler,
+}
+
+impl MechanisticRuleEvaluator {
+    pub fn new(strategy: &Strategy) -> anyhow::Result<Option<Self>> {
+        use crate::strategies::{ClosePolicy, DecisionMode};
+        use xvision_filters::{
+            AgentContextTemplateId, FilterId, FilterStatus, ScanCadence, StrategyId, Symbol,
+            Timeframe, WakeInPosition, DEFAULT_AGENT_CONTEXT_TEMPLATE,
+        };
+
+        if strategy.decision_mode != DecisionMode::Mechanistic {
+            return Ok(None);
+        }
+        let Some(cfg) = strategy.mechanistic_config.as_ref() else {
+            return Ok(None);
+        };
+        if !cfg.has_rule_conditions() {
+            return Ok(None);
+        }
+
+        let timeframe = strategy
+            .filter
+            .as_ref()
+            .map(|f| f.timeframe.clone())
+            .unwrap_or_else(|| Timeframe::new("1m"));
+        let asset_scope = strategy
+            .filter
+            .as_ref()
+            .map(|f| f.asset_scope.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| vec![Symbol::new("BTC/USD")]);
+
+        let build_compiled = |index: usize, name: &str, tree: xvision_filters::ConditionTree| -> anyhow::Result<CompiledRuleTree> {
+            let filter = Filter {
+                id: FilterId::new(format!("mech_{name}_{index}")),
+                strategy_id: StrategyId::new(strategy.manifest.id.clone()),
+                display_name: name.to_string(),
+                description: None,
+                status: FilterStatus::Active,
+                asset_scope: asset_scope.clone(),
+                timeframe: timeframe.clone(),
+                scan_cadence: ScanCadence::BarClose,
+                conditions: tree,
+                fire: None,
+                cooldown_bars: 0,
+                max_wakeups_per_day: None,
+                wake_when_in_position: WakeInPosition::Always,
+                agent_context_template: AgentContextTemplateId::new(DEFAULT_AGENT_CONTEXT_TEMPLATE),
+            };
+            xvision_filters::validate(&filter)?;
+            let state = FilterState::new(&filter);
+            Ok(CompiledRuleTree {
+                index,
+                filter,
+                state,
+            })
+        };
+
+        let mut entry_trees = Vec::new();
+        for (idx, rule) in cfg.entry_rules.iter().enumerate() {
+            if let Some(tree) = &rule.conditions {
+                entry_trees.push(build_compiled(idx, &rule.signal_name, tree.clone())?);
+            }
+        }
+
+        let mut exit_trees = Vec::new();
+        for (idx, policy) in cfg.close_policies.iter().enumerate() {
+            if let ClosePolicy::SignalExit {
+                conditions: Some(tree),
+                ..
+            } = policy
+            {
+                exit_trees.push(build_compiled(idx, "signal_exit", tree.clone())?);
+            }
+        }
+
+        let resampler = BarResampler::new(timeframe.as_str());
+        Ok(Some(Self {
+            entry_trees,
+            exit_trees,
+            resampler,
+        }))
+    }
+
+    pub fn seed_warmup(&mut self, bars: &[Ohlcv]) {
+        for bar in bars {
+            let _ = self.evaluate_resampled(bar, false);
+        }
+    }
+
+    pub fn evaluate_resampled(
+        &mut self,
+        bar: &Ohlcv,
+        in_position: bool,
+    ) -> Option<MechanisticRuleSignals> {
+        let ready = self.resampler.push(bar)?;
+        Some(self.evaluate(ready.as_ref(), in_position))
+    }
+
+    pub fn evaluate(&mut self, bar: &Ohlcv, in_position: bool) -> MechanisticRuleSignals {
+        let local_bar = ohlcv_to_filter_bar(bar);
+        let ctx = EvalContext {
+            ts: bar.timestamp,
+            in_position,
+        };
+        let mut entry_triggered = Vec::new();
+        for item in &mut self.entry_trees {
+            let rt = RuntimeFilter::from_validated(&item.filter);
+            let outcome = rt.evaluate(&mut item.state, &local_bar, ctx);
+            if outcome.decision.is_active() {
+                entry_triggered.push(item.index);
+            }
+        }
+        let mut exit_triggered = Vec::new();
+        for item in &mut self.exit_trees {
+            let rt = RuntimeFilter::from_validated(&item.filter);
+            let outcome = rt.evaluate(&mut item.state, &local_bar, ctx);
+            if outcome.decision.is_active() {
+                exit_triggered.push(item.index);
+            }
+        }
+        MechanisticRuleSignals {
+            entry_triggered,
+            exit_triggered,
+            has_entry_trees: !self.entry_trees.is_empty(),
+            has_exit_trees: !self.exit_trees.is_empty(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +620,7 @@ mod tests {
             low,
             close,
             volume,
+            ..Default::default()
         }
     }
 
@@ -403,5 +651,202 @@ mod tests {
         assert_eq!(timeframe_bucket(at_midnight, hour), 0);
         assert_eq!(timeframe_bucket(before_one, hour), 0);
         assert_eq!(timeframe_bucket(at_one, hour), 1);
+    }
+
+    fn test_strategy() -> Strategy {
+        use crate::strategies::manifest::PublicManifest;
+        use crate::strategies::risk::RiskPreset;
+        use xvision_filters::ActivationMode;
+        Strategy {
+            manifest: PublicManifest {
+                id: "01MECHTEST0000000000000000".into(),
+                display_name: "mech test".into(),
+                plain_summary: "test".into(),
+                creator: "@test".into(),
+                template: "mean_reversion".into(),
+                regime_fit: vec![],
+                asset_universe: vec!["BTC/USD".into()],
+                decision_cadence_minutes: 5,
+                attested_with: vec![],
+                required_tools: vec![],
+                risk_preset_or_config: "balanced".into(),
+                published_at: None,
+                min_warmup_bars: None,
+                color: None,
+                execution_mode: Default::default(),
+                capital_mode: Default::default(),
+                timeframe_requirements: Default::default(),
+            },
+            hypothesis: None,
+            agents: Vec::new(),
+            pipeline: Default::default(),
+            regime_slot: None,
+            trader_slot: None,
+            risk: RiskPreset::Balanced.expand(),
+            activation_mode: ActivationMode::EveryBar,
+            filter: None,
+            acknowledge_no_filter: false,
+            decision_mode: Default::default(),
+            mechanistic_config: None,
+            briefing_indicators: Vec::new(),
+            tunable_bounds: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn decoupled_entry_and_signal_exit_trees_drive_mechanistic_action() {
+        use crate::eval::executor::backtest::mechanistic_action_with_signals;
+        use crate::strategies::{
+            ClosePolicy, DecisionMode, EntryDirection, EntryRule, MechanisticConfig, Strategy,
+        };
+        use xvision_filters::{Condition, ConditionItem, ConditionTree, IndicatorRef, Operand, Operator};
+
+        let cond = |lhs: &str, op: Operator, rhs: f64| {
+            ConditionTree::All(vec![ConditionItem::Leaf(Condition {
+                lhs: Operand::Indicator(IndicatorRef::parse_dsl(lhs).unwrap()),
+                op,
+                rhs: Operand::Numeric(rhs),
+            })])
+        };
+
+        let cfg = MechanisticConfig {
+            entry_rules: vec![
+                EntryRule {
+                    signal_name: "long_breakout".into(),
+                    direction: EntryDirection::Long,
+                    conditions: Some(cond("close", Operator::Gt, 110.0)),
+                },
+                EntryRule {
+                    signal_name: "short_flush".into(),
+                    direction: EntryDirection::Short,
+                    conditions: Some(cond("close", Operator::Lt, 90.0)),
+                },
+            ],
+            close_policies: vec![
+                ClosePolicy::SignalExit {
+                    conditions: Some(cond("close", Operator::Lt, 105.0)),
+                    direction: Some(EntryDirection::Long),
+                },
+                ClosePolicy::SignalExit {
+                    conditions: Some(cond("close", Operator::Gt, 95.0)),
+                    direction: Some(EntryDirection::Short),
+                },
+            ],
+            entry_session_utc: None,
+            veto_slot: None,
+            ..Default::default()
+        };
+
+        let mut strategy = test_strategy();
+        strategy.decision_mode = DecisionMode::Mechanistic;
+        strategy.mechanistic_config = Some(cfg.clone());
+
+        let mut eval = MechanisticRuleEvaluator::new(&strategy)
+            .expect("valid strategy")
+            .expect("rule evaluator must be constructed");
+
+        // Neutral bar (close=100): neither Long (>110) nor Short (<90) fires -> hold.
+        let b_mid = bar(0, 100.0, 101.0, 99.0, 100.0, 10.0);
+        let sig = eval.evaluate(&b_mid, false);
+        let out = mechanistic_action_with_signals(
+            &cfg, 0.0, 0.0, 100.0, 0, 0.0, None, &[], b_mid.timestamp, Some(&sig),
+        );
+        assert_eq!(out.action, "hold");
+        assert_eq!(out.justification, "mechanistic: no entry condition matched");
+
+        // Long entry bar (close=115 > 110) -> long_open.
+        let b_long = bar(1, 110.0, 116.0, 109.0, 115.0, 10.0);
+        let sig = eval.evaluate(&b_long, false);
+        let out = mechanistic_action_with_signals(
+            &cfg, 0.0, 0.0, 115.0, 0, 0.0, None, &[], b_long.timestamp, Some(&sig),
+        );
+        assert_eq!(out.action, "long_open");
+
+        // In Long position, close=106 triggers Short SignalExit (>95) only, NOT Long SignalExit (<105) -> hold.
+        let b_hold_long = bar(2, 106.0, 107.0, 105.5, 106.0, 10.0);
+        let sig = eval.evaluate(&b_hold_long, true);
+        let out = mechanistic_action_with_signals(
+            &cfg, 1.0, 115.0, 106.0, 1, 115.0, None, &[], b_hold_long.timestamp, Some(&sig),
+        );
+        assert_eq!(out.action, "hold");
+
+        // In Long position, close=103 (<105) triggers Long SignalExit -> flat.
+        let b_exit_long = bar(3, 104.0, 105.0, 102.0, 103.0, 10.0);
+        let sig = eval.evaluate(&b_exit_long, true);
+        let out = mechanistic_action_with_signals(
+            &cfg, 1.0, 115.0, 103.0, 2, 115.0, None, &[], b_exit_long.timestamp, Some(&sig),
+        );
+        assert_eq!(out.action, "flat");
+        assert_eq!(out.justification, "mechanistic signal_exit");
+
+        // Short entry bar (close=85 < 90) -> short_open, then close=96 (>95) exits Short -> flat.
+        let b_short = bar(4, 88.0, 89.0, 84.0, 85.0, 10.0);
+        let sig = eval.evaluate(&b_short, false);
+        let out = mechanistic_action_with_signals(
+            &cfg, 0.0, 0.0, 85.0, 0, 0.0, None, &[], b_short.timestamp, Some(&sig),
+        );
+        assert_eq!(out.action, "short_open");
+
+        let b_exit_short = bar(5, 95.0, 97.0, 94.0, 96.0, 10.0);
+        let sig = eval.evaluate(&b_exit_short, true);
+        let out = mechanistic_action_with_signals(
+            &cfg, -1.0, 85.0, 96.0, 1, 85.0, None, &[], b_exit_short.timestamp, Some(&sig),
+        );
+        assert_eq!(out.action, "flat");
+    }
+
+    #[test]
+    fn filter_hook_and_perps_context_wire_bar_perps_fields() {
+        use crate::eval::executor::backtest::PerpsContext;
+        use xvision_filters::{
+            ActivationMode, AgentContextTemplateId, Condition, ConditionItem, ConditionTree, Filter,
+            FilterId, FilterStatus, IndicatorRef, Operand, Operator, ScanCadence, StrategyId, Symbol,
+            Timeframe, WakeInPosition, DEFAULT_AGENT_CONTEXT_TEMPLATE,
+        };
+
+        let mut strategy = test_strategy();
+        strategy.activation_mode = ActivationMode::FilterGated;
+        strategy.filter = Some(Filter {
+            id: FilterId::new("f_perps"),
+            strategy_id: StrategyId::new(strategy.manifest.id.clone()),
+            display_name: "funding_flush".into(),
+            description: None,
+            status: FilterStatus::Active,
+            asset_scope: vec![Symbol::new("BTC/USD")],
+            timeframe: Timeframe::new("1m"),
+            scan_cadence: ScanCadence::BarClose,
+            conditions: ConditionTree::All(vec![
+                ConditionItem::Leaf(Condition {
+                    lhs: Operand::Indicator(IndicatorRef::parse_dsl("funding_rate").unwrap()),
+                    op: Operator::Lt,
+                    rhs: Operand::Numeric(-0.0005),
+                }),
+                ConditionItem::Leaf(Condition {
+                    lhs: Operand::Indicator(IndicatorRef::parse_dsl("mark_index_basis").unwrap()),
+                    op: Operator::Lt,
+                    rhs: Operand::Numeric(-0.001),
+                }),
+            ]),
+            fire: None,
+            cooldown_bars: 0,
+            max_wakeups_per_day: None,
+            wake_when_in_position: WakeInPosition::Always,
+            agent_context_template: AgentContextTemplateId::new(DEFAULT_AGENT_CONTEXT_TEMPLATE),
+        });
+
+        let mut hook = FilterHook::new(&strategy).unwrap().expect("filter hook");
+        let mut ohlcv = bar(0, 50_000.0, 50_100.0, 49_900.0, 50_000.0, 100.0);
+        ohlcv.funding_rate_8h = Some(-0.0008);
+        ohlcv.open_interest = Some(250_000_000.0);
+        ohlcv.mark_price = Some(49_900.0);
+        ohlcv.mark_index_basis = Some(-0.002);
+
+        let rec = hook.evaluate(&ohlcv, false);
+        assert!(rec.outcome.decision.is_trip());
+
+        let ctx = PerpsContext::from_ohlcv(&ohlcv);
+        assert_eq!(ctx.funding_rate, Some(-0.0008));
+        assert_eq!(ctx.open_interest, Some(250_000_000.0));
+        assert_eq!(ctx.mark_index_basis, Some(-0.002));
     }
 }

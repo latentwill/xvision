@@ -2,7 +2,10 @@ use anyhow::{bail, Context, Result};
 use chrono::{NaiveDate, TimeZone, Utc};
 use ulid::Ulid;
 
-use crate::autooptimizer::config::{BaselineUntouchedWindow, DayWindow, ScenarioRotationConfig};
+use crate::autooptimizer::config::{
+    BaselineUntouchedWindow, DayWindow, ScenarioRotationConfig, MAX_MULTI_REGIME_POOL_WINDOWS,
+    MAX_WINDOW_DAYS, MIN_MULTI_REGIME_POOL_WINDOWS,
+};
 use crate::eval::scenario::{
     AdjustmentMode, AssetClass, BarCachePolicy, CalendarRef, Capital, DataSource, Fees, FillModel,
     LatencyModel, LimitOrderFill, MarketOrderFill, QuoteCurrency, RefreshPolicy, ReplayMode, Scenario,
@@ -215,6 +218,70 @@ pub fn generate_scenario_rotation_pool(
     Ok(pool)
 }
 
+/// Pre-generate a multi-regime evaluation pool of 15–25 disjoint `(day, baseline)`
+/// window pairs evenly distributed across `[range_start, range_end]`.
+pub fn generate_multi_regime_pool(
+    num_windows: usize,
+    window_span_days: i64,
+    cadence_minutes: u32,
+    range_start: NaiveDate,
+    range_end: NaiveDate,
+    created_by: &str,
+) -> Result<Vec<(Scenario, Scenario)>> {
+    if !(MIN_MULTI_REGIME_POOL_WINDOWS..=MAX_MULTI_REGIME_POOL_WINDOWS).contains(&num_windows) {
+        bail!(
+            "multi-regime pool size must be between {MIN_MULTI_REGIME_POOL_WINDOWS} and \
+             {MAX_MULTI_REGIME_POOL_WINDOWS} (got {num_windows})"
+        );
+    }
+    if !(1..=MAX_WINDOW_DAYS).contains(&window_span_days) {
+        bail!(
+            "multi-regime window_span_days must be between 1 and {MAX_WINDOW_DAYS} (got {window_span_days})"
+        );
+    }
+    if range_start >= range_end {
+        bail!("multi-regime date range start ({range_start}) must be before end ({range_end})");
+    }
+
+    let total_days = (range_end - range_start).num_days();
+    if total_days < 2 {
+        bail!("multi-regime date range must span at least 2 days (got {total_days})");
+    }
+
+    let max_span_for_range = (total_days / 2).max(1);
+    let max_span_for_distinct = ((total_days - (num_windows as i64 - 1)) / 2).max(1);
+    let effective_span = window_span_days
+        .min(max_span_for_range)
+        .min(max_span_for_distinct);
+    let pair_span = effective_span * 2;
+    let slack = (total_days - pair_span).max(0);
+    let denom = (num_windows - 1) as i64;
+
+    let mut pool = Vec::with_capacity(num_windows);
+    for i in 0..num_windows {
+        let offset = (i as i64 * slack) / denom;
+        let day_start = range_start + chrono::Duration::days(offset);
+        let day_end = (day_start + chrono::Duration::days(effective_span)).min(range_end);
+        let base_start = day_end;
+        let base_end = (base_start + chrono::Duration::days(effective_span)).min(range_end);
+
+        let day_win = DayWindow {
+            start: day_start,
+            end: day_end,
+        };
+        let mut day = synthesize_optimizer_day_scenario(&day_win, cadence_minutes, created_by);
+        day.display_name = format!("Multi-regime window {}/{}", i + 1, num_windows);
+        let base_win = BaselineUntouchedWindow {
+            start: base_start,
+            end: base_end,
+        };
+        let baseline = synthesize_baseline_untouched_scenario(&day, &base_win)
+            .with_context(|| format!("multi-regime pool: synthesize baseline for window {i}"))?;
+        pool.push((day, baseline));
+    }
+    Ok(pool)
+}
+
 /// Backward-compatible optimizer helper for callers/tests that still import
 /// the old name. The canonical mapping lives with strategies because strategy
 /// cadence, not scenario shape, owns timeframe.
@@ -419,5 +486,30 @@ mod tests {
             "clamped pool should have some windows but not all 10; got {}",
             pool.len()
         );
+    }
+
+    #[test]
+    fn multi_regime_pool_generates_15_to_25_disjoint_windows() {
+        let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2025, 5, 1).unwrap();
+        for count in [15, 20, 25] {
+            let pool = generate_multi_regime_pool(count, 14, 60, start, end, "test").unwrap();
+            assert_eq!(pool.len(), count);
+            let mut day_starts = std::collections::HashSet::new();
+            for (day, baseline) in &pool {
+                assert!(day.time_window.start < day.time_window.end);
+                assert!(baseline.time_window.start >= day.time_window.end);
+                assert!(baseline.time_window.start < baseline.time_window.end);
+                assert!(day_starts.insert(day.time_window.start));
+            }
+        }
+    }
+
+    #[test]
+    fn multi_regime_pool_rejects_out_of_range_window_counts() {
+        let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2025, 5, 1).unwrap();
+        assert!(generate_multi_regime_pool(14, 14, 60, start, end, "test").is_err());
+        assert!(generate_multi_regime_pool(26, 14, 60, start, end, "test").is_err());
     }
 }

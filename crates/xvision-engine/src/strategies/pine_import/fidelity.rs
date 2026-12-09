@@ -282,6 +282,10 @@ pub fn build_fidelity_report(script: &PineScript, outcome: &MapOutcome) -> Fidel
                     format!("close_policy[{i}]:target_pnl"),
                     format!("captured: strategy.exit → TargetPnl{{usd={usd}}}"),
                 ),
+                ClosePolicy::SignalExit { .. } => (
+                    format!("close_policy[{i}]:signal_exit"),
+                    "captured: strategy.close → SignalExit".to_string(),
+                ),
             };
             // TrailingStop is an approximation (price points → pct), others are captured
             if matches!(policy, ClosePolicy::TrailingStop { .. }) {

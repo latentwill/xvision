@@ -12,7 +12,8 @@ name = "xvision_data"
 path = "src/lib.rs"
 
 [dependencies]
-xvision-core = { path = "../xvision-core" }
+xvision-core       = { path = "../xvision-core" }
+xvision-indicators = { path = "../xvision-indicators" }
 arrow-array  = { workspace = true }
 arrow-schema = { workspace = true }
 parquet      = { workspace = true }

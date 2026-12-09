@@ -160,6 +160,7 @@ fn eth_like_bars(scenario: &Scenario) -> Vec<Ohlcv> {
             low: close - 0.75,
             close,
             volume: 100.0 + i,
+            ..Default::default()
         });
         ts += chrono::Duration::hours(1);
         i += 1.0;

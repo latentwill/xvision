@@ -53,6 +53,7 @@ impl<A: ByrealSpotApi + 'static> LivePollFetcher for ByrealSpotPriceFetcher<A> {
             low: price,
             close: price,
             volume: 0.0,
+            ..Default::default()
         }])
     }
 }

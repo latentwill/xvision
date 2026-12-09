@@ -352,6 +352,7 @@ mod tests {
                 low: 49_900.0,
                 close: 50_000.0 + i as f64,
                 volume: 1_000.0,
+                ..Default::default()
             })
             .collect();
 

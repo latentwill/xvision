@@ -3,6 +3,7 @@ pub mod asset;
 pub mod bars;
 pub mod config;
 pub mod dashboard;
+pub mod decision_model;
 pub mod doctor;
 pub mod eod;
 pub mod eval;

@@ -226,6 +226,7 @@ fn ramp_bars(scenario: &Scenario, count: usize, base: f64, step: f64) -> Vec<Ohl
             low: close - step.abs() - 10.0,
             close,
             volume: 1_000.0,
+            ..Default::default()
         });
         ts += Duration::hours(1);
     }

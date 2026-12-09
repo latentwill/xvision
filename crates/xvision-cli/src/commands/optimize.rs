@@ -94,7 +94,8 @@ use xvision_engine::autooptimizer::mutator::Mutator;
 use xvision_engine::autooptimizer::parent_policy::ParentPolicy;
 use xvision_engine::autooptimizer::progress::CycleProgressEvent;
 use xvision_engine::autooptimizer::scenario_synthesis::{
-    generate_scenario_rotation_pool, synthesize_baseline_untouched_scenario,
+    generate_multi_regime_pool, generate_scenario_rotation_pool,
+    synthesize_baseline_untouched_scenario,
     synthesize_optimizer_day_scenario,
 };
 use xvision_engine::eval::run::MetricsSummary;
@@ -1311,7 +1312,7 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
     // it drives per-candidate sampling; the single pair (which still honors the
     // --day-*/--baseline-* CLI overrides) is the fallback used only when the pool
     // is empty, and remains the honesty-check scenario.
-    let scenario_pool: Vec<(
+    let mut scenario_pool: Vec<(
         xvision_engine::eval::scenario::Scenario,
         xvision_engine::eval::scenario::Scenario,
     )> = cfg
@@ -1328,6 +1329,21 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
             Ok::<_, CliError>((day, baseline))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if scenario_pool.is_empty()
+        && cfg.regime_set.is_empty()
+        && (cfg.objective == xvision_engine::autooptimizer::gate::Objective::MapElites
+            || cfg.map_elites.enabled)
+    {
+        scenario_pool = generate_multi_regime_pool(
+            cfg.map_elites.pool_windows,
+            cfg.map_elites.window_span_days,
+            cadence_minutes,
+            cfg.day_window.start,
+            cfg.baseline_untouched_window.end,
+            "xvn-cli",
+        )
+        .map_err(|e| CliError::upstream(anyhow::anyhow!("synthesize multi-regime pool: {e}")))?;
+    }
 
     // Pre-generate the per-cycle scenario rotation pool from the date range.
     // When enabled, each cycle in the session gets a different day/baseline
@@ -1601,15 +1617,21 @@ pub async fn run_cycle_cmd(args: RunCycleArgs) -> CliResult<()> {
         max_consecutive_errors: args.max_consecutive_errors.unwrap_or(3),
     };
 
-    let score_field = match cfg.objective {
-        xvision_engine::autooptimizer::gate::Objective::NetReturn
-        | xvision_engine::autooptimizer::gate::Objective::Consistency
-        | xvision_engine::autooptimizer::gate::Objective::TotalReturn => {
-            xvision_engine::autooptimizer::parent_policy::ScoreField::NetReturn
-        }
-        _ => xvision_engine::autooptimizer::parent_policy::ScoreField::Sharpe,
+    let parent_policy = if cfg.objective == xvision_engine::autooptimizer::gate::Objective::MapElites
+        || cfg.map_elites.enabled
+    {
+        ParentPolicy::MapElites
+    } else {
+        let score_field = match cfg.objective {
+            xvision_engine::autooptimizer::gate::Objective::NetReturn
+            | xvision_engine::autooptimizer::gate::Objective::Consistency
+            | xvision_engine::autooptimizer::gate::Objective::TotalReturn => {
+                xvision_engine::autooptimizer::parent_policy::ScoreField::NetReturn
+            }
+            _ => xvision_engine::autooptimizer::parent_policy::ScoreField::Sharpe,
+        };
+        ParentPolicy::TopK { k: 2, score_field }
     };
-    let parent_policy = ParentPolicy::TopK { k: 2, score_field };
 
     let cycles_label = if args.cycles == 0 {
         "until stopped (Ctrl-C / SIGTERM)".to_string()

@@ -71,7 +71,7 @@ use crate::eval::metrics::{
 use crate::eval::orders::OrderState;
 use crate::eval::progress::{send_event, ProgressEvent, ProgressTx};
 use crate::eval::run::{BaselineMetrics, BaselineRelative, BaselinesReport, MetricsSummary, Run, RunStatus};
-use crate::eval::scenario::{FeeSource, FillProvenance, Scenario, SlippageModel, VenueOverride};
+use crate::eval::scenario::{FeeSource, FillProvenance, Scenario, SlippageModel, VenueOverride, VenueSettings};
 use crate::eval::store::{DecisionRow, RunStore};
 use crate::strategies::agent_ref::canonical_role;
 use crate::strategies::risk::RiskConfig;
@@ -218,6 +218,11 @@ pub struct Executor {
     /// but must CONSUME the state so a second run can't silently
     /// re-restore the same stale ledger.
     live_restore: std::sync::Mutex<Option<LiveRestoreState>>,
+    /// Optional per-bar cost override table applied to all assets unless
+    /// overridden by `asset_bar_cost_tables`.
+    bar_cost_table: Option<BarCostTable>,
+    /// Optional per-asset per-bar cost override tables.
+    asset_bar_cost_tables: BTreeMap<xvision_core::trading::AssetSymbol, BarCostTable>,
 }
 
 /// LANE byu — default cadence (in executed trades) at which the live loop
@@ -281,6 +286,8 @@ impl Executor {
             attest_hook: None,
             attest_every_n_trades: DEFAULT_ATTEST_EVERY_N_TRADES,
             live_restore: std::sync::Mutex::new(None),
+            bar_cost_table: None,
+            asset_bar_cost_tables: BTreeMap::new(),
         })
     }
 
@@ -317,6 +324,8 @@ impl Executor {
             attest_hook: None,
             attest_every_n_trades: DEFAULT_ATTEST_EVERY_N_TRADES,
             live_restore: std::sync::Mutex::new(None),
+            bar_cost_table: None,
+            asset_bar_cost_tables: BTreeMap::new(),
         }
     }
 
@@ -349,6 +358,8 @@ impl Executor {
             attest_hook: None,
             attest_every_n_trades: DEFAULT_ATTEST_EVERY_N_TRADES,
             live_restore: std::sync::Mutex::new(None),
+            bar_cost_table: None,
+            asset_bar_cost_tables: BTreeMap::new(),
         }
     }
 
@@ -375,6 +386,8 @@ impl Executor {
             attest_hook: None,
             attest_every_n_trades: DEFAULT_ATTEST_EVERY_N_TRADES,
             live_restore: std::sync::Mutex::new(None),
+            bar_cost_table: None,
+            asset_bar_cost_tables: BTreeMap::new(),
         }
     }
 
@@ -475,6 +488,21 @@ impl Executor {
     /// Inject per-asset bar series for multi-asset backtests.
     pub fn with_asset_bars(mut self, bars: BTreeMap<xvision_core::trading::AssetSymbol, Vec<Ohlcv>>) -> Self {
         self.injected_asset_bars = Some(bars);
+        self
+    }
+
+    /// Attach a per-bar cost override table for backtest fill and SL/TP cost modeling.
+    pub fn with_bar_cost_table(mut self, table: BarCostTable) -> Self {
+        self.bar_cost_table = Some(table);
+        self
+    }
+
+    /// Attach per-asset per-bar cost override tables for multi-asset backtests.
+    pub fn with_asset_bar_cost_tables(
+        mut self,
+        tables: BTreeMap<xvision_core::trading::AssetSymbol, BarCostTable>,
+    ) -> Self {
+        self.asset_bar_cost_tables = tables;
         self
     }
 
@@ -747,6 +775,7 @@ impl Executor {
         //
         // Sources 2 and 3 are single-asset; they only key the first active
         // asset, so a single-asset run is byte-identical to the old path.
+        let mut loaded_fixture_cost_table: Option<BarCostTable> = None;
         let asset_bars: BTreeMap<xvision_core::trading::AssetSymbol, Vec<Ohlcv>> =
             if let Some(per_asset) = self.injected_asset_bars.clone() {
                 per_asset
@@ -755,8 +784,16 @@ impl Executor {
                     injected
                 } else {
                     let data_seed = &scenario.bar_cache_policy.cache_key;
-                    load_ohlcv_fixture(data_seed, &asset, usize::MAX)
-                        .map_err(|e| anyhow!("load fixture {}: {e}", data_seed))?
+                    let bars = load_ohlcv_fixture(data_seed, &asset, usize::MAX)
+                        .map_err(|e| anyhow!("load fixture {}: {e}", data_seed))?;
+                    if self.bar_cost_table.is_none()
+                        && !self.asset_bar_cost_tables.contains_key(&asset_sym)
+                    {
+                        let path = xvision_data::fixtures::fixture_path(data_seed);
+                        loaded_fixture_cost_table =
+                            crate::eval::cost_arrays::load_bar_cost_table_from_path(&path).ok();
+                    }
+                    bars
                 };
                 BTreeMap::from([(asset_sym, single)])
             };
@@ -864,12 +901,19 @@ impl Executor {
         };
         let default_taker_bps = scenario.venue.fees.taker_bps as f64;
 
-        // Per-bar cost table. Built from the injected bars' Parquet source
-        // when cost columns are present. An empty table means "no per-bar
-        // overrides" — all bars fall back to scenario defaults.
-        // For the legacy `load_ohlcv_fixture` path we don't have the raw
-        // Parquet batches, so the table stays empty.
-        let bar_cost_table = BarCostTable::default();
+        // Per-bar cost table. Resolved from explicit builder overrides first,
+        // then from the legacy Parquet fixture's optional cost columns when present,
+        // falling back to an empty table (scenario defaults).
+        let fallback_bar_cost_table = self
+            .bar_cost_table
+            .clone()
+            .or(loaded_fixture_cost_table)
+            .unwrap_or_default();
+        let cost_table_for = |sym: xvision_core::trading::AssetSymbol| -> &BarCostTable {
+            self.asset_bar_cost_tables
+                .get(&sym)
+                .unwrap_or(&fallback_bar_cost_table)
+        };
 
         // Accumulate `volume_share_excess` findings during the run; persist
         // them after the loop so we don't block the hot path on DB I/O.
@@ -1022,11 +1066,29 @@ impl Executor {
         // (in addition to the per-bar `eval_filter_evaluations` row +
         // ProgressEvent). `None` for non-observed runs keeps the legacy
         // table-only path.
-        let mut filter_hook = crate::eval::filter_hook::FilterHook::new(strategy)?
-            .map(|hook| hook.with_obs(self.obs_emitter.clone()));
-        if let (Some(hook), Some(asset)) = (filter_hook.as_mut(), active.first()) {
-            if let Some(warmup) = self.warmup_bars.get(asset) {
-                hook.seed_warmup(warmup);
+        let mut filter_hooks: HashMap<
+            xvision_core::trading::AssetSymbol,
+            crate::eval::filter_hook::FilterHook,
+        > = HashMap::new();
+        let mut rule_evaluators: HashMap<
+            xvision_core::trading::AssetSymbol,
+            crate::eval::filter_hook::MechanisticRuleEvaluator,
+        > = HashMap::new();
+        for &a in &active {
+            if let Some(mut hook) = crate::eval::filter_hook::FilterHook::new(strategy)? {
+                hook = hook.with_obs(self.obs_emitter.clone());
+                if let Some(warmup) = self.warmup_bars.get(&a) {
+                    hook.seed_warmup(warmup);
+                }
+                filter_hooks.insert(a, hook);
+            }
+            if let Some(mut eval) =
+                crate::eval::filter_hook::MechanisticRuleEvaluator::new(strategy)?
+            {
+                if let Some(warmup) = self.warmup_bars.get(&a) {
+                    eval.seed_warmup(warmup);
+                }
+                rule_evaluators.insert(a, eval);
             }
         }
         // ERROR-1 (docs/QA/2026-06-14-eval-test-gemini-flash-churn-findings.md):
@@ -1133,21 +1195,33 @@ impl Executor {
                 .await;
                 last_partial_persist = Instant::now();
             }
-            // Feed every base-timeframe bar into the filter. The strategy
-            // cadence controls dispatch, not indicator/resampler updates;
-            // otherwise a 5m source with a 60m cadence would make the hook
-            // infer a 60m input interval and bypass its 1h aggregation.
-            let mut filter_gated = false;
-            let mut filter_trigger_context: Option<serde_json::Value> = None;
-            if let Some(hook) = filter_hook.as_mut() {
-                if let Some((&gate_asset_sym, &gate_idx)) = assets_at_ts.iter().next() {
-                    let gate_bar = &asset_bars[&gate_asset_sym][gate_idx];
-                    let in_position = active.iter().any(|a| book.position(*a).abs() > f64::EPSILON);
+            // Feed every base-timeframe bar into each asset's isolated filter.
+            // The strategy cadence controls dispatch, not indicator/resampler
+            // updates; otherwise a 5m source with a 60m cadence would make the
+            // hook infer a 60m input interval and bypass its 1h aggregation.
+            let mut filter_gated_by_asset: HashMap<xvision_core::trading::AssetSymbol, bool> =
+                HashMap::new();
+            let mut filter_trigger_context_by_asset: HashMap<
+                xvision_core::trading::AssetSymbol,
+                serde_json::Value,
+            > = HashMap::new();
+            let mut rule_signals_by_asset: HashMap<
+                xvision_core::trading::AssetSymbol,
+                crate::eval::filter_hook::MechanisticRuleSignals,
+            > = HashMap::new();
+            let record_gate_asset = assets_at_ts.keys().next().copied();
+            for (&gate_asset_sym, &gate_idx) in assets_at_ts.iter() {
+                let gate_bar = &asset_bars[&gate_asset_sym][gate_idx];
+                let in_position = book.position(gate_asset_sym).abs() > f64::EPSILON;
+                let mut asset_gated = false;
+                if let Some(hook) = filter_hooks.get_mut(&gate_asset_sym) {
                     if let Some(evaluation) = hook.evaluate_resampled(gate_bar, in_position) {
-                        hook.record(&pool, self.progress.as_ref(), &run.id, ts, &evaluation)
-                            .await?;
+                        if record_gate_asset == Some(gate_asset_sym) {
+                            hook.record(&pool, self.progress.as_ref(), &run.id, ts, &evaluation)
+                                .await?;
+                        }
                         if !evaluation.outcome.decision.is_active() {
-                            filter_gated = true;
+                            asset_gated = true;
                             if matches!(
                                 evaluation.outcome.decision,
                                 xvision_filters::runtime::ActivationDecision::SuppressedInPosition
@@ -1157,19 +1231,23 @@ impl Executor {
                                     reason: "in_position".to_string(),
                                 });
                             }
-                        } else {
-                            filter_trigger_context = evaluation.trigger_context.clone();
+                        } else if let Some(ctx) = evaluation.trigger_context {
+                            filter_trigger_context_by_asset.insert(gate_asset_sym, ctx);
                         }
                     } else {
-                        filter_gated = true;
+                        asset_gated = true;
+                    }
+                    if strategy.decision_mode == DecisionMode::Mechanistic && !hook.mechanistic_ready() {
+                        asset_gated = true;
+                        filter_trigger_context_by_asset.remove(&gate_asset_sym);
                     }
                 }
-            }
-            if strategy.decision_mode == DecisionMode::Mechanistic
-                && filter_hook.as_ref().is_some_and(|hook| !hook.mechanistic_ready())
-            {
-                filter_gated = true;
-                filter_trigger_context = None;
+                if let Some(eval) = rule_evaluators.get_mut(&gate_asset_sym) {
+                    if let Some(signals) = eval.evaluate_resampled(gate_bar, in_position) {
+                        rule_signals_by_asset.insert(gate_asset_sym, signals);
+                    }
+                }
+                filter_gated_by_asset.insert(gate_asset_sym, asset_gated);
             }
             // Cadence gate: only fire on timestamps whose minute-aligned
             // value is divisible by the strategy's cadence. Skip modulo gating
@@ -1220,6 +1298,9 @@ impl Executor {
                 // (qa-decisions-30day-count).
                 let next_bar_open = bars.get(i + 1).map(|b| b.open).unwrap_or(bar.close);
 
+                let filter_gated = filter_gated_by_asset.get(&asset_sym).copied().unwrap_or(false);
+                let filter_trigger_context = filter_trigger_context_by_asset.get(&asset_sym).cloned();
+                let latest_rule_signals = rule_signals_by_asset.get(&asset_sym).cloned();
                 let filter_gated_position_sltp_check = filter_gated
                     && book.position(asset_sym).abs() > f64::EPSILON
                     && (sltp_state.contains_key(&asset_sym)
@@ -1313,8 +1394,7 @@ impl Executor {
                         stop_loss_price: seed_sl_price,
                         take_profit_price: seed_tp_price,
                         risk_config: &strategy.risk,
-                        // Backtest is spot-only: no perps context (deferred).
-                        perps: PerpsContext::default(),
+                        perps: PerpsContext::from_ohlcv(bar),
                     },
                 )));
                 // When the DSL filter fired this bar, inject its trigger context
@@ -1414,12 +1494,21 @@ impl Executor {
                                 // event, never recompute or change exit logic.
                                 let exit_effective_sl_price = sltp.get_effective_sl_price();
                                 let exit_effective_tp_price = sltp.get_effective_tp_price();
-                                let (sltp_pnl, sltp_fee) = apply_sltp_full_exit(
+                                let sltp_costs = resolve_bar_costs(
+                                    cost_table_for(asset_sym),
+                                    &scenario.venue,
+                                    &asset,
+                                    &bar.timestamp,
+                                    default_slip_bps,
+                                    default_taker_bps,
+                                );
+                                let (sltp_pnl, sltp_fee, fill_price) = apply_sltp_full_exit(
                                     sltp_position,
                                     sltp_entry,
                                     next_bar_open,
-                                    default_slip_bps,
-                                    default_taker_bps,
+                                    sltp_costs.effective_slip_bps,
+                                    sltp_costs.effective_spread_bps,
+                                    sltp_costs.effective_taker_bps,
                                 );
                                 // Apply borrow cost for short exits.
                                 let borrow_cost = if sltp_position < -f64::EPSILON {
@@ -1448,10 +1537,6 @@ impl Executor {
                                 sltp_state.remove(&asset_sym);
                                 last_open_direction.remove(&asset_sym);
                                 n_trades += 1;
-                                let fill_price = next_bar_open
-                                    * (1.0
-                                        - default_slip_bps / 10_000.0
-                                            * if sltp_position > 0.0 { 1.0 } else { -1.0 });
                                 let sltp_row = crate::eval::store::DecisionRow {
                                     run_id: run.id.clone(),
                                     decision_index: decision_idx,
@@ -1543,8 +1628,19 @@ impl Executor {
                             }
                             Some(SltpTrigger::PartialTp1 { fraction }) => {
                                 let close_units = sltp_position.abs() * fraction;
-                                let fill_price = next_bar_open;
-                                let fee_rate = default_taker_bps / 10_000.0;
+                                let pt_costs = resolve_bar_costs(
+                                    cost_table_for(asset_sym),
+                                    &scenario.venue,
+                                    &asset,
+                                    &bar.timestamp,
+                                    default_slip_bps,
+                                    default_taker_bps,
+                                );
+                                let direction_sign = if sltp_position > 0.0 { 1.0_f64 } else { -1.0 };
+                                let adverse_frac = (pt_costs.effective_slip_bps / 10_000.0)
+                                    + (pt_costs.effective_spread_bps / 10_000.0 / 2.0);
+                                let fill_price = next_bar_open * (1.0 - adverse_frac * direction_sign);
+                                let fee_rate = pt_costs.effective_taker_bps / 10_000.0;
                                 let fee = close_units * fill_price * fee_rate;
                                 let pnl = sltp_position * fraction * (fill_price - sltp_entry) - fee;
                                 let remaining = sltp_position * (1.0 - fraction);
@@ -1883,12 +1979,16 @@ impl Executor {
                         .mechanistic_config
                         .as_ref()
                         .expect("validate_strategy ensures mechanistic_config with has_rules");
-                    let mut mech_out = mechanistic_action(
+                    let mech_bars_held = sltp_state
+                        .get(&asset_sym)
+                        .map(|state| state.bars_held)
+                        .unwrap_or(seed_bars_held);
+                    let mut mech_out = mechanistic_action_with_signals(
                         cfg,
                         book.position(asset_sym),
                         book.entry_price(asset_sym),
                         bar.close,
-                        seed_bars_held,
+                        mech_bars_held,
                         sltp_state
                             .get(&asset_sym)
                             .map(|state| state.hwm)
@@ -1896,54 +1996,28 @@ impl Executor {
                         filter_trigger_context.as_ref(),
                         history_slice,
                         bar.timestamp,
+                        latest_rule_signals.as_ref(),
                     );
                     if (mech_out.action == "long_open" || mech_out.action == "short_open")
                         && book.position(asset_sym).abs() < f64::EPSILON
                     {
-                        if let Some(veto_cfg) = cfg.veto_slot.as_ref().filter(|v| v.enabled) {
-                            let features =
-                                crate::autooptimizer::wakeup_cohort::build_causal_features(
-                                    bar,
-                                    history_slice,
-                                    filter_trigger_context.as_ref(),
-                                );
-                            let direction = if mech_out.action == "long_open" {
-                                "long"
-                            } else {
-                                "short"
-                            };
-                            let signal_name = cfg
-                                .entry_rules
-                                .first()
-                                .map(|r| r.signal_name.as_str())
-                                .unwrap_or("entry");
-                            match crate::autooptimizer::dspy_slot::evaluate_veto_slot(
-                                dispatch.as_ref(),
-                                veto_cfg,
-                                direction,
-                                signal_name,
-                                &features,
-                            )
-                            .await
-                            {
-                                Ok(decision) if decision.vetoed => {
-                                    mech_out.action = "hold".into();
-                                    mech_out.conviction = 0.0;
-                                    mech_out.justification =
-                                        format!("dspy_veto: {}", decision.rationale);
-                                }
-                                Ok(decision) => {
-                                    veto_size_mult = decision.size_mult;
-                                    mech_out.conviction = decision.size_mult;
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        %err,
-                                        "dspy veto_slot call failed; falling through to mechanistic action"
-                                    );
-                                }
-                            }
-                        }
+                        let signal_name = latest_rule_signals
+                            .as_ref()
+                            .and_then(|s| s.entry_triggered.first().copied())
+                            .and_then(|idx| cfg.entry_rules.get(idx))
+                            .or_else(|| cfg.entry_rules.first())
+                            .map(|r| r.signal_name.as_str())
+                            .unwrap_or("entry");
+                        veto_size_mult = evaluate_mechanistic_veto(
+                            cfg,
+                            dispatch.as_ref(),
+                            bar,
+                            history_slice,
+                            filter_trigger_context.as_ref(),
+                            signal_name,
+                            &mut mech_out,
+                        )
+                        .await;
                     }
                     mech_out
                 } else {
@@ -2363,14 +2437,13 @@ impl Executor {
                         let max_positions_breached =
                             max_positions > 0 && !already_open && open_positions >= max_positions as usize;
 
-                        // Perps entry veto (venue-gated). Backtest is spot-only
-                        // so `is_perp_venue=false` keeps this permanently inert
-                        // here. Funding data is not plumbed in the backtest path
-                        // (PerpsContext::default() → all None). Liq-distance is
-                        // not yet plumbed into the engine book (follow-on track);
-                        // pass None → that check no-ops.
-                        let is_perp_venue = false;
-                        let perps_funding_rate: Option<f64> = None;
+                        // Perps entry veto (venue-gated via bar perps context).
+                        // Enabled automatically when the bar carries historical
+                        // perps fields (e.g. Aster historical funding/OI/basis);
+                        // remains inert (`is_perp_venue=false`) on spot bars.
+                        let perps_ctx = PerpsContext::from_ohlcv(bar);
+                        let is_perp_venue = !perps_ctx.is_empty();
+                        let perps_funding_rate = perps_ctx.funding_rate;
                         let direction = if applied_action == "short_open" {
                             xvision_core::trading::Direction::Short
                         } else {
@@ -2709,43 +2782,20 @@ impl Executor {
                     }
                 } else {
                     // Resolve per-bar and per-asset cost overrides.
-                    let bar_cost = bar_cost_table.lookup(&bar.timestamp);
+                    let costs = resolve_bar_costs(
+                        cost_table_for(asset_sym),
+                        &scenario.venue,
+                        &asset,
+                        &bar.timestamp,
+                        default_slip_bps,
+                        default_taker_bps,
+                    );
                     let asset_override = resolve_asset_override(&scenario.venue.overrides, &asset);
 
-                    // Override precedence: per-bar array > per-asset override > scenario default.
-                    let effective_slip_bps = bar_cost
-                        .and_then(|c| c.slip_bps)
-                        .or_else(|| {
-                            asset_override
-                                .and_then(|o| o.slippage.as_ref())
-                                .and_then(|s| match s {
-                                    SlippageModel::Linear { bps } => Some(*bps as f64),
-                                    SlippageModel::None => Some(0.0),
-                                    SlippageModel::VolumeShare { .. } => None,
-                                })
-                        })
-                        .unwrap_or(default_slip_bps);
-
-                    let effective_taker_bps = bar_cost
-                        .and_then(|c| c.fee_bps)
-                        .or_else(|| {
-                            asset_override
-                                .and_then(|o| o.fees.as_ref())
-                                .map(|f| f.taker_bps as f64)
-                        })
-                        .unwrap_or(default_taker_bps);
-
-                    // Maker fee: per-bar override if present, else per-asset, else scenario default.
-                    let effective_maker_bps = bar_cost
-                    .and_then(|c| c.fee_bps) // when per-bar fee is present, use it for both sides
-                    .or_else(|| {
-                        asset_override
-                            .and_then(|o| o.fees.as_ref())
-                            .map(|f| f.maker_bps as f64)
-                    })
-                    .unwrap_or(scenario.venue.fees.maker_bps as f64);
-
-                    let effective_spread_bps = bar_cost.and_then(|c| c.spread_bps).unwrap_or(0.0);
+                    let effective_slip_bps = costs.effective_slip_bps;
+                    let effective_taker_bps = costs.effective_taker_bps;
+                    let effective_maker_bps = costs.effective_maker_bps;
+                    let effective_spread_bps = costs.effective_spread_bps;
 
                     // Determine the effective slippage model. When a per-bar
                     // slip_bps column is present, treat it as a Linear model
@@ -2754,9 +2804,8 @@ impl Executor {
                     //
                     // We store an owned fallback value so Rust doesn't reject
                     // a reference to a temporary.
-                    let per_bar_slip_present = bar_cost.and_then(|c| c.slip_bps).is_some();
                     let fallback_linear = SlippageModel::Linear { bps: 0 }; // bps ignored; value via effective_slip_bps
-                    let effective_slippage_model: &SlippageModel = if per_bar_slip_present {
+                    let effective_slippage_model: &SlippageModel = if costs.per_bar_slip_present {
                         &fallback_linear
                     } else {
                         asset_override
@@ -2764,9 +2813,7 @@ impl Executor {
                             .unwrap_or(&scenario.venue.slippage)
                     };
 
-                    let per_bar_fee_present = bar_cost.and_then(|c| c.fee_bps).is_some();
-                    let per_asset_fee_present = asset_override.and_then(|o| o.fees.as_ref()).is_some();
-                    let fee_source = resolve_fee_source(per_bar_fee_present, per_asset_fee_present);
+                    let fee_source = resolve_fee_source(costs.per_bar_fee_present, costs.per_asset_fee_present);
 
                     // Fill bar is the next bar — `bars.get(i + 1)` if present,
                     // else the current bar (terminal-bar fallback). We need its
@@ -3720,13 +3767,28 @@ impl Executor {
             .await;
         let stop_policy = runtime.stop_policy.clone();
 
-        // Per-bar filter hook for strategy-level gating. `None` for
-        // `EveryBar` strategies (the default); when `Some`, `decide_one_live`
-        // evaluates it before `run_pipeline` so cooldown_bars,
-        // max_wakeups_per_day, and wake_when_in_position are honored in
-        // live mode.
-        let mut filter_hook = crate::eval::filter_hook::FilterHook::new(strategy)?
-            .map(|hook| hook.with_obs(self.obs_emitter.clone()));
+        // Per-asset filter hooks for strategy-level gating. Empty for `EveryBar`
+        // strategies; otherwise each active asset owns an isolated `FilterHook`
+        // (and `MechanisticRuleEvaluator`) so indicator windows never bleed across assets.
+        let mut filter_hooks: HashMap<
+            xvision_core::trading::AssetSymbol,
+            crate::eval::filter_hook::FilterHook,
+        > = HashMap::new();
+        let mut rule_evaluators: HashMap<
+            xvision_core::trading::AssetSymbol,
+            crate::eval::filter_hook::MechanisticRuleEvaluator,
+        > = HashMap::new();
+        for &a in &active {
+            if let Some(hook) = crate::eval::filter_hook::FilterHook::new(strategy)? {
+                filter_hooks.insert(a, hook.with_obs(self.obs_emitter.clone()));
+            }
+            if let Some(eval) =
+                crate::eval::filter_hook::MechanisticRuleEvaluator::new(strategy)?
+            {
+                rule_evaluators.insert(a, eval);
+            }
+        }
+        let perp_http = reqwest::Client::new();
 
         // SLTP parity: per-asset stop-loss / take-profit state.
         let mut sltp_state: std::collections::BTreeMap<
@@ -3779,7 +3841,7 @@ impl Executor {
             run_id = %run.id,
             strategy = %strategy.manifest.id,
             active_assets = ?active.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            filter = %filter_hook.as_ref().map_or("none", |_| "active"),
+            filter = %if filter_hooks.is_empty() { "none" } else { "active" },
             bar_limit = ?stop_policy.bar_limit,
             "live loop: entering bar stream",
         );
@@ -3847,16 +3909,19 @@ impl Executor {
                         .with_context(|| format!("record warmup bar idx={bar_count}"))?;
                     bar_count += 1;
                 }
-                // Push warmup bars through the filter hook so the
-                // indicator engine accumulates the bars it needs to exit
+                // Push warmup bars through this asset's isolated filter hook so
+                // its indicator engine accumulates the bars it needs to exit
                 // the Warming state. Must run BEFORE hist.extend() which
                 // consumes `bars`.
                 if strategy.decision_mode != DecisionMode::Mechanistic {
-                    if let Some(hook) = filter_hook.as_mut() {
+                    if let Some(hook) = filter_hooks.get_mut(&asset) {
                         for bar in &bars {
                             hook.evaluate_resampled(bar, false);
                         }
                     }
+                }
+                if let Some(eval) = rule_evaluators.get_mut(&asset) {
+                    eval.seed_warmup(&bars);
                 }
                 // Seed per-asset history for the LLM seed context.
                 if let Some(hist) = history.get_mut(&asset) {
@@ -3870,7 +3935,7 @@ impl Executor {
             run_id = %run.id,
             strategy = %strategy.manifest.id,
             active_assets = ?active.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            filter = %filter_hook.as_ref().map_or("none", |_| "active"),
+            filter = %if filter_hooks.is_empty() { "none" } else { "active" },
             bar_limit = ?stop_policy.bar_limit,
             "live loop: entering bar stream",
         );
@@ -4161,20 +4226,12 @@ impl Executor {
             let sign_before = signum_f64(book.position(asset_sym));
             let realized_before = book.realized();
 
-            // Hang belt: --max-agent-ms races the dispatch against a timeout
-            // budget. On expiry the agent task is CANCELLED and any late
-            // result discarded — no decision is accepted from an agent that
-            // blew its budget (limits.rs contract). No limit configured =>
-            // effectively infinite budget, pure passthrough.
-            let agent_budget = std::time::Duration::from_millis(
-                self.limits
-                    .as_ref()
-                    .and_then(|l| l.max_agent_ms)
-                    .unwrap_or(u64::MAX),
-            );
-            let dispatched = tokio::time::timeout(
-                agent_budget,
-                self.decide_one_live(
+            // --max-agent-ms is scoped strictly to model inference inside
+            // `decide_one_live` (never wrapping broker submission or book
+            // updates, so a timeout can never orphan a live order).
+            let record_filter_eval = active.first().copied() == Some(asset_sym);
+            let dispatched = self
+                .decide_one_live(
                     DecideOneLiveCtx {
                         run,
                         strategy,
@@ -4201,7 +4258,10 @@ impl Executor {
                         multi_filter_config,
                         daily_loss_day,
                         daily_realized_at_day_start,
-                        filter_hook: filter_hook.as_mut(),
+                        filter_hook: filter_hooks.get_mut(&asset_sym),
+                        record_filter_eval,
+                        rule_evaluator: rule_evaluators.get_mut(&asset_sym),
+                        perp_http: &perp_http,
                         episodic_store: &mut episodic_store,
                         sltp_state: &mut sltp_state,
                         wake_never,
@@ -4215,11 +4275,8 @@ impl Executor {
                     },
                     &mut runtime.fill_sink,
                     &mut book,
-                ),
-            )
-            .await
-            .map_err(|_| LiveDispatchAbort::TimedOut)
-            .and_then(|inner| inner.map_err(LiveDispatchAbort::Error));
+                )
+                .await;
             let outcome = match dispatched {
                 Ok(o) => {
                     // A successful dispatch ends any consecutive-skip streak.
@@ -4671,7 +4728,7 @@ impl Executor {
         ctx: DecideOneLiveCtx<'_>,
         fill_sink: &mut RealBrokerFills,
         book: &mut crate::eval::executor::book::PortfolioBook,
-    ) -> Result<LiveDecisionOutcome> {
+    ) -> std::result::Result<LiveDecisionOutcome, LiveDispatchAbort> {
         let DecideOneLiveCtx {
             run,
             strategy,
@@ -4699,6 +4756,9 @@ impl Executor {
             mut daily_loss_day,
             mut daily_realized_at_day_start,
             mut filter_hook,
+            record_filter_eval,
+            mut rule_evaluator,
+            perp_http,
             episodic_store,
             sltp_state,
             wake_never,
@@ -4727,17 +4787,26 @@ impl Executor {
             .unwrap_or(bar.timestamp);
         let source_window_end = bar.timestamp;
 
+        // Populate live perps context (funding, OI, mark/index basis) on
+        // perp venues when the incoming bar didn't already carry them.
+        let mut enriched_bar = bar.clone();
+        if fill_sink.is_perp_venue() && enriched_bar.funding_rate_8h.is_none() {
+            if let Some(snap) =
+                xvision_data::perp_feed::fetch_live_perp_snapshot(perp_http, asset, None).await
+            {
+                enriched_bar.funding_rate_8h = Some(snap.funding_rate);
+                enriched_bar.open_interest = Some(snap.open_interest);
+                enriched_bar.mark_price = Some(snap.mark_price);
+                enriched_bar.mark_index_basis = snap.mark_index_basis;
+            }
+        }
+        let bar = &enriched_bar;
+
         // For live the next-open reference is the current bar's close — we
         // don't have a T+1 bar yet (the broker fills at the live market
         // price; `next_open` is only the reference price for sizing).
         let next_open = bar.close;
-        // LIVE PERPS ATTACH POINT: extracted to a named binding so the R3 veto
-        // below can read `perps_ctx.funding_rate` without duplicating the
-        // default. A follow-on track populates funding/OI here from an
-        // out-of-band poller (xvision_data::perp_feed::fetch_perp_snapshot).
-        // Until that poller exists all fields are None → the funding-carry veto
-        // no-ops regardless of `is_perp_venue`.
-        let perps_ctx = PerpsContext::default();
+        let perps_ctx = PerpsContext::from_ohlcv(bar);
 
         let last_closed_times = supported_timeframes
             .iter()
@@ -4791,17 +4860,19 @@ impl Executor {
         // even when the filter suppresses dispatch.
         let mut filter_gated = false;
         let mut filter_trigger_context: Option<serde_json::Value> = None;
+        let in_position = book.position(asset_sym).abs() > f64::EPSILON;
         if let Some(hook) = filter_hook.as_mut() {
-            let in_position = book.position(asset_sym).abs() > f64::EPSILON;
             if let Some(evaluation) = hook.evaluate_resampled(bar, in_position) {
-                hook.record(
-                    store.pool(),
-                    self.progress.as_ref(),
-                    &run.id,
-                    decision_ts,
-                    &evaluation,
-                )
-                .await?;
+                if record_filter_eval {
+                    hook.record(
+                        store.pool(),
+                        self.progress.as_ref(),
+                        &run.id,
+                        decision_ts,
+                        &evaluation,
+                    )
+                    .await?;
+                }
                 if !evaluation.outcome.decision.is_active() {
                     filter_gated = true;
                     if matches!(
@@ -4820,6 +4891,9 @@ impl Executor {
                 filter_gated = true;
             }
         }
+        let live_rule_signals = rule_evaluator
+            .as_mut()
+            .and_then(|eval| eval.evaluate_resampled(bar, in_position));
         if strategy.decision_mode == DecisionMode::Mechanistic
             && filter_hook.as_ref().is_some_and(|hook| !hook.mechanistic_ready())
         {
@@ -5110,13 +5184,14 @@ impl Executor {
         let pre_fill_position = book.position(asset_sym);
         let pre_fill_entry = book.entry_price(asset_sym);
 
+        let mut veto_size_mult = 1.0_f64;
         let (input_tokens, output_tokens, parsed) =
             if strategy.decision_mode == crate::strategies::DecisionMode::Mechanistic {
                 let cfg = strategy
                     .mechanistic_config
                     .as_ref()
                     .expect("validate_strategy ensures mechanistic_config");
-                let parsed = mechanistic_action(
+                let mut parsed = mechanistic_action_with_signals(
                     cfg,
                     pre_fill_position,
                     pre_fill_entry,
@@ -5132,7 +5207,29 @@ impl Executor {
                     filter_trigger_context.as_ref(),
                     &history_slice,
                     bar.timestamp,
+                    live_rule_signals.as_ref(),
                 );
+                if (parsed.action == "long_open" || parsed.action == "short_open")
+                    && pre_fill_position.abs() < f64::EPSILON
+                {
+                    let signal_name = live_rule_signals
+                        .as_ref()
+                        .and_then(|s| s.entry_triggered.first().copied())
+                        .and_then(|idx| cfg.entry_rules.get(idx))
+                        .or_else(|| cfg.entry_rules.first())
+                        .map(|r| r.signal_name.as_str())
+                        .unwrap_or("entry");
+                    veto_size_mult = evaluate_mechanistic_veto(
+                        cfg,
+                        dispatch.as_ref(),
+                        bar,
+                        &history_slice,
+                        filter_trigger_context.as_ref(),
+                        signal_name,
+                        &mut parsed,
+                    )
+                    .await;
+                }
                 (0u64, 0u64, parsed)
             } else {
                 // WS-17: open decision span for live observability.
@@ -5183,7 +5280,7 @@ impl Executor {
                     .await;
                 }
 
-                let outs = Self::while_active(
+                let pipeline_fut = Self::while_active(
                     store,
                     &run.id,
                     run_pipeline(PipelineInputs {
@@ -5215,8 +5312,38 @@ impl Executor {
                         native: self.native.clone(),
                         model_call_span_id: decision_model_span_id.clone(),
                     }),
-                )
-                .await;
+                );
+                let outs = if let Some(max_agent_ms) =
+                    self.limits.as_ref().and_then(|l| l.max_agent_ms)
+                {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(max_agent_ms),
+                        pipeline_fut,
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_elapsed) => {
+                            if let Some(obs) = self.obs_emitter.as_ref() {
+                                if let Some(dm_span_id) = decision_model_span_id.as_ref() {
+                                    obs.emit_span_finished_error(
+                                        dm_span_id,
+                                        "agent exceeded --max-agent-ms",
+                                    )
+                                    .await;
+                                }
+                                obs.emit_span_finished_error(
+                                    &span_id,
+                                    "agent exceeded --max-agent-ms",
+                                )
+                                .await;
+                            }
+                            return Err(LiveDispatchAbort::TimedOut);
+                        }
+                    }
+                } else {
+                    pipeline_fut.await
+                };
                 if let (Some(obs), Some(dm_span_id)) =
                     (self.obs_emitter.as_ref(), decision_model_span_id.as_ref())
                 {
@@ -5231,7 +5358,7 @@ impl Executor {
                         if let Some(obs) = self.obs_emitter.as_ref() {
                             obs.emit_span_finished_error(&span_id, &e.to_string()).await;
                         }
-                        return Err(e);
+                        return Err(e.into());
                     }
                 };
 
@@ -5246,7 +5373,7 @@ impl Executor {
                                 .await;
                         }
                         let err = TraderOutput::missing_response_error(&run.id, decision_idx);
-                        return Err(err.into());
+                        return Err(LiveDispatchAbort::Error(err.into()));
                     }
                 };
                 let trader_model_id = trader_model_id(agent_slots, strategy);
@@ -5262,7 +5389,7 @@ impl Executor {
                             obs.emit_span_finished_error(&span_id, &e.to_string()).await;
                         }
                         let err = e.with_model_hint(trader_model_id.as_deref());
-                        return Err(err.into());
+                        return Err(LiveDispatchAbort::Error(err.into()));
                     }
                 };
                 (input_tokens, output_tokens, parsed)
@@ -5355,7 +5482,8 @@ impl Executor {
                             .map(|(_, pos, _entry, mark)| pos.abs() * mark)
                             .sum();
                         let new_notional = {
-                            let usd_at_risk = equity * strategy.risk.risk_pct_per_trade;
+                            let usd_at_risk =
+                                equity * strategy.risk.risk_pct_per_trade * veto_size_mult;
                             usd_at_risk.max(0.0)
                         };
                         crate::strategies::risk::perps::exceeds_total_exposure(
@@ -5463,7 +5591,7 @@ impl Executor {
                     taker_bps: scenario.venue.fees.taker_bps as f64,
                     maker_bps: scenario.venue.fees.maker_bps as f64,
                     equity,
-                    risk_pct: strategy.risk.risk_pct_per_trade,
+                    risk_pct: strategy.risk.risk_pct_per_trade * veto_size_mult,
                     slippage_model: scenario.venue.slippage.clone(),
                     fee_source: crate::eval::scenario::FeeSource::Default,
                     asset: asset.to_string(),
@@ -6027,6 +6155,12 @@ enum LiveDispatchAbort {
     TimedOut,
 }
 
+impl From<anyhow::Error> for LiveDispatchAbort {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Error(err)
+    }
+}
+
 /// Sign of a book position with an epsilon dead-zone: 1 long, -1 short,
 /// 0 flat. Used by the live loop's round-trip detection.
 fn signum_f64(x: f64) -> i32 {
@@ -6170,6 +6304,11 @@ struct DecideOneLiveCtx<'a> {
     /// strategies (the default); when `Some`, `decide_one_live` evaluates
     /// it before `run_pipeline` and skips when the filter says "not active".
     filter_hook: Option<&'a mut crate::eval::filter_hook::FilterHook>,
+    /// Whether this asset should record its filter evaluation row to
+    /// `eval_filter_evaluations` (keyed `(run_id, bar_index)`).
+    record_filter_eval: bool,
+    rule_evaluator: Option<&'a mut crate::eval::filter_hook::MechanisticRuleEvaluator>,
+    perp_http: &'a reqwest::Client,
     /// In-memory episodic store shared across all decisions in this live run.
     episodic_store: &'a mut crate::agent::episodic::EpisodicStore,
     /// Per-asset SLTP state for deterministic stop-loss / take-profit.
@@ -6493,10 +6632,86 @@ pub fn classify_aggressor_side(
     AggressorSide::Taker
 }
 
+/// Apply Stage-B causal veto/sizing backend (in-process ONNX meta-model or
+/// DSPy LLM veto slot) on a flat-to-position entry signal.
+async fn evaluate_mechanistic_veto(
+    cfg: &MechanisticConfig,
+    dispatch: &dyn LlmDispatch,
+    bar: &Ohlcv,
+    history_slice: &[&Ohlcv],
+    filter_trigger_context: Option<&serde_json::Value>,
+    signal_name: &str,
+    mech_out: &mut TraderOutput,
+) -> f64 {
+    let mut size_mult = 1.0_f64;
+    let Some(backend) = cfg.effective_veto_backend().filter(|b| b.is_enabled()) else {
+        return size_mult;
+    };
+    let features = crate::autooptimizer::wakeup_cohort::build_causal_features(
+        bar,
+        history_slice,
+        filter_trigger_context,
+    );
+    let direction = if mech_out.action == "long_open" {
+        "long"
+    } else {
+        "short"
+    };
+    let res = match &backend {
+        crate::strategies::VetoBackend::LlmSlot(veto_cfg) => {
+            crate::autooptimizer::dspy_slot::evaluate_veto_slot(
+                dispatch,
+                veto_cfg,
+                direction,
+                signal_name,
+                &features,
+            )
+            .await
+        }
+        crate::strategies::VetoBackend::OnnxMetaModel {
+            path,
+            threshold,
+            sizing_curve,
+            feature_names,
+            ..
+        } => crate::autooptimizer::onnx_meta::evaluate_onnx_meta_model(
+            std::path::Path::new(path),
+            *threshold,
+            sizing_curve,
+            feature_names.as_deref(),
+            direction,
+            &features,
+        ),
+    };
+    match res {
+        Ok(decision) if decision.vetoed => {
+            mech_out.action = "hold".into();
+            mech_out.conviction = 0.0;
+            if !decision.rationale.is_empty() {
+                mech_out.justification = format!("stage_b_veto: {}", decision.rationale);
+            }
+        }
+        Ok(decision) => {
+            size_mult = decision.size_mult;
+            mech_out.conviction = decision.size_mult;
+            if !decision.rationale.is_empty() {
+                mech_out.justification = decision.rationale;
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                "stage-b veto backend failed; falling through to mechanistic action"
+            );
+        }
+    }
+    size_mult
+}
+
 /// Apply mechanistic entry and close policies without an LLM call. `bars_held`
 /// counts executor decision cycles (for a 5m strategy, one unit is one 5m
 /// cycle), not wall-clock hours.
-fn mechanistic_action(
+pub(crate) fn mechanistic_action(
     cfg: &MechanisticConfig,
     position: f64,
     entry_price: f64,
@@ -6507,12 +6722,62 @@ fn mechanistic_action(
     history: &[&Ohlcv],
     timestamp: chrono::DateTime<Utc>,
 ) -> TraderOutput {
+    mechanistic_action_with_signals(
+        cfg,
+        position,
+        entry_price,
+        mark_price,
+        bars_held,
+        peak_price,
+        filter_context,
+        history,
+        timestamp,
+        None,
+    )
+}
+
+pub(crate) fn mechanistic_action_with_signals(
+    cfg: &MechanisticConfig,
+    position: f64,
+    entry_price: f64,
+    mark_price: f64,
+    bars_held: u32,
+    peak_price: f64,
+    filter_context: Option<&serde_json::Value>,
+    history: &[&Ohlcv],
+    timestamp: chrono::DateTime<Utc>,
+    rule_signals: Option<&crate::eval::filter_hook::MechanisticRuleSignals>,
+) -> TraderOutput {
     if position.abs() < f64::EPSILON || entry_price <= 0.0 {
         if !mechanistic_session_open(cfg.entry_session_utc.as_deref(), timestamp) {
             return TraderOutput {
                 action: "hold".into(),
                 conviction: 0.5,
                 justification: "mechanistic: outside entry session".into(),
+                ..Default::default()
+            };
+        }
+        if let Some(signals) = rule_signals.filter(|s| s.has_entry_trees) {
+            let triggered_rule = signals
+                .entry_triggered
+                .iter()
+                .find_map(|&idx| cfg.entry_rules.get(idx));
+            let Some(rule) = triggered_rule else {
+                return TraderOutput {
+                    action: "hold".into(),
+                    conviction: 0.5,
+                    justification: "mechanistic: no entry condition matched".into(),
+                    ..Default::default()
+                };
+            };
+            let action = match rule.direction {
+                crate::strategies::EntryDirection::Long => "long_open",
+                crate::strategies::EntryDirection::Short => "short_open",
+            };
+            return TraderOutput {
+                action: action.into(),
+                conviction: 1.0,
+                justification: format!("mechanistic entry: {}", rule.signal_name),
                 ..Default::default()
             };
         }
@@ -6552,8 +6817,14 @@ fn mechanistic_action(
     } else {
         (entry_price - mark_price) / entry_price * 100.0
     };
-    let peak = peak_price.max(entry_price);
-    for policy in &cfg.close_policies {
+    let peak = if position > 0.0 {
+        peak_price.max(entry_price)
+    } else if peak_price > 0.0 {
+        peak_price.min(entry_price)
+    } else {
+        entry_price
+    };
+    for (idx, policy) in cfg.close_policies.iter().enumerate() {
         let (hit, label) = match policy {
             ClosePolicy::StopLoss { pct } => (pnl_pct <= -*pct, "stop_loss"),
             ClosePolicy::TakeProfit { pct } => (pnl_pct >= *pct, "take_profit"),
@@ -6575,6 +6846,24 @@ fn mechanistic_action(
                 };
                 (pnl >= *usd, "target_pnl")
             }
+            ClosePolicy::SignalExit {
+                conditions: Some(_),
+                direction,
+            } => {
+                let dir_ok = match direction {
+                    None => true,
+                    Some(crate::strategies::EntryDirection::Long) => position > 0.0,
+                    Some(crate::strategies::EntryDirection::Short) => position < 0.0,
+                };
+                let hit = dir_ok
+                    && rule_signals
+                        .map(|s| s.exit_triggered.contains(&idx))
+                        .unwrap_or(false);
+                (hit, "signal_exit")
+            }
+            ClosePolicy::SignalExit {
+                conditions: None, ..
+            } => (false, "signal_exit"),
         };
         if hit {
             return TraderOutput {
@@ -6593,7 +6882,7 @@ fn mechanistic_action(
     }
 }
 
-fn mechanistic_session_open(spec: Option<&str>, timestamp: chrono::DateTime<Utc>) -> bool {
+pub(crate) fn mechanistic_session_open(spec: Option<&str>, timestamp: chrono::DateTime<Utc>) -> bool {
     let Some(spec) = spec else { return true };
     let mut parts = spec.split('-');
     let (Ok(start), Ok(end)) = (
@@ -6613,20 +6902,17 @@ fn mechanistic_session_open(spec: Option<&str>, timestamp: chrono::DateTime<Utc>
     }
 }
 
-fn mechanistic_trend(
+pub(crate) fn mechanistic_trend(
     filter_context: Option<&serde_json::Value>,
     history: &[&Ohlcv],
     current_price: f64,
 ) -> Option<bool> {
     trend_from_filter_context(filter_context, current_price).or_else(|| {
-        let mut ema = None;
+        let mut ema = xvision_indicators::EmaState::new(21);
         for bar in history {
-            ema = Some(match ema {
-                None => bar.close,
-                Some(previous) => previous + (2.0 / 22.0) * (bar.close - previous),
-            });
+            ema.push(bar.close);
         }
-        ema.map(|value| current_price > value)
+        ema.value().map(|value| current_price > value)
     })
 }
 
@@ -7200,26 +7486,94 @@ fn inherited_early_stop_row(
     }
 }
 
+struct ResolvedBarCosts {
+    effective_slip_bps: f64,
+    effective_spread_bps: f64,
+    effective_taker_bps: f64,
+    effective_maker_bps: f64,
+    per_bar_slip_present: bool,
+    per_bar_fee_present: bool,
+    per_asset_fee_present: bool,
+}
+
+fn resolve_bar_costs(
+    bar_cost_table: &BarCostTable,
+    venue: &VenueSettings,
+    asset: &str,
+    ts: &chrono::DateTime<Utc>,
+    default_slip_bps: f64,
+    default_taker_bps: f64,
+) -> ResolvedBarCosts {
+    let bar_cost = bar_cost_table.lookup(ts);
+    let asset_override = resolve_asset_override(&venue.overrides, asset);
+
+    let effective_slip_bps = bar_cost
+        .and_then(|c| c.slip_bps)
+        .or_else(|| {
+            asset_override
+                .and_then(|o| o.slippage.as_ref())
+                .and_then(|s| match s {
+                    SlippageModel::Linear { bps } => Some(*bps as f64),
+                    SlippageModel::None => Some(0.0),
+                    SlippageModel::VolumeShare { .. } => None,
+                })
+        })
+        .unwrap_or(default_slip_bps);
+
+    let effective_taker_bps = bar_cost
+        .and_then(|c| c.fee_bps)
+        .or_else(|| {
+            asset_override
+                .and_then(|o| o.fees.as_ref())
+                .map(|f| f.taker_bps as f64)
+        })
+        .unwrap_or(default_taker_bps);
+
+    let effective_maker_bps = bar_cost
+        .and_then(|c| c.fee_bps)
+        .or_else(|| {
+            asset_override
+                .and_then(|o| o.fees.as_ref())
+                .map(|f| f.maker_bps as f64)
+        })
+        .unwrap_or(venue.fees.maker_bps as f64);
+
+    let effective_spread_bps = bar_cost.and_then(|c| c.spread_bps).unwrap_or(0.0);
+
+    ResolvedBarCosts {
+        effective_slip_bps,
+        effective_spread_bps,
+        effective_taker_bps,
+        effective_maker_bps,
+        per_bar_slip_present: bar_cost.and_then(|c| c.slip_bps).is_some(),
+        per_bar_fee_present: bar_cost.and_then(|c| c.fee_bps).is_some(),
+        per_asset_fee_present: asset_override.and_then(|o| o.fees.as_ref()).is_some(),
+    }
+}
+
 /// Compute fill price, fee, and realized PnL for a full SLTP exit.
 ///
-/// Returns `(pnl, fee)`. Slippage is adverse to the exiting side:
-/// long exits fill slightly below `next_open`, short exits slightly above.
+/// Returns `(pnl, fee, fill_price)`. Slippage and half-spread are adverse to
+/// the exiting side: long exits fill slightly below `next_open`, short exits
+/// slightly above.
 fn apply_sltp_full_exit(
     position: f64,
     entry_price: f64,
     next_open: f64,
     slip_bps: f64,
+    spread_bps: f64,
     taker_bps: f64,
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     debug_assert!(
         position.abs() > 0.0,
         "apply_sltp_full_exit called with zero position"
     );
     let direction_sign = if position > 0.0 { 1.0_f64 } else { -1.0 };
-    let fill_price = next_open * (1.0 - slip_bps / 10_000.0 * direction_sign);
+    let adverse_frac = (slip_bps / 10_000.0) + (spread_bps / 10_000.0 / 2.0);
+    let fill_price = next_open * (1.0 - adverse_frac * direction_sign);
     let fee = position.abs() * fill_price * taker_bps / 10_000.0;
     let pnl = position * (fill_price - entry_price) - fee;
-    (pnl, fee)
+    (pnl, fee, fill_price)
 }
 
 fn fill_side_for_action(action: &str, pre_fill_position: f64) -> &'static str {
@@ -7385,6 +7739,15 @@ pub struct PerpsContext {
 }
 
 impl PerpsContext {
+    pub fn from_ohlcv(bar: &Ohlcv) -> Self {
+        Self {
+            funding_rate: bar.funding_rate_8h,
+            open_interest: bar.open_interest,
+            mark_index_basis: bar.mark_index_basis,
+            long_short_ratio: bar.long_short_ratio,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.funding_rate.is_none()
             && self.open_interest.is_none()
@@ -7815,6 +8178,7 @@ fn compute_regime_label(window: &[&Ohlcv]) -> Option<String> {
             low: b.low,
             close: b.close,
             volume: b.volume,
+            ..Default::default()
         })
         .collect();
     crate::eval::regime::derive_regime_labels(&bars).regime_label
@@ -8518,6 +8882,7 @@ mod causal_seed_tests {
             low: 99.0,
             close: 101.0,
             volume: 500.0,
+            ..Default::default()
         };
         let active = vec!["BTC/USD".to_string()];
         let risk: RiskConfig = serde_json::from_value(serde_json::json!({
@@ -8555,5 +8920,78 @@ mod causal_seed_tests {
             seed.pointer("/market_data/reference_price_usd").and_then(|v| v.as_f64()),
             Some(101.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod wave_a_cost_unit_tests {
+    use super::*;
+    use crate::eval::cost_arrays::BarCostEntry;
+    use chrono::TimeZone;
+
+    #[test]
+    fn resolve_bar_costs_follows_per_bar_then_per_asset_then_default() {
+        let ts_bar = Utc.with_ymd_and_hms(2025, 2, 1, 0, 0, 0).unwrap();
+        let ts_other = Utc.with_ymd_and_hms(2025, 2, 1, 1, 0, 0).unwrap();
+        let table = BarCostTable::from_entries(vec![BarCostEntry {
+            timestamp: ts_bar,
+            fee_bps: Some(33.0),
+            slip_bps: Some(12.0),
+            spread_bps: Some(6.0),
+        }]);
+        let mut venue = VenueSettings::default();
+        venue.fees.taker_bps = 10;
+        venue.fees.maker_bps = 5;
+        venue.overrides.push(VenueOverride {
+            symbol_pattern: "BTC/USD".into(),
+            fees: Some(crate::eval::scenario::Fees {
+                maker_bps: 7,
+                taker_bps: 18,
+            }),
+            slippage: Some(SlippageModel::Linear { bps: 9 }),
+            borrow_bps_per_day: None,
+        });
+
+        let bar_hit = resolve_bar_costs(&table, &venue, "BTC/USD", &ts_bar, 4.0, 10.0);
+        assert_eq!(bar_hit.effective_taker_bps, 33.0);
+        assert_eq!(bar_hit.effective_maker_bps, 33.0);
+        assert_eq!(bar_hit.effective_slip_bps, 12.0);
+        assert_eq!(bar_hit.effective_spread_bps, 6.0);
+        assert!(bar_hit.per_bar_fee_present);
+        assert!(bar_hit.per_bar_slip_present);
+
+        let asset_hit = resolve_bar_costs(&table, &venue, "BTC/USD", &ts_other, 4.0, 10.0);
+        assert_eq!(asset_hit.effective_taker_bps, 18.0);
+        assert_eq!(asset_hit.effective_maker_bps, 7.0);
+        assert_eq!(asset_hit.effective_slip_bps, 9.0);
+        assert_eq!(asset_hit.effective_spread_bps, 0.0);
+        assert!(!asset_hit.per_bar_fee_present);
+        assert!(asset_hit.per_asset_fee_present);
+
+        let default_hit = resolve_bar_costs(&table, &venue, "ETH/USD", &ts_other, 4.0, 10.0);
+        assert_eq!(default_hit.effective_taker_bps, 10.0);
+        assert_eq!(default_hit.effective_maker_bps, 5.0);
+        assert_eq!(default_hit.effective_slip_bps, 4.0);
+        assert_eq!(default_hit.effective_spread_bps, 0.0);
+    }
+
+    #[test]
+    fn apply_sltp_full_exit_applies_slip_half_spread_and_taker_fee() {
+        // Long exit: 10 units @ entry 100, next_open 110, slip 10 bps, spread 20 bps (half=10 bps), taker 50 bps.
+        // Total adverse price impact = 20 bps = 0.002 -> fill = 110 * (1 - 0.002) = 109.78
+        // Fee = 10 * 109.78 * 0.005 = 5.489
+        // PnL = 10 * (109.78 - 100.0) - 5.489 = 97.8 - 5.489 = 92.311
+        let (pnl, fee, fill_price) = apply_sltp_full_exit(10.0, 100.0, 110.0, 10.0, 20.0, 50.0);
+        assert!((fill_price - 109.78).abs() < 1e-9);
+        assert!((fee - 5.489).abs() < 1e-9);
+        assert!((pnl - 92.311).abs() < 1e-9);
+
+        // Short exit: -10 units @ entry 100, next_open 90, slip 10 bps, spread 20 bps (half=10 bps), taker 50 bps.
+        // Adverse short exit fills higher: 90 * (1 + 0.002) = 90.18
+        let (short_pnl, short_fee, short_fill) =
+            apply_sltp_full_exit(-10.0, 100.0, 90.0, 10.0, 20.0, 50.0);
+        assert!((short_fill - 90.18).abs() < 1e-9);
+        assert!((short_fee - 10.0 * 90.18 * 0.005).abs() < 1e-9);
+        assert!((short_pnl - (-10.0 * (90.18 - 100.0) - short_fee)).abs() < 1e-9);
     }
 }

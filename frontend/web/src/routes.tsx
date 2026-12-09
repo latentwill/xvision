@@ -44,6 +44,7 @@ const SettingsSkillsRoute = lazy(() => import("./routes/settings").then((m) => (
 const SettingsWalletRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.SettingsWalletRoute })));
 const SettingsMarketplaceRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.SettingsMarketplaceRoute })));
 const AutoresearcherSettingsRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.AutoresearcherSettingsRoute })));
+const SettingsDecisionModelsRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.SettingsDecisionModelsRoute })));
 const SettingsToolsRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.SettingsToolsRoute })));
 const SafetyRoute = lazy(() => import("./routes/safety").then((m) => ({ default: m.SafetyRoute })));
 const ChartLabLayout = lazy(() => import("./routes/chart-lab").then((m) => ({ default: m.ChartLabLayout })));
@@ -280,6 +281,7 @@ export const router = createBrowserRouter([
           { path: "wallet", element: page(<SettingsWalletRoute />) },
           { path: "marketplace", element: page(<SettingsMarketplaceRoute />) },
           { path: "autoresearcher", element: page(<AutoresearcherSettingsRoute />) },
+          { path: "decision-models", element: page(<SettingsDecisionModelsRoute />) },
           { path: "tool-policy", element: <Navigate to="/agents" replace /> },
           { path: "identity", element: <Navigate to="/settings/marketplace" replace /> },
           { path: "tools", element: page(<SettingsToolsRoute />) },

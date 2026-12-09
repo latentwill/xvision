@@ -141,6 +141,7 @@ fn bar(close: f64) -> Ohlcv {
         low: close - 1.0,
         close,
         volume: 1_000.0,
+        ..Default::default()
     }
 }
 

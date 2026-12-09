@@ -4,7 +4,8 @@ use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 
 use super::content_hash::ContentHash;
-use super::lineage::{LineageNode, LineageStore};
+use super::lineage::{LineageNode, LineageStatus, LineageStore};
+use super::map_elites::load_archive;
 use super::mutator_ladder::read_node_delta_sharpe;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +20,7 @@ pub enum ParentPolicy {
     RoundRobin,
     TopK { k: usize, score_field: ScoreField },
     EpsilonGreedy { epsilon: f64, score_field: ScoreField },
+    MapElites,
 }
 
 /// Returns up to `m` active leaf nodes from `lineage` according to `policy`.
@@ -70,7 +72,51 @@ pub async fn select_parents_for_root(
             let sorted = sort_by_real_score(leaves, score_field, lineage).await;
             epsilon_greedy_select(sorted, m, *epsilon, rng_seed)
         }
+        ParentPolicy::MapElites => {
+            map_elites_select(leaves, lineage, root_hash, m, rng_seed).await?
+        }
     })
+}
+
+async fn map_elites_select(
+    leaves: Vec<LineageNode>,
+    lineage: &LineageStore,
+    root_hash: Option<&ContentHash>,
+    m: usize,
+    rng_seed: u64,
+) -> Result<Vec<LineageNode>> {
+    let archive = load_archive(&lineage.pool, root_hash).await?;
+    let sampled = archive.sample_parents(m, rng_seed);
+    let mut selected = Vec::with_capacity(m);
+    let mut seen = std::collections::HashSet::new();
+
+    for elite in sampled {
+        if let Some(node) = lineage.get(&elite.bundle_hash).await? {
+            if node.status == LineageStatus::Active && seen.insert(node.bundle_hash) {
+                selected.push(node);
+            }
+        }
+    }
+
+    if selected.len() < m {
+        let mut remaining: Vec<LineageNode> = leaves
+            .into_iter()
+            .filter(|n| !seen.contains(&n.bundle_hash))
+            .collect();
+        if !remaining.is_empty() {
+            remaining.sort_by_key(|n| n.created_at);
+            for node in remaining {
+                if selected.len() >= m {
+                    break;
+                }
+                if seen.insert(node.bundle_hash) {
+                    selected.push(node);
+                }
+            }
+        }
+    }
+
+    Ok(selected)
 }
 
 /// Score a node using recorded gate scores (`autooptimizer_gate_records`) when
@@ -290,5 +336,92 @@ mod tests {
             "TopK must pick the child (higher delta_sharpe=0.80) not the root (0.10). \
              With the old hash-proxy stub this was pseudo-random/wrong."
         );
+    }
+
+    #[tokio::test]
+    async fn map_elites_selects_distinct_niches_over_single_sharpe_leader() {
+        use crate::autooptimizer::map_elites::{
+            upsert_archive_elite, ArchiveElite, MapElitesCell, RegimeProfileBucket,
+            TradeFrequencyBucket,
+        };
+
+        let pool = fresh_pool().await;
+        let lineage = LineageStore::new(pool.clone());
+
+        let root = make_node(0x01, None);
+        let defensive = make_node(0x02, Some(root.bundle_hash));
+        let trend = make_node(0x03, Some(root.bundle_hash));
+        let same_cell_runner_up = make_node(0x04, Some(root.bundle_hash));
+
+        for node in [&root, &defensive, &trend, &same_cell_runner_up] {
+            lineage.insert(node).await.expect("insert node");
+            record_proposal(&pool, &node.bundle_hash, "mock", "mock", "v1")
+                .await
+                .expect("record_proposal");
+        }
+        // Suppose defensive and runner_up have highest single-window delta_sharpe,
+        // while trend has lower single-window delta_sharpe.
+        record_outcome(&pool, &defensive.bundle_hash, 2.0).await.unwrap();
+        record_outcome(&pool, &same_cell_runner_up.bundle_hash, 1.8).await.unwrap();
+        record_outcome(&pool, &trend.bundle_hash, 0.4).await.unwrap();
+
+        upsert_archive_elite(
+            &pool,
+            &ArchiveElite {
+                bundle_hash: defensive.bundle_hash,
+                root_bundle_hash: Some(root.bundle_hash),
+                cell: MapElitesCell {
+                    trade_frequency: TradeFrequencyBucket::Low,
+                    regime_profile: RegimeProfileBucket::Defensive,
+                },
+                fitness: 3.0,
+                trimmed_mean_net_return_pct: 0.2,
+                sortino: 1.0,
+                calmar: 0.2,
+                profitable_fraction: 0.5,
+                mean_trades_per_window: 1.0,
+                window_count: 15,
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+
+        upsert_archive_elite(
+            &pool,
+            &ArchiveElite {
+                bundle_hash: trend.bundle_hash,
+                root_bundle_hash: Some(root.bundle_hash),
+                cell: MapElitesCell {
+                    trade_frequency: TradeFrequencyBucket::High,
+                    regime_profile: RegimeProfileBucket::TrendCapture,
+                },
+                fitness: 6.0,
+                trimmed_mean_net_return_pct: 4.0,
+                sortino: 2.0,
+                calmar: 0.6,
+                profitable_fraction: 0.6,
+                mean_trades_per_window: 20.0,
+                window_count: 15,
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let selected = select_parents_for_root(
+            &ParentPolicy::MapElites,
+            &lineage,
+            Some(&root.bundle_hash),
+            2,
+            7,
+        )
+        .await
+        .unwrap();
+
+        let hashes: std::collections::HashSet<_> = selected.iter().map(|n| n.bundle_hash).collect();
+        assert_eq!(hashes.len(), 2);
+        assert!(hashes.contains(&defensive.bundle_hash));
+        assert!(hashes.contains(&trend.bundle_hash));
     }
 }

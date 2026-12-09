@@ -44,6 +44,10 @@
 use std::collections::{HashMap, VecDeque};
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
+use xvision_indicators::{
+    true_range, AtrState, BollingerState, DonchianState, EmaState, MacdState, RsiState, SmaState,
+    WindowState,
+};
 
 use crate::types::{IndicatorName, IndicatorRef};
 
@@ -244,6 +248,12 @@ impl IndicatorKey {
 pub struct IndicatorEngine {
     instances: HashMap<IndicatorKey, Instance>,
     htf_engines: HashMap<HtfBucket, HtfBucketEngine>,
+    /// Per-indicator historical lookback capacities (in bars) required by
+    /// `bar_offset < 0` references.
+    history_caps: HashMap<IndicatorKey, usize>,
+    /// Rolling per-key history buffers (oldest at front, current bar at back).
+    /// Retained length is `cap + 1` so `lookback = cap` reads `len - 1 - cap`.
+    value_history: HashMap<IndicatorKey, VecDeque<Option<f64>>>,
     bars_seen: u64,
     last_open: Option<f64>,
     last_high: Option<f64>,
@@ -303,6 +313,7 @@ impl IndicatorEngine {
     {
         let mut instances: HashMap<IndicatorKey, Instance> = HashMap::new();
         let mut htf_groups: HashMap<HtfBucket, Vec<IndicatorRef>> = HashMap::new();
+        let mut history_caps: HashMap<IndicatorKey, usize> = HashMap::new();
         for r in refs {
             if let Some(tf) = &r.timeframe {
                 if let Some(bucket) = HtfBucket::from_timeframe(tf.as_str()) {
@@ -313,6 +324,13 @@ impl IndicatorEngine {
                 continue;
             }
             let key = IndicatorKey::from_ref(r);
+            let lookback = r.lookback();
+            if lookback > 0 {
+                history_caps
+                    .entry(key)
+                    .and_modify(|cap| *cap = (*cap).max(lookback))
+                    .or_insert(lookback);
+            }
             if instances.contains_key(&key) {
                 continue;
             }
@@ -334,7 +352,7 @@ impl IndicatorEngine {
                 | IndicatorName::BbMiddle
                 | IndicatorName::BbLower
                 | IndicatorName::BbWidth
-                | IndicatorName::BbPercentB => Instance::Bollinger(BollingerState::new(key.period as usize)),
+                | IndicatorName::BbPercentB => Instance::Bollinger(BollingerState::new(key.period as usize, 2.0)),
                 IndicatorName::DonchianUpper
                 | IndicatorName::DonchianMiddle
                 | IndicatorName::DonchianLower => Instance::Donchian(DonchianState::new(key.period as usize)),
@@ -426,9 +444,15 @@ impl IndicatorEngine {
             .into_iter()
             .map(|(bucket, base_refs)| (bucket, HtfBucketEngine::new(bucket, &base_refs)))
             .collect();
+        let value_history = history_caps
+            .iter()
+            .map(|(&key, &cap)| (key, VecDeque::with_capacity(cap + 1)))
+            .collect();
         Self {
             instances,
             htf_engines,
+            history_caps,
+            value_history,
             bars_seen: 0,
             last_open: None,
             last_high: None,
@@ -514,6 +538,19 @@ impl IndicatorEngine {
         for htf in self.htf_engines.values_mut() {
             htf.push(bar);
         }
+        if !self.history_caps.is_empty() {
+            for (&key, &cap) in &self.history_caps {
+                let val = self.current_value_for_key(key);
+                let hist = self
+                    .value_history
+                    .entry(key)
+                    .or_insert_with(|| VecDeque::with_capacity(cap + 1));
+                hist.push_back(val);
+                while hist.len() > cap + 1 {
+                    hist.pop_front();
+                }
+            }
+        }
         self.bars_seen += 1;
     }
 
@@ -528,7 +565,21 @@ impl IndicatorEngine {
             base_ref.timeframe = None;
             return htf.engine.value(&base_ref);
         }
-        match r.name {
+        if r.bar_offset.is_some_and(|off| off > 0) {
+            return None;
+        }
+        let key = IndicatorKey::from_ref(r);
+        let lookback = r.lookback();
+        if lookback == 0 {
+            return self.current_value_for_key(key);
+        }
+        let hist = self.value_history.get(&key)?;
+        let idx = hist.len().checked_sub(1 + lookback)?;
+        *hist.get(idx)?
+    }
+
+    fn current_value_for_key(&self, key: IndicatorKey) -> Option<f64> {
+        match key.name {
             IndicatorName::Open => return self.last_open,
             IndicatorName::High => return self.last_high,
             IndicatorName::Low => return self.last_low,
@@ -558,7 +609,6 @@ impl IndicatorEngine {
             IndicatorName::LongShortRatio => return self.last_long_short_ratio,
             _ => {}
         }
-        let key = IndicatorKey::from_ref(r);
         match self.instances.get(&key)? {
             Instance::Sma(s) => s.value(),
             Instance::Ema(s) => s.value(),
@@ -570,19 +620,19 @@ impl IndicatorEngine {
                 _ => None,
             },
             Instance::Roc(s) => s.value(),
-            Instance::Dmi(s) => match r.name {
+            Instance::Dmi(s) => match key.name {
                 IndicatorName::Adx => s.adx(),
                 IndicatorName::DiPlus => s.di_plus(),
                 IndicatorName::DiMinus => s.di_minus(),
                 _ => None,
             },
-            Instance::Macd(s) => match r.name {
+            Instance::Macd(s) => match key.name {
                 IndicatorName::MacdLine => s.line(),
                 IndicatorName::MacdSignal => s.signal(),
                 IndicatorName::MacdHist => s.hist(),
                 _ => None,
             },
-            Instance::Bollinger(s) => match r.name {
+            Instance::Bollinger(s) => match key.name {
                 IndicatorName::BbUpper => s.upper(),
                 IndicatorName::BbMiddle => s.middle(),
                 IndicatorName::BbLower => s.lower(),
@@ -590,7 +640,7 @@ impl IndicatorEngine {
                 IndicatorName::BbPercentB => s.percent_b(),
                 _ => None,
             },
-            Instance::Donchian(s) => match r.name {
+            Instance::Donchian(s) => match key.name {
                 IndicatorName::DonchianUpper => s.upper(),
                 IndicatorName::DonchianMiddle => s.middle(),
                 IndicatorName::DonchianLower => s.lower(),
@@ -598,12 +648,12 @@ impl IndicatorEngine {
                 IndicatorName::Lowest => s.lower(),
                 _ => None,
             },
-            Instance::Stoch(s) => match r.name {
+            Instance::Stoch(s) => match key.name {
                 IndicatorName::StochK => s.k(),
                 IndicatorName::StochD => s.d(),
                 _ => None,
             },
-            Instance::StochRsi(s) => match r.name {
+            Instance::StochRsi(s) => match key.name {
                 IndicatorName::StochRsiK => s.k(),
                 IndicatorName::StochRsiD => s.d(),
                 _ => None,
@@ -614,7 +664,7 @@ impl IndicatorEngine {
             Instance::VolumeSma(s) => s.value(),
             Instance::Rvol(s) => s.value(),
             Instance::VolumeZscore(s) => s.value(),
-            Instance::Ichimoku(s) => match r.name {
+            Instance::Ichimoku(s) => match key.name {
                 IndicatorName::Tenkan => s.tenkan(),
                 IndicatorName::Kijun => s.kijun(),
                 IndicatorName::SenkouA => s.senkou_a(),
@@ -625,13 +675,13 @@ impl IndicatorEngine {
                 IndicatorName::CloudThickness => s.cloud_thickness(),
                 _ => None,
             },
-            Instance::OpeningRange(s) => match r.name {
+            Instance::OpeningRange(s) => match key.name {
                 IndicatorName::OpeningRangeHigh => s.high(),
                 IndicatorName::OpeningRangeLow => s.low(),
                 IndicatorName::OpeningRangeMid => s.mid(),
                 _ => None,
             },
-            Instance::Keltner(s) => match r.name {
+            Instance::Keltner(s) => match key.name {
                 IndicatorName::KeltnerUpper => s.upper(),
                 IndicatorName::KeltnerMiddle => s.middle(),
                 IndicatorName::KeltnerLower => s.lower(),
@@ -699,8 +749,15 @@ impl IndicatorEngine {
                 // PivotHigh/PivotLow: need left + right + 1 bars in the window.
                 Instance::Pivot(s) => (s.left + s.right + 1) as u32,
             };
-            if bars_needed > max_warmup {
-                max_warmup = bars_needed;
+            let lookback = self.history_caps.get(key).copied().unwrap_or(0) as u32;
+            let total_needed = bars_needed + lookback;
+            if total_needed > max_warmup {
+                max_warmup = total_needed;
+            }
+        }
+        for (&key, &cap) in &self.history_caps {
+            if !self.instances.contains_key(&key) && cap > 0 {
+                max_warmup = max_warmup.max(cap as u32 + 1);
             }
         }
         max_warmup
@@ -713,274 +770,8 @@ impl IndicatorEngine {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SMA
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct SmaState {
-    period: usize,
-    window: std::collections::VecDeque<f64>,
-    sum: f64,
-}
-
-impl SmaState {
-    fn new(period: usize) -> Self {
-        Self {
-            period,
-            window: std::collections::VecDeque::with_capacity(period),
-            sum: 0.0,
-        }
-    }
-
-    fn push(&mut self, close: f64) {
-        self.window.push_back(close);
-        self.sum += close;
-        if self.window.len() > self.period {
-            self.sum -= self.window.pop_front().expect("window non-empty");
-        }
-    }
-
-    fn value(&self) -> Option<f64> {
-        if self.window.len() == self.period {
-            Some(self.sum / self.period as f64)
-        } else {
-            None
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// EMA
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct EmaState {
-    value: Option<f64>,
-    alpha: f64,
-}
-
-impl EmaState {
-    fn new(period: usize) -> Self {
-        Self {
-            value: None,
-            alpha: 2.0 / (period as f64 + 1.0),
-        }
-    }
-
-    fn push(&mut self, close: f64) {
-        if self.value.is_none() {
-            // Match pandas ewm(adjust=False, min_periods=1): the first close
-            // seeds the recursive EMA.
-            self.value = Some(close);
-            return;
-        }
-        let prev = self.value.unwrap();
-        self.value = Some(self.alpha * close + (1.0 - self.alpha) * prev);
-    }
-
-    fn value(&self) -> Option<f64> {
-        self.value
-    }
-}
-
-// ---------------------------------------------------------------------------
-// RSI (Wilder)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct RsiState {
-    period: usize,
-    prev_close: Option<f64>,
-    /// Pre-seed: collects the first `period` deltas (so `period + 1`
-    /// closes). On the (period+1)-th close, the seed averages compute
-    /// and Wilder smoothing begins.
-    seed_gains: Vec<f64>,
-    seed_losses: Vec<f64>,
-    avg_gain: Option<f64>,
-    avg_loss: Option<f64>,
-}
-
-impl RsiState {
-    fn new(period: usize) -> Self {
-        Self {
-            period,
-            prev_close: None,
-            seed_gains: Vec::with_capacity(period),
-            seed_losses: Vec::with_capacity(period),
-            avg_gain: None,
-            avg_loss: None,
-        }
-    }
-
-    fn push(&mut self, close: f64) {
-        let Some(prev) = self.prev_close else {
-            self.prev_close = Some(close);
-            return;
-        };
-        let delta = close - prev;
-        let gain = if delta > 0.0 { delta } else { 0.0 };
-        let loss = if delta < 0.0 { -delta } else { 0.0 };
-
-        if self.avg_gain.is_none() {
-            self.seed_gains.push(gain);
-            self.seed_losses.push(loss);
-            if self.seed_gains.len() == self.period {
-                let g = self.seed_gains.iter().sum::<f64>() / self.period as f64;
-                let l = self.seed_losses.iter().sum::<f64>() / self.period as f64;
-                self.avg_gain = Some(g);
-                self.avg_loss = Some(l);
-                self.seed_gains = Vec::new();
-                self.seed_losses = Vec::new();
-            }
-        } else {
-            let p = self.period as f64;
-            let g = self.avg_gain.unwrap();
-            let l = self.avg_loss.unwrap();
-            self.avg_gain = Some((g * (p - 1.0) + gain) / p);
-            self.avg_loss = Some((l * (p - 1.0) + loss) / p);
-        }
-
-        self.prev_close = Some(close);
-    }
-
-    fn value(&self) -> Option<f64> {
-        let g = self.avg_gain?;
-        let l = self.avg_loss?;
-        if l.abs() < f64::EPSILON {
-            return Some(100.0);
-        }
-        let rs = g / l;
-        Some(100.0 - 100.0 / (1.0 + rs))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ATR (Wilder)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct AtrState {
-    period: usize,
-    seed_tr: Vec<f64>,
-    value: Option<f64>,
-}
-
-impl AtrState {
-    fn new(period: usize) -> Self {
-        Self {
-            period,
-            seed_tr: Vec::with_capacity(period),
-            value: None,
-        }
-    }
-
-    fn push(&mut self, high: f64, low: f64, _close: f64, prev_close: Option<f64>) {
-        let Some(prev) = prev_close else {
-            return;
-        };
-        let tr = true_range(high, low, prev);
-        if self.value.is_none() {
-            self.seed_tr.push(tr);
-            if self.seed_tr.len() == self.period {
-                let seed = self.seed_tr.iter().sum::<f64>() / self.period as f64;
-                self.value = Some(seed);
-                self.seed_tr = Vec::new();
-            }
-        } else {
-            let p = self.period as f64;
-            let v = self.value.unwrap();
-            self.value = Some((v * (p - 1.0) + tr) / p);
-        }
-    }
-
-    fn value(&self) -> Option<f64> {
-        self.value
-    }
-}
-
-fn true_range(high: f64, low: f64, prev_close: f64) -> f64 {
-    let a = high - low;
-    let b = (high - prev_close).abs();
-    let c = (low - prev_close).abs();
-    a.max(b).max(c)
-}
-
-// ---------------------------------------------------------------------------
-// Shared rolling-window helpers and standard indicator components
-// ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-struct WindowState {
-    period: usize,
-    window: VecDeque<f64>,
-    sum: f64,
-}
-
-impl WindowState {
-    fn new(period: usize) -> Self {
-        Self {
-            period,
-            window: VecDeque::with_capacity(period),
-            sum: 0.0,
-        }
-    }
-
-    fn push(&mut self, value: f64) {
-        self.window.push_back(value);
-        self.sum += value;
-        if self.window.len() > self.period {
-            self.sum -= self.window.pop_front().expect("window non-empty");
-        }
-    }
-
-    fn is_full(&self) -> bool {
-        self.window.len() == self.period
-    }
-
-    fn mean(&self) -> Option<f64> {
-        self.is_full().then_some(self.sum / self.period as f64)
-    }
-
-    fn stddev(&self) -> Option<f64> {
-        let mean = self.mean()?;
-        let var = self
-            .window
-            .iter()
-            .map(|v| {
-                let d = *v - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / self.period as f64;
-        Some(var.sqrt())
-    }
-
-    fn min(&self) -> Option<f64> {
-        self.is_full()
-            .then(|| self.window.iter().fold(f64::INFINITY, |a, b| a.min(*b)))
-    }
-
-    fn max(&self) -> Option<f64> {
-        self.is_full()
-            .then(|| self.window.iter().fold(f64::NEG_INFINITY, |a, b| a.max(*b)))
-    }
-
-    fn wma(&self) -> Option<f64> {
-        if !self.is_full() {
-            return None;
-        }
-        let (weighted, denom) =
-            self.window
-                .iter()
-                .enumerate()
-                .fold((0.0, 0.0), |(sum, weight_sum), (idx, value)| {
-                    let weight = (idx + 1) as f64;
-                    (sum + *value * weight, weight_sum + weight)
-                });
-        Some(weighted / denom)
-    }
-}
+// Shared core incremental indicator states (`SmaState`, `EmaState`,
+// `RsiState`, `AtrState`, `WindowState`, `true_range`) live in `xvision-indicators`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DateKey {
@@ -1386,157 +1177,7 @@ impl RocState {
     }
 }
 
-#[derive(Debug)]
-struct MacdState {
-    fast: EmaState,
-    slow: EmaState,
-    signal: EmaState,
-    line: Option<f64>,
-}
-
-impl Default for MacdState {
-    fn default() -> Self {
-        Self {
-            fast: EmaState::new(12),
-            slow: EmaState::new(26),
-            signal: EmaState::new(9),
-            line: None,
-        }
-    }
-}
-
-impl MacdState {
-    fn push(&mut self, close: f64) {
-        self.fast.push(close);
-        self.slow.push(close);
-        self.line = match (self.fast.value(), self.slow.value()) {
-            (Some(fast), Some(slow)) => {
-                let line = fast - slow;
-                self.signal.push(line);
-                Some(line)
-            }
-            _ => None,
-        };
-    }
-
-    fn line(&self) -> Option<f64> {
-        self.line
-    }
-
-    fn signal(&self) -> Option<f64> {
-        self.signal.value()
-    }
-
-    fn hist(&self) -> Option<f64> {
-        Some(self.line()? - self.signal()?)
-    }
-}
-
-#[derive(Debug)]
-struct BollingerState {
-    window: WindowState,
-    last_close: Option<f64>,
-}
-
-impl BollingerState {
-    fn new(period: usize) -> Self {
-        Self {
-            window: WindowState::new(period),
-            last_close: None,
-        }
-    }
-
-    fn push(&mut self, close: f64) {
-        self.window.push(close);
-        self.last_close = Some(close);
-    }
-
-    fn middle(&self) -> Option<f64> {
-        self.window.mean()
-    }
-
-    fn upper(&self) -> Option<f64> {
-        Some(self.middle()? + 2.0 * self.window.stddev()?)
-    }
-
-    fn lower(&self) -> Option<f64> {
-        Some(self.middle()? - 2.0 * self.window.stddev()?)
-    }
-
-    fn width(&self) -> Option<f64> {
-        let middle = self.middle()?;
-        if middle.abs() <= f64::EPSILON {
-            return None;
-        }
-        Some((self.upper()? - self.lower()?) / middle)
-    }
-
-    fn percent_b(&self) -> Option<f64> {
-        let lower = self.lower()?;
-        let upper = self.upper()?;
-        let denom = upper - lower;
-        if denom.abs() <= f64::EPSILON {
-            return None;
-        }
-        Some((self.last_close? - lower) / denom)
-    }
-}
-
-#[derive(Debug)]
-struct DonchianState {
-    highs: WindowState,
-    lows: WindowState,
-    // Snapshot of max/min taken BEFORE the most-recently pushed bar was
-    // incorporated into the window.  upper()/lower() return these committed
-    // values so that `close crossed_above donchian_upper_N` is not
-    // structurally impossible (current high >= current close always, so a
-    // post-push max can never be exceeded by the same bar's close).
-    committed_upper: Option<f64>,
-    committed_lower: Option<f64>,
-}
-
-impl DonchianState {
-    fn new(period: usize) -> Self {
-        Self {
-            highs: WindowState::new(period),
-            lows: WindowState::new(period),
-            committed_upper: None,
-            committed_lower: None,
-        }
-    }
-
-    fn push(&mut self, high: f64, low: f64) {
-        self.committed_upper = self.highs.max();
-        self.committed_lower = self.lows.min();
-        self.highs.push(high);
-        self.lows.push(low);
-    }
-
-    /// Pre-push upper band — the breakout level in place before bar T arrived.
-    fn upper(&self) -> Option<f64> {
-        self.committed_upper
-    }
-
-    /// Pre-push lower band.
-    fn lower(&self) -> Option<f64> {
-        self.committed_lower
-    }
-
-    fn middle(&self) -> Option<f64> {
-        Some((self.upper()? + self.lower()?) / 2.0)
-    }
-
-    /// Post-push upper band including the current bar's high.  WilliamsR
-    /// conventionally includes the current bar in its lookback window.
-    fn current_upper(&self) -> Option<f64> {
-        self.highs.max()
-    }
-
-    /// Post-push lower band including the current bar's low.
-    fn current_lower(&self) -> Option<f64> {
-        self.lows.min()
-    }
-}
+// MacdState, BollingerState, DonchianState live in `xvision-indicators`.
 
 #[derive(Debug)]
 struct StochState {
@@ -1647,7 +1288,7 @@ impl CciState {
         }
         let sma = self.window.mean()?;
         let mean_dev =
-            self.window.window.iter().map(|v| (*v - sma).abs()).sum::<f64>() / self.window.period as f64;
+            self.window.values().map(|v| (v - sma).abs()).sum::<f64>() / self.window.period() as f64;
         if mean_dev.abs() <= f64::EPSILON {
             return Some(0.0);
         }
@@ -2318,14 +1959,16 @@ mod tests {
     fn ema_seed_then_recurrence() {
         let r = IndicatorRef::periodic(IndicatorName::Ema, 3);
         let mut e = IndicatorEngine::new([&r]);
-        // pandas ewm(adjust=False): first close seeds, alpha = 2/4 = 0.5.
+        // Canonical SMA-seeded EMA: seeds at bar 3 with (1+2+3)/3 = 2.0, alpha = 0.5.
         let bars = close_seq(&[1.0, 2.0, 3.0, 4.0]);
-        for b in &bars[..3] {
-            e.push(b);
-        }
-        assert!((e.value(&r).unwrap() - 2.25).abs() < 1e-9);
+        e.push(&bars[0]);
+        assert_eq!(e.value(&r), None);
+        e.push(&bars[1]);
+        assert_eq!(e.value(&r), None);
+        e.push(&bars[2]);
+        assert!((e.value(&r).unwrap() - 2.0).abs() < 1e-9);
         e.push(&bars[3]);
-        assert!((e.value(&r).unwrap() - 3.125).abs() < 1e-9);
+        assert!((e.value(&r).unwrap() - 3.0).abs() < 1e-9);
     }
 
     #[test]
@@ -3058,20 +2701,23 @@ mod tests {
         engine.push(&Bar::with_timestamp(20.0, 21.0, 19.0, 20.0, 100.0, t0 + chrono::Duration::hours(4)));
         assert_eq!(engine.value(&h4_close), Some(13.0));
         assert_eq!(engine.value(&h4_sma2), None, "sma_2 needs 2 completed 4h buckets");
-        let ema_after_b0 = engine.value(&h4_ema2).expect("ema_2 seeds on bucket 0");
+        assert_eq!(engine.value(&h4_ema2), None, "ema_2 needs 2 completed 4h buckets");
 
-        // Push 05:00..07:00 still inside bucket 1 -> h4_close & h4_ema2 must stay frozen (no intrabar leak).
+        // Push 05:00..07:00 still inside bucket 1 -> h4_close, h4_sma2 & h4_ema2 must stay frozen (no intrabar leak).
         for (h, c) in [(5, 50.0), (6, 60.0), (7, 25.0)] {
             engine.push(&Bar::with_timestamp(c, c + 1.0, c - 1.0, c, 100.0, t0 + chrono::Duration::hours(h)));
             assert_eq!(engine.value(&h4_close), Some(13.0), "bucket 1 close must not leak at hour {h}");
             assert_eq!(engine.value(&h4_sma2), None, "sma_2 must still be None during bucket 1");
-            assert_eq!(engine.value(&h4_ema2), Some(ema_after_b0));
+            assert_eq!(engine.value(&h4_ema2), None, "ema_2 must still be None during bucket 1");
         }
 
-        // Entering bucket 2 at 08:00 closes bucket 1 (close=25). Now 2 completed 4h bars: [13, 25], SMA2 = 19.0.
+        // Entering bucket 2 at 08:00 closes bucket 1 (close=25). Now 2 completed 4h bars: [13, 25], SMA2 = EMA2_seed = 19.0.
         engine.push(&Bar::with_timestamp(30.0, 31.0, 29.0, 30.0, 100.0, t0 + chrono::Duration::hours(8)));
         assert_eq!(engine.value(&h4_close), Some(25.0));
         assert_eq!(engine.value(&h4_sma2), Some(19.0));
-        assert!(engine.value(&h4_ema2).unwrap() > ema_after_b0);
+        assert_eq!(engine.value(&h4_ema2), Some(19.0));
+        // Entering bucket 3 at 12:00 closes bucket 2 (close=30) -> ema_2 advances.
+        engine.push(&Bar::with_timestamp(35.0, 36.0, 34.0, 35.0, 100.0, t0 + chrono::Duration::hours(12)));
+        assert!(engine.value(&h4_ema2).unwrap() > 19.0);
     }
 }

@@ -1,0 +1,14 @@
+[package]
+name        = "xvision-indicators"
+description = "Shared incremental and batch technical indicator engine"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+
+[lib]
+name = "xvision_indicators"
+path = "src/lib.rs"
+
+[dependencies]

@@ -385,6 +385,7 @@ fn daily_bars(count: usize, base: f64) -> Vec<Ohlcv> {
                 low: px - 25.0,
                 close: px + 5.0,
                 volume: 1_000.0 + i as f64,
+                ..Default::default()
             }
         })
         .collect()

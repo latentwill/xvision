@@ -459,6 +459,7 @@ fn seed_builder_injects_briefing_indicator_into_seed() {
             low: close - 1.0,
             close,
             volume: 1_000.0,
+            ..Default::default()
         }
     }
 

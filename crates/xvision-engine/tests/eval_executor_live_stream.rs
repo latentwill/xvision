@@ -38,6 +38,7 @@ fn ohlcv_at(seconds: i64) -> Ohlcv {
         low: 0.9,
         close: 1.05,
         volume: 100.0,
+        ..Default::default()
     }
 }
 
@@ -49,6 +50,7 @@ fn market_bar_at(seconds: i64) -> MarketBar {
         low: 1.9,
         close: 2.05,
         volume: 200.0,
+        ..Default::default()
     }
 }
 

@@ -107,6 +107,7 @@ async fn obs_wired_backtest_executor_persists_spans_to_sqlite() {
             low: 99.0,
             close: 100.0,
             volume: 1_000.0,
+            ..Default::default()
         })
         .collect();
     let dispatch: Arc<dyn LlmDispatch> =
@@ -244,6 +245,7 @@ async fn lifecycle_fixture() -> (
             low: 99.0,
             close: 100.0,
             volume: 1_000.0,
+            ..Default::default()
         })
         .collect();
     let dispatch: Arc<dyn LlmDispatch> =

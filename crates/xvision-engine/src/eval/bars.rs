@@ -244,6 +244,11 @@ fn market_bar_to_ohlcv(b: MarketBar) -> xvision_core::market::Ohlcv {
         low: b.low,
         close: b.close,
         volume: b.volume,
+        funding_rate_8h: b.funding_rate_8h,
+        open_interest: b.open_interest,
+        mark_price: b.mark_price,
+        mark_index_basis: b.mark_index_basis,
+        long_short_ratio: b.long_short_ratio,
     }
 }
 
@@ -557,7 +562,7 @@ async fn fetch_window(
 ) -> ApiResult<Vec<MarketBar>> {
     if is_aster_data_source_tag(&args.data_source_tag) {
         ctx.aster_bars_fetcher()
-            .fetch_bars(&args.asset_pair, args.granularity, start, end)
+            .fetch_bars_with_perps(&args.asset_pair, args.granularity, start, end)
             .await
             .map_err(|e| ApiError::Validation(format!("aster fetch: {e}")))
     } else {
@@ -773,15 +778,30 @@ async fn write_bars_cache(
 fn serialise_bars(bars: &[MarketBar]) -> Vec<u8> {
     let mut out = Vec::new();
     for bar in bars {
-        let line = serde_json::to_vec(&serde_json::json!({
-            "t": bar.timestamp.to_rfc3339(),
-            "o": bar.open,
-            "h": bar.high,
-            "l": bar.low,
-            "c": bar.close,
-            "v": bar.volume,
-        }))
-        .expect("MarketBar field set is JSON-safe");
+        let mut obj = serde_json::Map::new();
+        obj.insert("t".into(), serde_json::json!(bar.timestamp.to_rfc3339()));
+        obj.insert("o".into(), serde_json::json!(bar.open));
+        obj.insert("h".into(), serde_json::json!(bar.high));
+        obj.insert("l".into(), serde_json::json!(bar.low));
+        obj.insert("c".into(), serde_json::json!(bar.close));
+        obj.insert("v".into(), serde_json::json!(bar.volume));
+        if let Some(fr) = bar.funding_rate_8h {
+            obj.insert("fr".into(), serde_json::json!(fr));
+        }
+        if let Some(oi) = bar.open_interest {
+            obj.insert("oi".into(), serde_json::json!(oi));
+        }
+        if let Some(mp) = bar.mark_price {
+            obj.insert("mp".into(), serde_json::json!(mp));
+        }
+        if let Some(mib) = bar.mark_index_basis {
+            obj.insert("mib".into(), serde_json::json!(mib));
+        }
+        if let Some(lsr) = bar.long_short_ratio {
+            obj.insert("lsr".into(), serde_json::json!(lsr));
+        }
+        let line = serde_json::to_vec(&serde_json::Value::Object(obj))
+            .expect("MarketBar field set is JSON-safe");
         out.extend(line);
         out.push(b'\n');
     }
@@ -842,6 +862,11 @@ fn deserialise_bars(blob: &[u8], compression: &str) -> Result<Vec<MarketBar>, Ap
             low,
             close,
             volume,
+            funding_rate_8h: v.get("fr").and_then(|x| x.as_f64()),
+            open_interest: v.get("oi").and_then(|x| x.as_f64()),
+            mark_price: v.get("mp").and_then(|x| x.as_f64()),
+            mark_index_basis: v.get("mib").and_then(|x| x.as_f64()),
+            long_short_ratio: v.get("lsr").and_then(|x| x.as_f64()),
         });
     }
     Ok(bars)
@@ -945,5 +970,45 @@ mod coverage_tests {
         let report = coverage_for(&segs, ts("2025-01-01T00:00:00Z"), ts("2025-01-01T00:00:00Z"));
         assert!(report.fully_covered);
         assert!(report.gaps.is_empty());
+    }
+
+    #[test]
+    fn serialise_and_deserialise_bars_roundtrips_perps_and_spot() {
+        let spot = MarketBar {
+            timestamp: ts("2025-01-01T00:00:00Z"),
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 10.0,
+            ..Default::default()
+        };
+        let perp = MarketBar {
+            timestamp: ts("2025-01-01T01:00:00Z"),
+            open: 100.5,
+            high: 102.0,
+            low: 100.0,
+            close: 101.5,
+            volume: 20.0,
+            funding_rate_8h: Some(0.0001),
+            open_interest: Some(50_000_000.0),
+            mark_price: Some(101.6),
+            mark_index_basis: Some(0.001),
+            long_short_ratio: Some(1.25),
+        };
+        let blob = serialise_bars(&[spot, perp]);
+        let text = String::from_utf8(blob.clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines[0].contains("\"fr\""), "spot row must omit null perps keys");
+        assert!(lines[1].contains("\"fr\""), "perp row must include perps keys");
+
+        let decoded = deserialise_bars(&blob, "none").unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].funding_rate_8h, None);
+        assert_eq!(decoded[1].funding_rate_8h, Some(0.0001));
+        assert_eq!(decoded[1].open_interest, Some(50_000_000.0));
+        assert_eq!(decoded[1].mark_price, Some(101.6));
+        assert_eq!(decoded[1].mark_index_basis, Some(0.001));
+        assert_eq!(decoded[1].long_short_ratio, Some(1.25));
     }
 }

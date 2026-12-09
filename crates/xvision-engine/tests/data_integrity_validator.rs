@@ -90,6 +90,7 @@ fn bar(ts_hour: i64, o: f64, h: f64, l: f64, c: f64, v: f64) -> Ohlcv {
         low: l,
         close: c,
         volume: v,
+        ..Default::default()
     }
 }
 
@@ -274,6 +275,7 @@ fn defect_wick_shock_outlier() {
             low: 99.0,
             close: 100.5,
             volume: 50.0,
+            ..Default::default()
         })
         .collect();
     // Outlier: range = 200 vs median ~2 → sigma ≈ 100 >> 8.
@@ -284,6 +286,7 @@ fn defect_wick_shock_outlier() {
         low: 0.0,
         close: 100.0,
         volume: 50.0,
+        ..Default::default()
     });
     let defects = validate_ohlcv(&bars, Duration::hours(1), CalendarHint::Continuous24x7);
     assert!(

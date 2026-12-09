@@ -21,39 +21,40 @@ use crate::strategies::Strategy;
 
 const ADVERSARIAL_PROMPT: &str = include_str!("../../prompts/autooptimizer/tournament-adversarial-v1.md");
 const SYNTHESIS_PROMPT: &str = include_str!("../../prompts/autooptimizer/tournament-synthesis-v1.md");
-const JUDGE_NUMERIC_PROMPT: &str = include_str!("../../prompts/autooptimizer/tournament-judge-numeric-v1.md");
-const JUDGE_CONSISTENCY_PROMPT: &str =
-    include_str!("../../prompts/autooptimizer/tournament-judge-consistency-v1.md");
-const JUDGE_RISK_PROMPT: &str = include_str!("../../prompts/autooptimizer/tournament-judge-risk-v1.md");
+const JUDGE_RISK_DRAWDOWN_PROMPT: &str =
+    include_str!("../../prompts/autooptimizer/tournament-judge-risk-drawdown-v1.md");
+const JUDGE_REGIME_GENERALIZATION_PROMPT: &str =
+    include_str!("../../prompts/autooptimizer/tournament-judge-regime-generalization-v1.md");
+const JUDGE_EXECUTION_FRICTION_PROMPT: &str =
+    include_str!("../../prompts/autooptimizer/tournament-judge-execution-friction-v1.md");
 
 pub const CANDIDATE_COUNT: usize = 3;
 const JUDGE_COUNT: usize = 3;
 const MAX_PARAMS_APPLY: usize = 64;
 
-/// Judge persona — each evaluates candidates through a different lens.
-/// Maps to the multi-persona review pattern from the AutoResearch self-play paper.
+/// Judge persona — each evaluates candidates through a distinct specialist lens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JudgePersona {
-    Numeric,
-    Consistency,
-    Risk,
+    RiskDrawdownAuditor,
+    RegimeGeneralizationCritic,
+    ExecutionFrictionSkeptic,
 }
 
 impl JudgePersona {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Numeric => "numeric",
-            Self::Consistency => "consistency",
-            Self::Risk => "risk",
+            Self::RiskDrawdownAuditor => "risk_drawdown_auditor",
+            Self::RegimeGeneralizationCritic => "regime_generalization_critic",
+            Self::ExecutionFrictionSkeptic => "execution_friction_skeptic",
         }
     }
 
     fn prompt(&self) -> &'static str {
         match self {
-            Self::Numeric => JUDGE_NUMERIC_PROMPT,
-            Self::Consistency => JUDGE_CONSISTENCY_PROMPT,
-            Self::Risk => JUDGE_RISK_PROMPT,
+            Self::RiskDrawdownAuditor => JUDGE_RISK_DRAWDOWN_PROMPT,
+            Self::RegimeGeneralizationCritic => JUDGE_REGIME_GENERALIZATION_PROMPT,
+            Self::ExecutionFrictionSkeptic => JUDGE_EXECUTION_FRICTION_PROMPT,
         }
     }
 }
@@ -80,12 +81,13 @@ pub struct TournamentCandidate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TournamentResult {
+    pub winner_index: usize,
     pub winner_kind: CandidateKind,
     pub winner_diff: MutationDiff,
     pub winner_strategy: Strategy,
     pub incumbent_wins: bool,
     pub borda_scores: [u32; CANDIDATE_COUNT],
-    /// Per-persona rankings from each judge (Numeric, Consistency, Risk).
+    /// Per-persona rankings from each specialist judge.
     pub per_persona_votes: Vec<(JudgePersona, BordaVote)>,
 }
 
@@ -266,23 +268,23 @@ impl TournamentRunner {
         );
         let summary = build_candidate_summary(candidates);
         // Dispatch 3 persona-differentiated judges in parallel.
-        let (v_numeric, v_consistency, v_risk) = tokio::try_join!(
-            self.one_judge_vote(&summary, JudgePersona::Numeric),
-            self.one_judge_vote(&summary, JudgePersona::Consistency),
-            self.one_judge_vote(&summary, JudgePersona::Risk),
+        let (v_risk, v_regime, v_execution) = tokio::try_join!(
+            self.one_judge_vote(&summary, JudgePersona::RiskDrawdownAuditor),
+            self.one_judge_vote(&summary, JudgePersona::RegimeGeneralizationCritic),
+            self.one_judge_vote(&summary, JudgePersona::ExecutionFrictionSkeptic),
         )?;
         let per_persona = vec![
-            (JudgePersona::Numeric, v_numeric.clone()),
-            (JudgePersona::Consistency, v_consistency.clone()),
-            (JudgePersona::Risk, v_risk.clone()),
+            (JudgePersona::RiskDrawdownAuditor, v_risk.clone()),
+            (JudgePersona::RegimeGeneralizationCritic, v_regime.clone()),
+            (JudgePersona::ExecutionFrictionSkeptic, v_execution.clone()),
         ];
-        Ok((vec![v_numeric, v_consistency, v_risk], per_persona))
+        Ok((vec![v_risk, v_regime, v_execution], per_persona))
     }
 
     async fn one_judge_vote(&self, candidate_summary: &str, persona: JudgePersona) -> Result<BordaVote> {
         let req = LlmRequest {
             model: self.model.clone(),
-            system_prompt: persona.prompt().to_string(),
+            system_prompt: system_section(persona.prompt()),
             messages: vec![Message::user_text(candidate_summary.to_string())],
             max_tokens: None,
             tools: vec![],
@@ -332,6 +334,7 @@ impl TournamentRunner {
         let winner_index = pick_winner(&borda_scores);
         let winner = &candidates[winner_index];
         Ok(TournamentResult {
+            winner_index,
             winner_kind: winner.kind,
             winner_diff: winner.diff.clone(),
             winner_strategy: winner.strategy.clone(),
@@ -427,9 +430,49 @@ fn build_proposal_user(
     )
 }
 
+fn format_parent_context(parent: &Strategy) -> String {
+    let assets = if parent.manifest.asset_universe.is_empty() {
+        "unspecified".to_string()
+    } else {
+        parent.manifest.asset_universe.join(", ")
+    };
+    let filter_summary = match &parent.filter {
+        Some(f) => {
+            let max_wakeups = f
+                .max_wakeups_per_day
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unlimited".to_string());
+            format!(
+                "present (timeframe={}, cooldown_bars={}, max_wakeups_per_day={})",
+                f.timeframe, f.cooldown_bars, max_wakeups
+            )
+        }
+        None => "none".to_string(),
+    };
+    format!(
+        "## Parent Strategy Context\n\
+         - Name: {}\n\
+         - Assets: {}\n\
+         - Decision cadence: {}m\n\
+         - Risk: risk_pct_per_trade={}, max_concurrent_positions={}, max_leverage={}, stop_loss_atr_multiple={}, daily_loss_kill_pct={}\n\
+         - Filter: {}\n\n",
+        parent.manifest.display_name,
+        assets,
+        parent.manifest.decision_cadence_minutes,
+        parent.risk.risk_pct_per_trade,
+        parent.risk.max_concurrent_positions,
+        parent.risk.max_leverage,
+        parent.risk.stop_loss_atr_multiple,
+        parent.risk.daily_loss_kill_pct,
+        filter_summary,
+    )
+}
+
 fn build_candidate_summary(candidates: &[TournamentCandidate]) -> String {
     assert_eq!(candidates.len(), CANDIDATE_COUNT);
     let mut out = String::from("Rank the following strategy experiment candidates.\n\n");
+    let parent = &candidates[0].strategy;
+    out.push_str(&format_parent_context(parent));
     for (i, c) in candidates.iter().enumerate() {
         let label = match c.kind {
             CandidateKind::Incumbent => "No change (incumbent)",
@@ -906,5 +949,161 @@ mod tests {
             Some(0.7),
             "tournament proposer should sample explicitly instead of falling back to provider default"
         );
+    }
+
+    #[tokio::test]
+    async fn borda_vote_dispatches_three_distinct_specialist_judge_personas() {
+        let dispatch = Arc::new(CapturingDispatch {
+            canned: r#"{"ranking": [1, 2, 0]}"#.to_string(),
+            captured: std::sync::Mutex::new(Vec::new()),
+        });
+        let runner = TournamentRunner {
+            dispatch: dispatch.clone() as Arc<dyn LlmDispatch + Send + Sync>,
+            model: "test-model".into(),
+            provider: "test".into(),
+            max_retries: 0,
+        };
+        let parent = stub_strategy();
+        let candidates = vec![
+            TournamentCandidate {
+                kind: CandidateKind::Incumbent,
+                strategy: parent.clone(),
+                diff: empty_mutation(),
+            },
+            TournamentCandidate {
+                kind: CandidateKind::Adversarial,
+                strategy: parent.clone(),
+                diff: empty_mutation(),
+            },
+            TournamentCandidate {
+                kind: CandidateKind::Synthesis,
+                strategy: parent,
+                diff: empty_mutation(),
+            },
+        ];
+        let (_votes, per_persona) = runner.borda_vote(&candidates).await.unwrap();
+        assert_eq!(per_persona.len(), 3);
+        assert_eq!(per_persona[0].0, JudgePersona::RiskDrawdownAuditor);
+        assert_eq!(per_persona[1].0, JudgePersona::RegimeGeneralizationCritic);
+        assert_eq!(per_persona[2].0, JudgePersona::ExecutionFrictionSkeptic);
+
+        let captured = dispatch.captured.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        let sys_prompts: std::collections::HashSet<&str> =
+            captured.iter().map(|r| r.system_prompt.as_str()).collect();
+        assert_eq!(
+            sys_prompts.len(),
+            3,
+            "all 3 judges must receive distinct specialist system prompts"
+        );
+        assert!(captured.iter().any(|r| r.system_prompt.contains("Risk/Drawdown Auditor")));
+        assert!(captured
+            .iter()
+            .any(|r| r.system_prompt.contains("Regime Generalization Critic")));
+        assert!(captured
+            .iter()
+            .any(|r| r.system_prompt.contains("Execution/Friction Skeptic")));
+    }
+
+    #[test]
+    fn candidate_summary_includes_parent_strategy_context() {
+        let parent = stub_strategy();
+        let candidates = vec![
+            TournamentCandidate {
+                kind: CandidateKind::Incumbent,
+                strategy: parent.clone(),
+                diff: empty_mutation(),
+            },
+            TournamentCandidate {
+                kind: CandidateKind::Adversarial,
+                strategy: parent.clone(),
+                diff: empty_mutation(),
+            },
+            TournamentCandidate {
+                kind: CandidateKind::Synthesis,
+                strategy: parent,
+                diff: empty_mutation(),
+            },
+        ];
+        let summary = build_candidate_summary(&candidates);
+        assert!(summary.contains("## Parent Strategy Context"), "{summary}");
+        assert!(summary.contains("Decision cadence: 60m"), "{summary}");
+        assert!(summary.contains("risk_pct_per_trade=0.01"), "{summary}");
+        assert!(summary.contains("BTC/USD"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn run_tournament_populates_winner_index_for_challenger_and_incumbent() {
+        let config = AutoOptimizerConfig::default();
+        let adv_json = valid_diff_json();
+        let syn_json = valid_diff_json();
+        let challenger_2_first = r#"{"ranking": [2, 1, 0]}"#;
+        let dispatch = MockDispatch::sequence(vec![
+            crate::agent::llm::LlmResponse {
+                content: vec![crate::agent::llm::ContentBlock::Text { text: adv_json }],
+                stop_reason: crate::agent::llm::StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            crate::agent::llm::LlmResponse {
+                content: vec![crate::agent::llm::ContentBlock::Text { text: syn_json }],
+                stop_reason: crate::agent::llm::StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            crate::agent::llm::LlmResponse {
+                content: vec![crate::agent::llm::ContentBlock::Text {
+                    text: challenger_2_first.to_string(),
+                }],
+                stop_reason: crate::agent::llm::StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        ]);
+        let runner = make_runner(dispatch);
+        let strategy = stub_strategy();
+        let result = runner
+            .run_tournament(&strategy, &config, None, None)
+            .await
+            .unwrap();
+        assert!(!result.incumbent_wins);
+        assert_eq!(result.winner_index, 2);
+        assert_eq!(result.winner_kind, CandidateKind::Synthesis);
+
+        // And incumbent win populates winner_index = 0.
+        let dispatch_inc = MockDispatch::sequence(vec![
+            crate::agent::llm::LlmResponse {
+                content: vec![crate::agent::llm::ContentBlock::Text {
+                    text: valid_diff_json(),
+                }],
+                stop_reason: crate::agent::llm::StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            crate::agent::llm::LlmResponse {
+                content: vec![crate::agent::llm::ContentBlock::Text {
+                    text: valid_diff_json(),
+                }],
+                stop_reason: crate::agent::llm::StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+            crate::agent::llm::LlmResponse {
+                content: vec![crate::agent::llm::ContentBlock::Text {
+                    text: r#"{"ranking": [0, 1, 2]}"#.to_string(),
+                }],
+                stop_reason: crate::agent::llm::StopReason::EndTurn,
+                input_tokens: 1,
+                output_tokens: 1,
+            },
+        ]);
+        let runner_inc = make_runner(dispatch_inc);
+        let res_inc = runner_inc
+            .run_tournament(&strategy, &config, None, None)
+            .await
+            .unwrap();
+        assert!(res_inc.incumbent_wins);
+        assert_eq!(res_inc.winner_index, 0);
+        assert_eq!(res_inc.winner_kind, CandidateKind::Incumbent);
     }
 }

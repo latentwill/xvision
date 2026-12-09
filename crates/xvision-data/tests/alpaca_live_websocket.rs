@@ -33,6 +33,7 @@ fn bar_at(seconds: i64) -> MarketBar {
         low: seed + 0.9,
         close: seed + 1.05,
         volume: seed * 100.0,
+        ..Default::default()
     }
 }
 

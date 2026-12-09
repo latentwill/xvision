@@ -34,13 +34,20 @@ import {
   type RiskConfig,
   type Strategy,
   type StrategyRequirements,
+  type VetoBackend,
 } from "@/api/strategies";
 import { createAgent, listAgents, type Agent } from "@/api/agents";
 // `FiringSection` is still exported from `@/components/strategy` for the
 // deferred per-agent filter composer; re-add it to this import when
 // un-deferring (see authoring.tsx FilterCard wiring below).
 import { FilterCard, RouteBuilderCard, StrategyRequirementChip } from "@/components/strategy";
-import { getProfile, listProviders, settingsKeys } from "@/api/settings";
+import {
+  getDecisionModels,
+  getProfile,
+  listProviders,
+  settingsKeys,
+  type OnnxMetaModelInfo,
+} from "@/api/settings";
 import { getStrategyChart, strategyChartKeys } from "@/api/chart";
 import { StrategyHistoryChartV2 } from "@/components/chart/v2/surfaces/StrategyHistoryChartV2";
 import { ModelPicker } from "@/components/ModelPicker";
@@ -1371,6 +1378,240 @@ function ClosePoliciesEditor({
   );
 }
 
+function StageBVetoEditor({
+  backend,
+  onChange,
+}: {
+  backend: VetoBackend | null | undefined;
+  onChange: (next: VetoBackend | null) => void;
+}) {
+  const modelsQ = useQuery({
+    queryKey: settingsKeys.decisionModels(),
+    queryFn: getDecisionModels,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const discovered: OnnxMetaModelInfo[] = modelsQ.data?.onnx_models ?? [];
+
+  const mode = backend == null ? "none" : backend.kind;
+
+  const setMode = (nextMode: "none" | "onnx_meta_model" | "llm_slot") => {
+    if (nextMode === "none") {
+      onChange(null);
+    } else if (nextMode === "onnx_meta_model") {
+      onChange({
+        kind: "onnx_meta_model",
+        enabled: true,
+        path: discovered[0]?.path ?? "models/meta/model.onnx",
+        threshold: modelsQ.data?.config.default_threshold ?? 0.52,
+        sizing_curve: {
+          kind: "quarter_kelly",
+          p_max: 0.8,
+          min_size_mult: 0.25,
+          max_size_mult: 1.0,
+        },
+        feature_names: null,
+      });
+    } else {
+      onChange({
+        kind: "llm_slot",
+        enabled: true,
+        provider: "vertex-ai",
+        model: modelsQ.data?.config.vertex_ai.model ?? "google/gemini-3.8-flash",
+        instruction:
+          "Evaluate closed-bar features and return take or veto with causal rationale.",
+        demos: [],
+        max_size_mult: 1.0,
+      });
+    }
+  };
+
+  return (
+    <div className="space-y-3 pt-2 border-t border-border-soft">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <span className="text-[12px] font-medium text-text">
+            Stage-B decision / veto model
+          </span>
+          <p className="text-[11px] text-text-2">
+            Optional fast ONNX meta-labeling (&lt;1ms) or LLM veto overlay on
+            flat entries.
+          </p>
+        </div>
+        <select
+          aria-label="Stage-B veto backend"
+          value={mode}
+          onChange={(e) =>
+            setMode(e.target.value as "none" | "onnx_meta_model" | "llm_slot")
+          }
+          className="rounded border border-border bg-surface-elev px-2.5 py-1 text-[12px] text-text focus:outline-none focus:border-text-3"
+        >
+          <option value="none">None (pure mechanistic)</option>
+          <option value="onnx_meta_model">
+            ONNX Meta-Labeling (&lt;1ms Rust)
+          </option>
+          <option value="llm_slot">LLM Veto Slot (Vertex AI / DSPy)</option>
+        </select>
+      </div>
+
+      {backend?.kind === "onnx_meta_model" ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded border border-border-soft bg-surface-elev p-3">
+          <label className="flex items-center gap-2 text-[12px] text-text sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={backend.enabled}
+              onChange={(e) =>
+                onChange({ ...backend, enabled: e.target.checked })
+              }
+            />
+            Enabled
+          </label>
+
+          <div className="flex flex-col gap-1 sm:col-span-2">
+            <span className="text-[11px] text-text-2">ONNX model path</span>
+            <input
+              type="text"
+              value={backend.path}
+              onChange={(e) => onChange({ ...backend, path: e.target.value })}
+              placeholder="models/meta/strategy.onnx"
+              className="rounded border border-border bg-bg px-2 py-1 text-[12px] font-mono text-text"
+            />
+            {discovered.length > 0 ? (
+              <select
+                aria-label="Pick discovered ONNX model"
+                value=""
+                onChange={(e) => {
+                  const chosen = discovered.find(
+                    (m) => m.path === e.target.value,
+                  );
+                  if (!chosen) return;
+                  onChange({
+                    ...backend,
+                    path: chosen.path,
+                    threshold:
+                      chosen.recommended_threshold ?? backend.threshold,
+                  });
+                }}
+                className="mt-1 rounded border border-border bg-bg px-2 py-1 text-[11px] text-text-2"
+              >
+                <option value="">Select discovered ONNX model…</option>
+                {discovered.map((m) => (
+                  <option key={m.path} value={m.path}>
+                    {m.name} ({m.model_type}, {m.embargo_hours}h embargo
+                    {m.oof_auc != null ? `, AUC ${m.oof_auc.toFixed(3)}` : ""})
+                  </option>
+                ))}
+              </select>
+            ) : null}
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] text-text-2">
+              Skip threshold P(win)
+            </span>
+            <input
+              type="number"
+              min={0.01}
+              max={0.99}
+              step={0.01}
+              value={backend.threshold}
+              onChange={(e) =>
+                onChange({
+                  ...backend,
+                  threshold: parseFloat(e.target.value) || 0.52,
+                })
+              }
+              className="rounded border border-border bg-bg px-2 py-1 text-[12px] text-text"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] text-text-2">Sizing curve</span>
+            <select
+              value={backend.sizing_curve.kind}
+              onChange={(e) => {
+                const k = e.target.value;
+                if (k === "quarter_kelly") {
+                  onChange({
+                    ...backend,
+                    sizing_curve: {
+                      kind: "quarter_kelly",
+                      p_max: 0.8,
+                      min_size_mult: 0.25,
+                      max_size_mult: 1.0,
+                    },
+                  });
+                } else if (k === "linear") {
+                  onChange({
+                    ...backend,
+                    sizing_curve: { kind: "linear", max_size_mult: 1.0 },
+                  });
+                } else {
+                  onChange({
+                    ...backend,
+                    sizing_curve: { kind: "step", size_mult: 1.0 },
+                  });
+                }
+              }}
+              className="rounded border border-border bg-bg px-2 py-1 text-[12px] text-text"
+            >
+              <option value="quarter_kelly">Quarter-Kelly</option>
+              <option value="linear">Linear ramp</option>
+              <option value="step">Step</option>
+            </select>
+          </div>
+        </div>
+      ) : null}
+
+      {backend?.kind === "llm_slot" ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded border border-border-soft bg-surface-elev p-3">
+          <label className="flex items-center gap-2 text-[12px] text-text sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={backend.enabled}
+              onChange={(e) =>
+                onChange({ ...backend, enabled: e.target.checked })
+              }
+            />
+            Enabled
+          </label>
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] text-text-2">Provider</span>
+            <input
+              type="text"
+              value={backend.provider}
+              onChange={(e) =>
+                onChange({ ...backend, provider: e.target.value })
+              }
+              className="rounded border border-border bg-bg px-2 py-1 text-[12px] text-text"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <span className="text-[11px] text-text-2">Model</span>
+            <input
+              type="text"
+              value={backend.model}
+              onChange={(e) => onChange({ ...backend, model: e.target.value })}
+              className="rounded border border-border bg-bg px-2 py-1 text-[12px] text-text"
+            />
+          </div>
+          <div className="flex flex-col gap-1 sm:col-span-2">
+            <span className="text-[11px] text-text-2">Instruction</span>
+            <textarea
+              rows={2}
+              value={backend.instruction}
+              onChange={(e) =>
+                onChange({ ...backend, instruction: e.target.value })
+              }
+              className="rounded border border-border bg-bg px-2 py-1 text-[12px] text-text"
+            />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function MechanisticConfigCard({ strategy }: { strategy: Strategy }) {
   const qc = useQueryClient();
   const initial = strategy.mechanistic_config ?? {
@@ -1381,6 +1622,10 @@ function MechanisticConfigCard({ strategy }: { strategy: Strategy }) {
   const [policies, setPolicies] = useState<ClosePolicy[]>(
     initial.close_policies,
   );
+  const [vetoBackend, setVetoBackend] = useState<VetoBackend | null>(
+    initial.veto_backend ??
+      (initial.veto_slot ? { kind: "llm_slot", ...initial.veto_slot } : null),
+  );
   const [savedFlash, setSavedFlash] = useState(false);
 
   useEffect(() => {
@@ -1390,13 +1635,35 @@ function MechanisticConfigCard({ strategy }: { strategy: Strategy }) {
     };
     setRules(cfg.entry_rules);
     setPolicies(cfg.close_policies);
+    setVetoBackend(
+      cfg.veto_backend ??
+        (cfg.veto_slot ? { kind: "llm_slot", ...cfg.veto_slot } : null),
+    );
   }, [strategy.mechanistic_config]);
 
   const save = useMutation({
     mutationFn: () =>
       setMechanisticConfig(strategy.manifest.id, {
         decision_mode: "mechanistic",
-        mechanistic_config: { entry_rules: rules, close_policies: policies },
+        mechanistic_config: {
+          entry_rules: rules,
+          close_policies: policies,
+          entry_session_utc: strategy.mechanistic_config?.entry_session_utc ?? null,
+          veto_slot:
+            vetoBackend?.kind === "llm_slot"
+              ? {
+                  enabled: vetoBackend.enabled,
+                  provider: vetoBackend.provider,
+                  model: vetoBackend.model,
+                  instruction: vetoBackend.instruction,
+                  demos: vetoBackend.demos,
+                  max_size_mult: vetoBackend.max_size_mult,
+                  artifact_optimizer: vetoBackend.artifact_optimizer,
+                  compiled_at: vetoBackend.compiled_at,
+                }
+              : null,
+          veto_backend: vetoBackend,
+        },
       }),
     onSuccess: (updated) => {
       setSavedFlash(true);
@@ -1415,6 +1682,7 @@ function MechanisticConfigCard({ strategy }: { strategy: Strategy }) {
       <div className="px-5 pt-4 pb-5 space-y-5">
         <EntryRulesEditor rules={rules} onChange={setRules} />
         <ClosePoliciesEditor policies={policies} onChange={setPolicies} />
+        <StageBVetoEditor backend={vetoBackend} onChange={setVetoBackend} />
         <div className="flex items-center gap-3">
           <button
             type="button"

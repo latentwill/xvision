@@ -337,9 +337,53 @@ export type ExitReason =
   | "signal"
   | "manual";
 
+export type SizingCurve =
+  | {
+      kind: "quarter_kelly";
+      p_max: number;
+      min_size_mult: number;
+      max_size_mult: number;
+    }
+  | { kind: "linear"; max_size_mult: number }
+  | { kind: "step"; size_mult: number };
+
+export type VetoDemo = {
+  direction: string;
+  signal_name: string;
+  features_json: string;
+  action: string;
+  size_mult: number;
+  rationale?: string;
+};
+
+export type VetoSlotConfig = {
+  enabled: boolean;
+  provider: string;
+  model: string;
+  instruction: string;
+  demos?: VetoDemo[];
+  max_size_mult: number;
+  artifact_optimizer?: string | null;
+  compiled_at?: string | null;
+};
+
+export type VetoBackend =
+  | ({ kind: "llm_slot" } & VetoSlotConfig)
+  | {
+      kind: "onnx_meta_model";
+      enabled: boolean;
+      path: string;
+      threshold: number;
+      sizing_curve: SizingCurve;
+      feature_names?: string[] | null;
+    };
+
 export type MechanisticConfig = {
   entry_rules: EntryRule[];
   close_policies: ClosePolicy[];
+  entry_session_utc?: string | null;
+  veto_slot?: VetoSlotConfig | null;
+  veto_backend?: VetoBackend | null;
 };
 
 export type SetMechanisticBody = {

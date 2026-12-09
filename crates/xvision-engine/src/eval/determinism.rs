@@ -367,6 +367,7 @@ mod tests {
             low: 1.0,
             close: 1.5,
             volume: 10.0,
+            ..Default::default()
         };
         let second = Ohlcv {
             timestamp: Utc.timestamp_opt(1, 4).single().unwrap(),
@@ -375,6 +376,7 @@ mod tests {
             low: 2.0,
             close: 3.5,
             volume: 20.0,
+            ..Default::default()
         };
         let forward = canonical_bars_content_hash(&[first.clone(), second.clone()]);
         let reverse = canonical_bars_content_hash(&[second, first.clone()]);

@@ -143,6 +143,7 @@ mod tests {
                 low: price * 0.98,
                 close: price,
                 volume: 1_000_000_000.0,
+                ..Default::default()
             }],
             indicators: IndicatorPanel {
                 bb_upper,

@@ -22,6 +22,7 @@ fn bar(ts_min: i64, close: f64) -> Ohlcv {
         low: close - 2.0,
         close,
         volume: 100.0,
+        ..Default::default()
     }
 }
 
@@ -34,6 +35,7 @@ fn market_bar(ts_min: i64, close: f64) -> MarketBar {
         low: close - 2.0,
         close,
         volume: 100.0,
+        ..Default::default()
     }
 }
 

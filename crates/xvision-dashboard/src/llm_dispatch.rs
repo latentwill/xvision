@@ -55,17 +55,36 @@ pub async fn resolve(
             ))
         })?;
 
+    let is_vertex = xvision_engine::providers::is_vertex_ai_endpoint(&entry.base_url);
     let api_key = if entry.api_key_env.is_empty() {
-        String::new()
+        if is_vertex {
+            xvision_engine::providers::resolve_vertex_access_token(None, false)
+                .await
+                .map_err(|e| DashboardError::Validation {
+                    field: "provider".into(),
+                    msg: e.to_string(),
+                })?
+        } else {
+            String::new()
+        }
+    } else if let Ok(v) = std::env::var(&entry.api_key_env) {
+        v
+    } else if is_vertex {
+        xvision_engine::providers::resolve_vertex_access_token(None, false)
+            .await
+            .map_err(|e| DashboardError::Validation {
+                field: "provider".into(),
+                msg: e.to_string(),
+            })?
     } else {
-        std::env::var(&entry.api_key_env).map_err(|_| DashboardError::Validation {
+        return Err(DashboardError::Validation {
             field: "provider".into(),
             msg: format!(
                 "no API key for provider `{}` (env var {} is unset). \
                  Paste a key in Settings → Providers or export {} in your shell.",
                 entry.name, entry.api_key_env, entry.api_key_env
             ),
-        })?
+        });
     };
 
     if api_key.is_empty()

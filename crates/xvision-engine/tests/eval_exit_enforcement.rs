@@ -157,6 +157,7 @@ async fn configured_atr_stop_force_closes_held_long_without_model_bracket() {
             low: l,
             close: c,
             volume: 1_000.0,
+            ..Default::default()
         });
     }
 
@@ -233,6 +234,7 @@ async fn configured_atr_stop_runs_before_filter_gate_when_position_is_open() {
             low: l,
             close: c,
             volume: 1_000.0,
+            ..Default::default()
         });
     }
 
@@ -326,6 +328,7 @@ async fn max_concurrent_positions_vetoes_third_simultaneous_open() {
                 low: base - 1.0,
                 close: base,
                 volume: 1_000.0,
+                ..Default::default()
             })
             .collect();
         asset_bars.insert(sym, series);
@@ -434,6 +437,7 @@ async fn daily_loss_kill_vetoes_further_opens_after_loss_budget_breached() {
             low: l,
             close: c,
             volume: 1_000.0,
+            ..Default::default()
         });
     }
 
@@ -507,6 +511,7 @@ async fn winning_round_trip_yields_win_rate_one_and_two_legs() {
             low: l,
             close: c,
             volume: 1_000.0,
+            ..Default::default()
         });
     }
 
@@ -589,6 +594,7 @@ async fn wake_never_atr_stop_does_not_churn_in_steady_uptrend() {
             low: 99.0,
             close: 100.0,
             volume: 1_000.0,
+            ..Default::default()
         });
     }
     for i in 15..40 {
@@ -601,6 +607,7 @@ async fn wake_never_atr_stop_does_not_churn_in_steady_uptrend() {
             low: open - 1.0, // low only 1 below open — never ~4 below entry
             close,
             volume: 1_000.0,
+            ..Default::default()
         });
     }
 
@@ -689,6 +696,7 @@ async fn wake_never_ignores_model_protective_bracket() {
             low: open * 0.985, // 1.5% intraday dip below open
             close: next_close,
             volume: 1_000.0,
+            ..Default::default()
         });
         close = next_close;
     }

@@ -342,6 +342,11 @@ fn market_bar_to_ohlcv(bar: &MarketBar) -> Ohlcv {
         low: bar.low,
         close: bar.close,
         volume: bar.volume,
+        funding_rate_8h: bar.funding_rate_8h,
+        open_interest: bar.open_interest,
+        mark_price: bar.mark_price,
+        mark_index_basis: bar.mark_index_basis,
+        long_short_ratio: bar.long_short_ratio,
     }
 }
 

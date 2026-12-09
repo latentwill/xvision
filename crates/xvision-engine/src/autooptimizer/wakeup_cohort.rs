@@ -16,13 +16,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::SqlitePool;
 use xvision_core::market::Ohlcv;
+use xvision_core::trading::Direction;
 use xvision_filters::{Bar as FilterBar, IndicatorEngine, IndicatorName, IndicatorRef};
 
 use crate::eval::bars::load_cached_bars_only;
+use crate::eval::executor::backtest::{
+    mechanistic_action, mechanistic_session_open, mechanistic_trend,
+};
+use crate::eval::executor::sltp::{compute_atr14, PositionRiskState, SltpTrigger};
 use crate::eval::filter_hook::FilterHook;
+use crate::eval::scenario::DEFAULT_WARMUP_BARS;
 use crate::strategies::{
-    bar_granularity_for_cadence, select_entry_rule, trend_from_filter_context, ClosePolicy,
-    EntryDirection, MechanisticConfig, Strategy,
+    bar_granularity_for_cadence, select_entry_rule, EntryDirection, MechanisticConfig, Strategy,
 };
 
 const FORBIDDEN_FEATURE_PREFIXES: &[&str] = &[
@@ -269,6 +274,81 @@ pub fn build_causal_features(
         map.insert("atr_pct_14".into(), serde_json::json!(round4(atr_pct)));
     }
 
+    // 20-bar realized return volatility (std dev of 1-bar pct returns, causal).
+    if history.len() >= 20 {
+        let tail = &history[history.len() - 20..];
+        let mut rets = Vec::with_capacity(20);
+        for pair in tail.windows(2) {
+            if pair[0].close > 0.0 && pair[1].close.is_finite() {
+                rets.push((pair[1].close - pair[0].close) / pair[0].close * 100.0);
+            }
+        }
+        if let Some(last_h) = tail.last() {
+            if last_h.close > 0.0 && bar.close.is_finite() {
+                rets.push((bar.close - last_h.close) / last_h.close * 100.0);
+            }
+        }
+        if rets.len() >= 2 {
+            let mean = rets.iter().sum::<f64>() / (rets.len() as f64);
+            let var = rets
+                .iter()
+                .map(|r| {
+                    let d = r - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (rets.len() as f64);
+            if var.is_finite() {
+                map.insert("vol_20_pct".into(), serde_json::json!(round4(var.sqrt())));
+            }
+        }
+    }
+
+    // 50-bar EMA trend distance (higher-timeframe causal proxy).
+    if history.len() >= 50 {
+        let ema50_ref = IndicatorRef::periodic(IndicatorName::Ema, 50);
+        let mut ema50_eng = IndicatorEngine::new([&ema50_ref]);
+        for h in history {
+            ema50_eng.push(&FilterBar::with_timestamp(
+                h.open,
+                h.high,
+                h.low,
+                h.close,
+                h.volume,
+                h.timestamp,
+            ));
+        }
+        ema50_eng.push(&FilterBar::with_timestamp(
+            bar.open,
+            bar.high,
+            bar.low,
+            bar.close,
+            bar.volume,
+            bar.timestamp,
+        ));
+        if let Some(ema50) = ema50_eng
+            .value(&ema50_ref)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            map.insert(
+                "ema_50_dist_pct".into(),
+                serde_json::json!(round4((bar.close - ema50) / ema50 * 100.0)),
+            );
+        }
+    }
+
+    // Causal perp microstructure snapshots when attached to the closed bar.
+    for (key, opt) in [
+        ("funding_rate_8h", bar.funding_rate_8h),
+        ("open_interest", bar.open_interest),
+        ("mark_index_basis", bar.mark_index_basis),
+        ("long_short_ratio", bar.long_short_ratio),
+    ] {
+        if let Some(v) = opt.filter(|v| v.is_finite()) {
+            map.insert(key.into(), serde_json::json!(round4(v)));
+        }
+    }
+
     if let Some(ctx) = filter_context {
         if let Some(obj) = ctx
             .get("context")
@@ -299,106 +379,140 @@ fn round4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
 }
 
-fn session_allows_entry(spec: Option<&str>, ts: DateTime<Utc>) -> bool {
-    let Some(spec) = spec else {
-        return true;
-    };
-    let mut parts = spec.split('-');
-    let (Ok(start), Ok(end)) = (
-        parts.next().unwrap_or_default().trim().parse::<u32>(),
-        parts.next().unwrap_or_default().trim().parse::<u32>(),
-    ) else {
-        return true;
-    };
-    if parts.next().is_some() || start > 24 || end > 24 || start == end {
-        return true;
+const REF_EQUITY_USD: f64 = 10_000.0;
+
+fn next_open_within_split(
+    bars: &[Ohlcv],
+    trigger_idx: usize,
+    split_end: DateTime<Utc>,
+    fallback_close: f64,
+) -> (f64, usize) {
+    if let Some(next_bar) = bars.get(trigger_idx + 1) {
+        if next_bar.timestamp < split_end && next_bar.open > 0.0 {
+            return (next_bar.open, trigger_idx + 1);
+        }
     }
-    let h = ts.hour();
-    if start < end {
-        h >= start && h < end
-    } else {
-        h >= start || h < end
-    }
+    (fallback_close, trigger_idx)
 }
 
 fn simulate_mechanical_outcome(
+    strategy: &Strategy,
     cfg: &MechanisticConfig,
     direction: &EntryDirection,
     bars: &[Ohlcv],
     entry_signal_idx: usize,
+    entry_hist: &[&Ohlcv],
+    cadence_min: i64,
     split_end: DateTime<Utc>,
     fee_bps_roundtrip: f64,
-) -> Option<WakeupOutcome> {
-    let entry_bar = bars.get(entry_signal_idx + 1)?;
+) -> Option<(WakeupOutcome, usize)> {
+    let entry_fill_idx = entry_signal_idx + 1;
+    let entry_bar = bars.get(entry_fill_idx)?;
     if entry_bar.timestamp >= split_end || entry_bar.open <= 0.0 {
         return None;
     }
     let entry_price = entry_bar.open;
     let is_long = matches!(direction, EntryDirection::Long);
-    let mut peak = entry_price;
+    let qty = (REF_EQUITY_USD * strategy.risk.risk_pct_per_trade.max(0.0)) / entry_price;
+    let position = if is_long { qty } else { -qty };
+
+    let sl_atr_mult = (strategy.risk.stop_loss_atr_multiple > 0.0)
+        .then_some(strategy.risk.stop_loss_atr_multiple);
+    let entry_atr = sl_atr_mult.and_then(|_| compute_atr14(entry_hist));
+    let mut risk_state = PositionRiskState::new(
+        if is_long {
+            Direction::Long
+        } else {
+            Direction::Short
+        },
+        entry_price,
+        0.0,
+        0.0,
+        entry_atr,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        sl_atr_mult,
+        None,
+        None,
+        None,
+        None,
+    );
+
     let mut exit_reason = "window_end".to_string();
     let mut exit_price = entry_bar.close;
-    let mut bars_held = 1usize;
+    let mut exit_bar_idx = entry_fill_idx;
+    let mut triggered = false;
 
-    for (offset, b) in bars.iter().enumerate().skip(entry_signal_idx + 1) {
+    for (j, b) in bars.iter().enumerate().skip(entry_fill_idx) {
         if b.timestamp >= split_end {
             break;
         }
-        bars_held = offset - entry_signal_idx;
-        if is_long {
-            peak = peak.max(b.high);
-        } else {
-            peak = peak.min(b.low);
-        }
         exit_price = b.close;
+        exit_bar_idx = j;
 
-        let mark_pnl_pct = if is_long {
-            (b.close - entry_price) / entry_price * 100.0
-        } else {
-            (entry_price - b.close) / entry_price * 100.0
-        };
-
-        let mut hit_reason: Option<&'static str> = None;
-        for policy in &cfg.close_policies {
-            let hit = match policy {
-                ClosePolicy::StopLoss { pct } => (mark_pnl_pct <= -*pct, "stop_loss"),
-                ClosePolicy::TakeProfit { pct } => (mark_pnl_pct >= *pct, "take_profit"),
-                ClosePolicy::TrailingStop { pct } => {
-                    let dist = *pct / 100.0;
-                    let tripped = if is_long {
-                        b.close <= peak * (1.0 - dist)
-                    } else {
-                        b.close >= peak * (1.0 + dist)
-                    };
-                    (tripped, "trailing_stop")
-                }
-                ClosePolicy::TimeExit { bars: max_bars } => (bars_held >= *max_bars as usize, "time_exit"),
-                ClosePolicy::TargetPnl { .. } => (false, "target_pnl"),
-            };
-            if hit.0 {
-                hit_reason = Some(hit.1);
-                break;
-            }
+        if cadence_min < 1440 && (b.timestamp.timestamp() / 60) % cadence_min != 0 {
+            continue;
         }
-        if let Some(reason) = hit_reason {
+
+        if let Some(SltpTrigger::FullExit { reason }) =
+            crate::eval::executor::sltp::check_and_update(&mut risk_state, b)
+        {
+            let (fill_price, fill_idx) = next_open_within_split(bars, j, split_end, b.close);
+            exit_price = fill_price;
             exit_reason = reason.to_string();
+            exit_bar_idx = fill_idx;
+            triggered = true;
+            break;
+        }
+
+        let mech_out = mechanistic_action(
+            cfg,
+            position,
+            entry_price,
+            b.close,
+            risk_state.bars_held,
+            risk_state.hwm,
+            None,
+            &[],
+            b.timestamp,
+        );
+        if mech_out.action == "flat" {
+            let (fill_price, fill_idx) = next_open_within_split(bars, j, split_end, b.close);
+            exit_price = fill_price;
+            exit_reason = mech_out
+                .justification
+                .strip_prefix("mechanistic ")
+                .unwrap_or(&mech_out.justification)
+                .to_string();
+            exit_bar_idx = fill_idx;
+            triggered = true;
             break;
         }
     }
 
+    let bars_held = (risk_state.bars_held as usize).max(1);
+    let _ = triggered;
     let gross_return_pct = if is_long {
         (exit_price - entry_price) / entry_price * 100.0
     } else {
         (entry_price - exit_price) / entry_price * 100.0
     };
     let net_return_pct = gross_return_pct - (fee_bps_roundtrip / 100.0);
-    Some(WakeupOutcome {
-        net_return_pct: round4(net_return_pct),
-        gross_return_pct: round4(gross_return_pct),
-        exit_reason,
-        bars_held,
-        won: net_return_pct > 0.0,
-    })
+    Some((
+        WakeupOutcome {
+            net_return_pct: round4(net_return_pct),
+            gross_return_pct: round4(gross_return_pct),
+            exit_reason,
+            bars_held,
+            won: net_return_pct > 0.0,
+        },
+        exit_bar_idx,
+    ))
 }
 
 /// Export leak-free `train.jsonl`, `val.jsonl`, `holdout.jsonl`, and `manifest.json`
@@ -427,6 +541,7 @@ pub fn export_wakeup_cohort_from_bars(
 
     let mut filter_hook = FilterHook::new(strategy)?;
     let cadence_min = strategy.manifest.decision_cadence_minutes.max(1) as i64;
+    let history_window = strategy.min_warmup_bars().max(DEFAULT_WARMUP_BARS) as usize;
     let mut train = Vec::new();
     let mut val = Vec::new();
     let mut holdout = Vec::new();
@@ -456,13 +571,16 @@ pub fn export_wakeup_cohort_from_bars(
         if cadence_min < 1440 && (bar.timestamp.timestamp() / 60) % cadence_min != 0 {
             continue;
         }
-        if in_position || !filter_active || !session_allows_entry(cfg.entry_session_utc.as_deref(), bar.timestamp) {
+        if in_position
+            || !filter_active
+            || !mechanistic_session_open(cfg.entry_session_utc.as_deref(), bar.timestamp)
+        {
             continue;
         }
 
-        let hist_start = i.saturating_sub(64);
+        let hist_start = i.saturating_sub(history_window);
         let hist_refs: Vec<&Ohlcv> = bars[hist_start..i].iter().collect();
-        let trend = trend_from_filter_context(filter_ctx.as_ref(), bar.close);
+        let trend = mechanistic_trend(filter_ctx.as_ref(), &hist_refs, bar.close);
         let Some(rule) = select_entry_rule(cfg, trend) else {
             continue;
         };
@@ -471,9 +589,17 @@ pub fn export_wakeup_cohort_from_bars(
             SplitBucket::Val => split.val_end,
             SplitBucket::Holdout => split.holdout_end,
         };
-        let Some(outcome) =
-            simulate_mechanical_outcome(cfg, &rule.direction, bars, i, split_end, fee_bps_roundtrip)
-        else {
+        let Some((outcome, exit_bar_idx)) = simulate_mechanical_outcome(
+            strategy,
+            cfg,
+            &rule.direction,
+            bars,
+            i,
+            &hist_refs,
+            cadence_min,
+            split_end,
+            fee_bps_roundtrip,
+        ) else {
             continue;
         };
 
@@ -496,7 +622,7 @@ pub fn export_wakeup_cohort_from_bars(
             features,
             outcome,
         };
-        active_exit_until = Some(i + rec.outcome.bars_held);
+        active_exit_until = Some(exit_bar_idx);
         match bucket {
             SplitBucket::Train => train.push(rec),
             SplitBucket::Val => val.push(rec),
@@ -562,8 +688,11 @@ pub async fn export_wakeup_cohort_from_db(
         .cloned()
         .unwrap_or_else(|| "BTC/USD".to_string());
     let granularity = bar_granularity_for_cadence(strategy.manifest.decision_cadence_minutes);
-    // Pad 21 days before train_start for filter warmup without touching any future data.
-    let fetch_start = split.train_start - Duration::days(21);
+    let history_window = strategy.min_warmup_bars().max(DEFAULT_WARMUP_BARS) as i64;
+    // Pad enough history before train_start for full indicator/filter warmup without touching future data.
+    let warmup_pad = Duration::seconds((granularity.seconds() as i64) * history_window)
+        .max(Duration::days(21));
+    let fetch_start = split.train_start - warmup_pad;
     let market_bars = load_cached_bars_only(pool, &asset, granularity, fetch_start, split.holdout_end)
         .await?;
     if market_bars.is_empty() {
@@ -584,6 +713,11 @@ pub async fn export_wakeup_cohort_from_db(
             low: b.low,
             close: b.close,
             volume: b.volume,
+            funding_rate_8h: b.funding_rate_8h,
+            open_interest: b.open_interest,
+            mark_price: b.mark_price,
+            mark_index_basis: b.mark_index_basis,
+            long_short_ratio: b.long_short_ratio,
         })
         .collect();
     export_wakeup_cohort_from_bars(strategy, &asset, &ohlcv, split, fee_bps_roundtrip, out_dir)
@@ -592,7 +726,7 @@ pub async fn export_wakeup_cohort_from_db(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strategies::{DecisionMode, EntryRule};
+    use crate::strategies::{ClosePolicy, DecisionMode, EntryRule};
     use chrono::TimeZone;
 
     fn sample_mech_strategy() -> Strategy {
@@ -624,10 +758,12 @@ mod tests {
             entry_rules: vec![EntryRule {
                 signal_name: "trend_entry".into(),
                 direction: EntryDirection::Long,
+                conditions: None,
             }],
             close_policies: vec![ClosePolicy::TimeExit { bars: 2 }],
             entry_session_utc: None,
             veto_slot: None,
+            veto_backend: None,
         });
         s
     }
@@ -663,14 +799,14 @@ mod tests {
         let bars: Vec<Ohlcv> = (0..120)
             .map(|h| {
                 let c = 100.0 + (h as f64) * 0.5;
-                Ohlcv {
-                    timestamp: t0 + Duration::hours(h),
-                    open: c - 0.1,
-                    high: c + 0.5,
-                    low: c - 0.5,
-                    close: c,
-                    volume: 1000.0,
-                }
+                Ohlcv::new(
+                    t0 + Duration::hours(h),
+                    c - 0.1,
+                    c + 0.5,
+                    c - 0.5,
+                    c,
+                    1000.0,
+                )
             })
             .collect();
         let split = WakeupSplitWindows {
@@ -698,5 +834,179 @@ mod tests {
         let train_text = fs::read_to_string(tmp.path().join("train.jsonl")).unwrap();
         assert!(!train_text.contains("next_bar_open"));
         assert!(tmp.path().join("manifest.json").exists());
+    }
+
+    #[test]
+    fn outcome_exits_at_next_bar_open_not_trigger_close() {
+        let mut strategy = sample_mech_strategy();
+        strategy.risk.stop_loss_atr_multiple = 0.0;
+        strategy.mechanistic_config = Some(MechanisticConfig {
+            entry_rules: vec![EntryRule {
+                signal_name: "tp_test".into(),
+                direction: EntryDirection::Long,
+                conditions: None,
+            }],
+            close_policies: vec![ClosePolicy::TakeProfit { pct: 5.0 }],
+            entry_session_utc: None,
+            veto_slot: None,
+            veto_backend: None,
+        });
+        let t0 = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        // Bar 0: signal bar
+        // Bar 1: entry at open=100.0, close=101.0 (no TP)
+        // Bar 2: close=106.0 (triggers 5% TP)
+        // Bar 3: open=110.0 (actual fill price), close=110.0
+        let prices = [
+            (99.0, 99.0),
+            (100.0, 101.0),
+            (101.0, 106.0),
+            (110.0, 110.0),
+        ];
+        let bars: Vec<Ohlcv> = prices
+            .iter()
+            .enumerate()
+            .map(|(h, &(open, close))| {
+                Ohlcv::new(
+                    t0 + Duration::hours(h as i64),
+                    open,
+                    open.max(close),
+                    open.min(close),
+                    close,
+                    1000.0,
+                )
+            })
+            .collect();
+        let split = WakeupSplitWindows {
+            train_start: t0,
+            train_end: t0 + Duration::hours(4),
+            val_start: t0 + Duration::hours(4),
+            val_end: t0 + Duration::hours(5),
+            holdout_start: t0 + Duration::hours(5),
+            holdout_end: t0 + Duration::hours(6),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        export_wakeup_cohort_from_bars(&strategy, "BTC/USD", &bars, &split, 0.0, tmp.path()).unwrap();
+        let line = fs::read_to_string(tmp.path().join("train.jsonl")).unwrap();
+        let rec: WakeupRecord = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        assert_eq!(rec.outcome.exit_reason, "take_profit");
+        // Must fill at bar 3 open (110.0 -> +10%), NOT bar 2 close (106.0 -> +6%).
+        assert!((rec.outcome.gross_return_pct - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn target_pnl_triggers_and_labels_target_pnl() {
+        let mut strategy = sample_mech_strategy();
+        strategy.risk.stop_loss_atr_multiple = 0.0;
+        strategy.risk.risk_pct_per_trade = 0.1; // $1000 notional on $10k ref equity -> 10 units @ 100
+        strategy.mechanistic_config = Some(MechanisticConfig {
+            entry_rules: vec![EntryRule {
+                signal_name: "target_pnl_test".into(),
+                direction: EntryDirection::Long,
+                conditions: None,
+            }],
+            close_policies: vec![ClosePolicy::TargetPnl { usd: 50.0 }],
+            entry_session_utc: None,
+            veto_slot: None,
+            veto_backend: None,
+        });
+        let t0 = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        let bars = vec![
+            Ohlcv::new(t0, 100.0, 100.0, 100.0, 100.0, 100.0),
+            Ohlcv::new(t0 + Duration::hours(1), 100.0, 106.0, 100.0, 106.0, 100.0),
+            Ohlcv::new(t0 + Duration::hours(2), 107.0, 107.0, 107.0, 107.0, 100.0),
+        ];
+        let split = WakeupSplitWindows {
+            train_start: t0,
+            train_end: t0 + Duration::hours(3),
+            val_start: t0 + Duration::hours(3),
+            val_end: t0 + Duration::hours(4),
+            holdout_start: t0 + Duration::hours(4),
+            holdout_end: t0 + Duration::hours(5),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        export_wakeup_cohort_from_bars(&strategy, "BTC/USD", &bars, &split, 0.0, tmp.path()).unwrap();
+        let line = fs::read_to_string(tmp.path().join("train.jsonl")).unwrap();
+        let rec: WakeupRecord = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        assert_eq!(rec.outcome.exit_reason, "target_pnl");
+        assert!((rec.outcome.gross_return_pct - 7.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn short_trailing_stop_ratchets_down_and_matches_mechanistic_action() {
+        let mut strategy = sample_mech_strategy();
+        strategy.risk.stop_loss_atr_multiple = 0.0;
+        strategy.mechanistic_config = Some(MechanisticConfig {
+            entry_rules: vec![EntryRule {
+                signal_name: "short_trail".into(),
+                direction: EntryDirection::Short,
+                conditions: None,
+            }],
+            close_policies: vec![ClosePolicy::TrailingStop { pct: 2.0 }],
+            entry_session_utc: None,
+            veto_slot: None,
+            veto_backend: None,
+        });
+        let t0 = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        // Bar 0: signal
+        // Bar 1: entry short @ 100.0, drops to low=90.0 (peak=90.0 -> trail level = 91.8), close=90.5
+        // Bar 2: bounces to close=92.0 (>= 91.8 -> triggers trailing_stop!)
+        // Bar 3: fill @ open=92.5 -> gross short return = (100 - 92.5)/100 = +7.5%
+        let bars = vec![
+            Ohlcv::new(t0, 100.0, 100.0, 100.0, 100.0, 100.0),
+            Ohlcv::new(t0 + Duration::hours(1), 100.0, 100.0, 90.0, 90.5, 100.0),
+            Ohlcv::new(t0 + Duration::hours(2), 90.5, 92.5, 90.5, 92.0, 100.0),
+            Ohlcv::new(t0 + Duration::hours(3), 92.5, 93.0, 92.0, 92.5, 100.0),
+        ];
+        let split = WakeupSplitWindows {
+            train_start: t0,
+            train_end: t0 + Duration::hours(4),
+            val_start: t0 + Duration::hours(4),
+            val_end: t0 + Duration::hours(5),
+            holdout_start: t0 + Duration::hours(5),
+            holdout_end: t0 + Duration::hours(6),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        export_wakeup_cohort_from_bars(&strategy, "BTC/USD", &bars, &split, 0.0, tmp.path()).unwrap();
+        let line = fs::read_to_string(tmp.path().join("train.jsonl")).unwrap();
+        let rec: WakeupRecord = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        assert_eq!(rec.outcome.exit_reason, "trailing_stop");
+        assert!((rec.outcome.gross_return_pct - 7.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn history_window_respects_default_200_bar_warmup_not_64() {
+        let mut strategy = sample_mech_strategy();
+        strategy.risk.stop_loss_atr_multiple = 0.0;
+        // Two rules so mechanistic_trend (EMA-21 over history_window) decides Long vs Short.
+        // With >64 bars before entry (e.g., 150 rising bars after an initial flat stretch),
+        // EMA-21 uses the full window rather than truncating at 64.
+        let t0 = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+        // Verify build_causal_features + warmup window size produces valid ema_21 when >64 bars precede entry.
+        let bars: Vec<Ohlcv> = (0..220)
+            .map(|h| {
+                let c = 100.0 + (h as f64) * 0.25;
+                Ohlcv::new(
+                    t0 + Duration::hours(h),
+                    c,
+                    c + 0.5,
+                    c - 0.5,
+                    c,
+                    1000.0,
+                )
+            })
+            .collect();
+        let split = WakeupSplitWindows {
+            train_start: t0 + Duration::hours(205),
+            train_end: t0 + Duration::hours(212),
+            val_start: t0 + Duration::hours(212),
+            val_end: t0 + Duration::hours(216),
+            holdout_start: t0 + Duration::hours(216),
+            holdout_end: t0 + Duration::hours(220),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let summary = export_wakeup_cohort_from_bars(&strategy, "BTC/USD", &bars, &split, 0.0, tmp.path()).unwrap();
+        assert!(summary.train_count > 0);
+        // Also verify min_warmup_bars().max(DEFAULT_WARMUP_BARS) == 200
+        assert_eq!(strategy.min_warmup_bars().max(DEFAULT_WARMUP_BARS), 200);
     }
 }

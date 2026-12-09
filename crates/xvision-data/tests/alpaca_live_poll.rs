@@ -24,6 +24,7 @@ fn bar_at(seconds: i64) -> MarketBar {
         low: 0.9,
         close: 1.05,
         volume: 100.0,
+        ..Default::default()
     }
 }
 

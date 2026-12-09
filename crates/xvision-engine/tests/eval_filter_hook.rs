@@ -122,6 +122,7 @@ fn bar(close: f64) -> Ohlcv {
         low: close - 1.0,
         close,
         volume: 1_000.0,
+        ..Default::default()
     }
 }
 
@@ -285,6 +286,7 @@ rhs = -1e99
                 low: bar.low,
                 close: bar.close,
                 volume: bar.volume,
+                ..Default::default()
             },
             false,
         );

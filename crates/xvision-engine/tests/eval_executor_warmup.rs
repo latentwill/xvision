@@ -151,6 +151,7 @@ fn daily_bars(start: chrono::DateTime<Utc>, count: usize) -> Vec<Ohlcv> {
                 low: px - 250.0,
                 close: px + 50.0,
                 volume: 1_000.0 + i as f64,
+                ..Default::default()
             }
         })
         .collect()

@@ -276,6 +276,7 @@ mod tests {
             low: close * 0.999,
             close,
             volume: 1000.0,
+            ..Default::default()
         }
     }
 

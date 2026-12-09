@@ -134,6 +134,7 @@ mod tests {
                 low: 69_400.0,
                 close: 70_000.0,
                 volume: 1_000_000_000.0,
+                ..Default::default()
             }],
             indicators: IndicatorPanel {
                 macd,

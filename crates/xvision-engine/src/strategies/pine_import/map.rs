@@ -409,8 +409,8 @@ fn map_expr_to_condition(
             };
             if let Some(op) = xvision_op {
                 let lhs = map_expr_to_operand(left, indicator_table, period_defaults)?;
-                // lhs must be an indicator for the filter validator
-                if !matches!(lhs, Operand::Indicator(_)) {
+                // lhs must be an indicator (or scaled indicator) for the filter validator
+                if !matches!(lhs, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
                     return None;
                 }
                 let rhs = map_expr_to_operand(right, indicator_table, period_defaults)?;
@@ -428,7 +428,7 @@ fn map_expr_to_condition(
             let lhs_expr = args.first()?;
             let rhs_expr = args.get(1)?;
             let lhs = map_expr_to_operand(lhs_expr, indicator_table, period_defaults)?;
-            if !matches!(lhs, Operand::Indicator(_)) {
+            if !matches!(lhs, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
                 return None;
             }
             let rhs = map_expr_to_operand(rhs_expr, indicator_table, period_defaults)?;
@@ -446,7 +446,7 @@ fn map_expr_to_condition(
             let lhs_expr = args.first()?;
             let rhs_expr = args.get(1)?;
             let lhs = map_expr_to_operand(lhs_expr, indicator_table, period_defaults)?;
-            if !matches!(lhs, Operand::Indicator(_)) {
+            if !matches!(lhs, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
                 return None;
             }
             let rhs = map_expr_to_operand(rhs_expr, indicator_table, period_defaults)?;
@@ -773,6 +773,7 @@ fn map_stmt(
             entry_rules.push(EntryRule {
                 signal_name,
                 direction,
+                conditions: None,
             });
         }
 
@@ -1082,6 +1083,7 @@ pub fn map_script(script: &PineScript) -> MapOutcome {
                 | ClosePolicy::TrailingStop { .. } => "pct",
                 ClosePolicy::TimeExit { .. } => "bars",
                 ClosePolicy::TargetPnl { .. } => "usd",
+                ClosePolicy::SignalExit { .. } => "signal",
             };
             if p_leaf == *leaf {
                 Some(i)
@@ -1175,6 +1177,7 @@ pub fn map_script(script: &PineScript) -> MapOutcome {
             close_policies,
             entry_session_utc: None,
             veto_slot: None,
+            veto_backend: None,
         };
         (
             DecisionMode::Mechanistic,
@@ -1423,8 +1426,8 @@ fn extract_period_arg_lossy(
 /// Check whether a `Condition` is valid for the filter validator without
 /// actually constructing the full Filter (saves allocations).
 fn validate_condition_ok(cond: &Condition) -> bool {
-    // lhs must be Indicator
-    if !matches!(cond.lhs, Operand::Indicator(_)) {
+    // lhs must be Indicator or ScaledIndicator
+    if !matches!(cond.lhs, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
         return false;
     }
     // rhs must not be Range for non-Between operators

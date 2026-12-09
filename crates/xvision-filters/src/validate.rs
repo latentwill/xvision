@@ -42,19 +42,31 @@ pub fn validate(filter: &Filter) -> Result<(), ValidationError> {
     validate_cooldown(filter)?;
 
     // Rule 10 — non-empty condition tree.
-    validate_condition_tree_non_empty(&filter.conditions)?;
+    validate_condition_tree(&filter.conditions, &filter.timeframe)?;
 
     validate_fire_metadata(filter)?;
 
-            // Per-condition rules: 1, 2, 3, 4, 5, 6, + HTF >= filter timeframe.
+    Ok(())
+}
+
+/// Validate a standalone [`ConditionTree`] against a filter timeframe
+/// (used by both [`validate`] and mechanistic `EntryRule` / `SignalExit`
+/// condition trees).
+pub fn validate_condition_tree(
+    tree: &ConditionTree,
+    filter_timeframe: &crate::types::Timeframe,
+) -> Result<(), ValidationError> {
+    validate_condition_tree_non_empty(tree)?;
+
+    // Per-condition rules: 1, 2, 3, 4, 5, 6, + HTF >= filter timeframe.
     // Iterate per item (Leaf or Group) so nested groups get correct JSON
     // pointer paths and empty inner groups are caught.
-    let variant = filter.conditions.variant_name();
-    for (outer_idx, item) in filter.conditions.items().iter().enumerate() {
+    let variant = tree.variant_name();
+    for (outer_idx, item) in tree.items().iter().enumerate() {
         match item {
             ConditionItem::Leaf(cond) => {
                 let path = format!("/conditions/{}/{}", variant, outer_idx);
-                validate_condition(cond, &path, &filter.timeframe)?;
+                validate_condition(cond, &path, filter_timeframe)?;
             }
             ConditionItem::Group(group) => {
                 let group_path = format!("/conditions/{}/{}/{}", variant, outer_idx, group.variant_name());
@@ -70,7 +82,7 @@ pub fn validate(filter: &Filter) -> Result<(), ValidationError> {
                 }
                 for (inner_idx, cond) in group.conditions().iter().enumerate() {
                     let path = format!("{}/{}", group_path, inner_idx);
-                    validate_condition(cond, &path, &filter.timeframe)?;
+                    validate_condition(cond, &path, filter_timeframe)?;
                 }
             }
         }
@@ -188,8 +200,26 @@ fn validate_operand_indicators(
     path: &str,
     filter_timeframe: &crate::types::Timeframe,
 ) -> Result<(), ValidationError> {
-    if let Operand::Indicator(ind) = operand {
-        validate_indicator_ref(ind, path, Some(filter_timeframe))?;
+    match operand {
+        Operand::Indicator(ind) => validate_indicator_ref(ind, path, Some(filter_timeframe))?,
+        Operand::ScaledIndicator(scaled) => {
+            if !scaled.scale.is_finite() || !scaled.offset.is_finite() {
+                return Err(ValidationError::NumericBounds {
+                    path: path.to_string(),
+                    detail: format!(
+                        "scaled indicator '{}' scale ({}) and offset ({}) must be finite",
+                        scaled.to_dsl(),
+                        scaled.scale,
+                        scaled.offset
+                    ),
+                });
+            }
+            if let Some(base) = &scaled.base {
+                validate_indicator_ref(base, path, Some(filter_timeframe))?;
+            }
+            validate_indicator_ref(&scaled.indicator, path, Some(filter_timeframe))?;
+        }
+        Operand::Numeric(_) | Operand::Range(_, _) => {}
     }
     Ok(())
 }
@@ -262,6 +292,17 @@ fn validate_indicator_ref(
                 ),
             });
         }
+        if off < -(crate::types::MAX_BAR_OFFSET as i32) {
+            return Err(ValidationError::UnknownIndicator {
+                path: path.to_string(),
+                detail: format!(
+                    "indicator '{}' bar_offset {} exceeds max historical lookback ({})",
+                    ind.to_dsl(),
+                    off,
+                    crate::types::MAX_BAR_OFFSET
+                ),
+            });
+        }
     }
 
     // Rule 1: indicator name + period in catalog.
@@ -329,7 +370,7 @@ fn validate_operand_types(cond: &Condition, base: &str) -> Result<(), Validation
         | Operator::WithinPct(_) => {
             require_indicator(&cond.lhs, &lhs_path, cond.op)?;
             match &cond.rhs {
-                Operand::Indicator(_) | Operand::Numeric(_) => {}
+                Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Numeric(_) => {}
                 Operand::Range(_, _) => {
                     return Err(ValidationError::OperandType {
                         path: rhs_path,
@@ -349,7 +390,7 @@ fn validate_operand_types(cond: &Condition, base: &str) -> Result<(), Validation
         | Operator::CrossedBelow(_) => {
             require_indicator(&cond.lhs, &lhs_path, cond.op)?;
             match &cond.rhs {
-                Operand::Indicator(_) | Operand::Numeric(_) => {}
+                Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Numeric(_) => {}
                 Operand::Range(_, _) => {
                     return Err(ValidationError::OperandType {
                         path: rhs_path,
@@ -394,7 +435,7 @@ fn validate_operand_types(cond: &Condition, base: &str) -> Result<(), Validation
 }
 
 fn require_indicator(operand: &Operand, path: &str, op: Operator) -> Result<(), ValidationError> {
-    if matches!(operand, Operand::Indicator(_)) {
+    if matches!(operand, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
         Ok(())
     } else {
         Err(ValidationError::OperandType {
@@ -446,7 +487,7 @@ fn validate_numeric_bounds(cond: &Condition, base: &str) -> Result<(), Validatio
                 check_numeric_for_indicator(ind, *lo, &format!("{}/rhs", base))?;
                 check_numeric_for_indicator(ind, *hi, &format!("{}/rhs", base))?;
             }
-            Operand::Indicator(_) => {}
+            Operand::Indicator(_) | Operand::ScaledIndicator(_) => {}
         }
     }
     Ok(())

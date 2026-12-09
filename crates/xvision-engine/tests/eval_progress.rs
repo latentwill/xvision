@@ -163,6 +163,7 @@ fn scenario_bars(scenario: &Scenario) -> Vec<Ohlcv> {
             low: close - 30.0,
             close,
             volume: 250.0 + i,
+            ..Default::default()
         });
         ts += Duration::hours(1);
         i += 1.0;

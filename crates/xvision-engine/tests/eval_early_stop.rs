@@ -178,6 +178,7 @@ fn synthetic_bars(n: usize) -> Vec<Ohlcv> {
                 low: px - 25.0,
                 close: px + 5.0,
                 volume: 1_000.0,
+                ..Default::default()
             }
         })
         .collect()

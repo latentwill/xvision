@@ -103,6 +103,7 @@ mod tests {
             low: close,
             close,
             volume: 1.0,
+            ..Default::default()
         }
     }
 

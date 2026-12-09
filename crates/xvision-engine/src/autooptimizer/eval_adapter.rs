@@ -804,6 +804,11 @@ fn market_bars_to_ohlcv(bars: Vec<xvision_data::alpaca::MarketBar>) -> Vec<Ohlcv
             low: b.low,
             close: b.close,
             volume: b.volume,
+            funding_rate_8h: b.funding_rate_8h,
+            open_interest: b.open_interest,
+            mark_price: b.mark_price,
+            mark_index_basis: b.mark_index_basis,
+            long_short_ratio: b.long_short_ratio,
         })
         .collect()
 }

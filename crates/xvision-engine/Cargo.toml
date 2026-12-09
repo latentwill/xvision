@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 xvision-core          = { path = "../xvision-core" }
+xvision-indicators    = { path = "../xvision-indicators" }
 xvision-ipc           = { path = "../xvision-ipc" }
 xvision-data          = { path = "../xvision-data" }
 xvision-eval          = { path = "../xvision-eval" }
@@ -51,6 +52,7 @@ flate2      = "1.0"
 blake3      = "1.5"
 ts-rs       = { version = "9", optional = true }
 statrs      = "0.18"
+ort         = "2.0.0-rc.10"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex         = "0.4"
 sha2        = "0.10"

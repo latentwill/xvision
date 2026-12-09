@@ -73,6 +73,41 @@ pub fn check_pool_consistency(
     None
 }
 
+/// MAP-Elites multi-regime pool acceptance check:
+/// 1. Requires a non-empty pool with finite `composite_fitness`.
+/// 2. Rejects 0-trade degenerate strategies (`total_trades == 0`).
+/// 3. Passes if the candidate fills or beats its archive cell (`improves_archive_cell`),
+///    OR beats the parent's `composite_fitness` by more than `noise_floor_min_delta`.
+pub fn check_map_elites_pool_gate(
+    comparison: &PoolComparison,
+    improves_archive_cell: bool,
+    noise_floor_min_delta: f64,
+) -> Option<String> {
+    if comparison.child.outcomes.is_empty() {
+        return Some("map_elites: pool has no outcomes".to_string());
+    }
+    if !comparison.child.composite_fitness.is_finite() {
+        return Some("map_elites: non-finite composite fitness".to_string());
+    }
+    let total_trades: usize = comparison.child.outcomes.iter().map(|o| o.n_trades).sum();
+    if total_trades == 0 {
+        return Some("map_elites: candidate executed zero trades across pool".to_string());
+    }
+    if improves_archive_cell {
+        return None;
+    }
+    let fitness_delta = comparison.child.composite_fitness - comparison.parent.composite_fitness;
+    if fitness_delta > noise_floor_min_delta + CMP_EPS {
+        return None;
+    }
+    Some(format!(
+        "map_elites: composite fitness {:.4} neither improves archive cell nor beats parent {:.4} + {:.4}",
+        comparison.child.composite_fitness,
+        comparison.parent.composite_fitness,
+        noise_floor_min_delta,
+    ))
+}
+
 /// Deletion wins when the objective is not worse within the configured
 /// tolerance. Safety guards are evaluated separately by the cycle gate.
 pub fn check_simplicity_equal_or_simpler(
@@ -98,6 +133,7 @@ pub enum Objective {
     TotalReturn,
     NetReturn,
     Consistency,
+    MapElites,
     MaxDrawdown,
     WinRate,
 }
@@ -107,13 +143,13 @@ impl Objective {
     /// number is always better (drawdown is negated so "reduce drawdown" reads as
     /// an increase, unifying the gate's delta comparison).
     ///
-    /// `Consistency` is only a single-summary ranking fallback. True consistency
-    /// scoring requires a `PoolComparison`.
+    /// `Consistency` and `MapElites` are only single-summary ranking fallbacks.
+    /// True multi-regime scoring requires a `PoolComparison`.
     pub fn oriented_value(&self, m: &MetricsSummary) -> f64 {
         match self {
             Self::Sharpe => m.sharpe,
             Self::TotalReturn => m.total_return_pct,
-            Self::NetReturn | Self::Consistency => {
+            Self::NetReturn | Self::Consistency | Self::MapElites => {
                 m.net_return_pct.unwrap_or(m.total_return_pct)
             }
             Self::WinRate => m.win_rate,
@@ -129,6 +165,7 @@ impl Objective {
             Self::TotalReturn => "total_return",
             Self::NetReturn => "net_return",
             Self::Consistency => "consistency",
+            Self::MapElites => "map_elites",
             Self::MaxDrawdown => "max_drawdown",
             Self::WinRate => "win_rate",
         }
@@ -142,6 +179,7 @@ impl Objective {
             "total_return" | "return" | "total-return" => Some(Self::TotalReturn),
             "net_return" | "net" | "net-return" => Some(Self::NetReturn),
             "consistency" => Some(Self::Consistency),
+            "map_elites" | "map-elites" | "multi_regime" | "multi-regime" => Some(Self::MapElites),
             "max_drawdown" | "drawdown" | "max-drawdown" => Some(Self::MaxDrawdown),
             "win_rate" | "winrate" | "win-rate" => Some(Self::WinRate),
             _ => None,
@@ -155,6 +193,7 @@ impl Objective {
             "total_return",
             "net_return",
             "consistency",
+            "map_elites",
             "max_drawdown",
             "win_rate",
         ]
@@ -642,5 +681,56 @@ mod tests {
             0.0,
             0.0
         ));
+    }
+
+    #[test]
+    fn map_elites_objective_and_pool_gate() {
+        use crate::autooptimizer::pool_eval::{PoolEvaluation, WindowOutcome};
+        assert_eq!(Objective::parse("map_elites"), Some(Objective::MapElites));
+        assert_eq!(Objective::parse("multi-regime"), Some(Objective::MapElites));
+        assert_eq!(Objective::MapElites.label(), "map_elites");
+
+        let make_eval = |fitness: f64, n_trades: usize| PoolEvaluation {
+            outcomes: vec![WindowOutcome {
+                scenario_id: "w1".into(),
+                net_return_pct: 1.0,
+                sharpe: 1.0,
+                max_drawdown_pct: 2.0,
+                n_trades,
+                regime_label: None,
+            }],
+            profitable_fraction: 1.0,
+            mean_net_return_pct: 1.0,
+            trimmed_mean_net_return_pct: 1.0,
+            sortino: 1.0,
+            calmar: 0.5,
+            worst_max_drawdown_pct: 2.0,
+            mean_trades_per_window: n_trades as f64,
+            composite_fitness: fitness,
+            noise_floor: 0.0,
+            wins_vs_parent: 1,
+        };
+
+        // Zero-trade candidate is always rejected even if improves_archive_cell=true.
+        let zero_trade = PoolComparison {
+            child: make_eval(5.0, 0),
+            parent: make_eval(2.0, 5),
+        };
+        assert!(check_map_elites_pool_gate(&zero_trade, true, 0.0).is_some());
+
+        // Lower composite fitness than parent still passes when filling/improving a niche cell.
+        let niche_fill = PoolComparison {
+            child: make_eval(3.0, 5),
+            parent: make_eval(4.0, 5),
+        };
+        assert_eq!(check_map_elites_pool_gate(&niche_fill, true, 0.0), None);
+        assert!(check_map_elites_pool_gate(&niche_fill, false, 0.0).is_some());
+
+        // Higher composite fitness passes even without cell improvement.
+        let better = PoolComparison {
+            child: make_eval(4.5, 5),
+            parent: make_eval(4.0, 5),
+        };
+        assert_eq!(check_map_elites_pool_gate(&better, false, 0.1), None);
     }
 }

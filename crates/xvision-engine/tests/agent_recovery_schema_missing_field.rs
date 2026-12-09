@@ -259,6 +259,7 @@ fn short_bars(scenario: &Scenario) -> Vec<Ohlcv> {
             low: close - 75.0,
             close,
             volume: 100.0 + i,
+            ..Default::default()
         });
         ts += chrono::Duration::hours(1);
         i += 1.0;

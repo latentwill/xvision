@@ -92,7 +92,10 @@ impl CatalogService {
     /// rotating an API key takes effect on the next refresh without
     /// a service restart.
     pub async fn refresh(&self, provider: &ProviderEntry) -> Result<Arc<Catalog>> {
-        let api_key = fetcher::resolve_api_key(provider)?;
+        let mut api_key = fetcher::resolve_api_key(provider)?;
+        if api_key.is_empty() && super::vertex_auth::is_vertex_ai_endpoint(&provider.base_url) {
+            api_key = super::vertex_auth::resolve_vertex_access_token(None, false).await?;
+        }
         let f = fetcher::fetcher_for(provider, api_key)?;
         let catalog = f.fetch(&self.http).await?;
         let arc = Arc::new(catalog);

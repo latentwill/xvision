@@ -660,6 +660,7 @@ fn apca_bar_to_market_bar(bar: apca::data::v2::stream::Bar) -> Result<MarketBar,
             .volume
             .to_f64()
             .ok_or_else(|| format!("invalid volume for {}", bar.symbol))?,
+        ..Default::default()
     })
 }
 

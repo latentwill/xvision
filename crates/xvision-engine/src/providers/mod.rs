@@ -12,9 +12,14 @@
 pub mod cache;
 pub mod fetcher;
 pub mod service;
+pub mod vertex_auth;
 
 pub use cache::{
     catalog_cache_dir, is_stale, load as load_cached_catalog, save as save_cached_catalog, DEFAULT_TTL,
 };
 pub use fetcher::{build_http_client, fetcher_for, resolve_api_key, CatalogFetcher};
 pub use service::CatalogService;
+pub use vertex_auth::{
+    build_ipv4_http_client, check_vertex_adc_status, detect_gcloud_defaults, is_vertex_ai_endpoint,
+    resolve_vertex_access_token, VertexAuthStatus,
+};

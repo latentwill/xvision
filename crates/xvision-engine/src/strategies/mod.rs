@@ -68,7 +68,7 @@ pub use crate::strategies::exec_mode::{CapitalMode, ExecutionMode};
 use crate::strategies::manifest::PublicManifest;
 pub use crate::strategies::mechanistic::{
     select_entry_rule, trend_from_filter_context, ClosePolicy, DecisionMode, EntryDirection, EntryRule,
-    ExitReason, MechanisticConfig,
+    ExitReason, MechanisticConfig, SizingCurve, VetoBackend, VetoSlotConfig,
 };
 use crate::strategies::risk::RiskConfig;
 use crate::strategies::slot::LLMSlot;

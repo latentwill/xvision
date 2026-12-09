@@ -26,7 +26,7 @@ use xvision_engine::autooptimizer::{
     dspy_flywheel::DspyContext,
     eval_adapter::{BudgetCappedPaperTester, CachedBacktestPaperTester, PaperTestRunner},
     events_store,
-    gate::GateVerdict,
+    gate::{GateVerdict, Objective},
     judge::Judge,
     lineage::{LineageNode, LineageStatus, LineageStore},
     load_acceptance_by_strategy_id,
@@ -38,8 +38,8 @@ use xvision_engine::autooptimizer::{
     preflight_cycle,
     progress::CycleProgressEvent,
     scenario_synthesis::{
-        generate_scenario_rotation_pool, synthesize_baseline_untouched_scenario,
-        synthesize_optimizer_day_scenario,
+        generate_multi_regime_pool, generate_scenario_rotation_pool,
+        synthesize_baseline_untouched_scenario, synthesize_optimizer_day_scenario,
     },
     session::{create_session_with_id, run_session, CycleRunOutcome},
     AcceptStrategyOptions, AcceptedStrategy,
@@ -620,15 +620,17 @@ async fn start_cycle_inner(
             None
         };
 
-        let score_field = match cfg.objective {
-            xvision_engine::autooptimizer::gate::Objective::NetReturn
-            | xvision_engine::autooptimizer::gate::Objective::Consistency
-            | xvision_engine::autooptimizer::gate::Objective::TotalReturn => {
-                xvision_engine::autooptimizer::parent_policy::ScoreField::NetReturn
-            }
-            _ => xvision_engine::autooptimizer::parent_policy::ScoreField::Sharpe,
+        let parent_policy = if cfg.objective == Objective::MapElites || cfg.map_elites.enabled {
+            ParentPolicy::MapElites
+        } else {
+            let score_field = match cfg.objective {
+                Objective::NetReturn | Objective::Consistency | Objective::TotalReturn => {
+                    xvision_engine::autooptimizer::parent_policy::ScoreField::NetReturn
+                }
+                _ => xvision_engine::autooptimizer::parent_policy::ScoreField::Sharpe,
+            };
+            ParentPolicy::TopK { k: 2, score_field }
         };
-        let parent_policy = ParentPolicy::TopK { k: 2, score_field };
         let rotation_pool: Vec<(Scenario, Scenario)> = generate_scenario_rotation_pool(
             &cfg.scenario_rotation,
             strategy_cadence_minutes_from_config(&cycle_config),
@@ -1105,7 +1107,8 @@ pub(super) fn build_scenario_pool(
     cfg: &AutoOptimizerConfig,
     cadence_minutes: u32,
 ) -> Result<Vec<(Scenario, Scenario)>, DashboardError> {
-    cfg.scenario_pool
+    let pool: Vec<(Scenario, Scenario)> = cfg
+        .scenario_pool
         .iter()
         .map(|pair| {
             let day = synthesize_optimizer_day_scenario(&pair.day, cadence_minutes, "xvn-dashboard");
@@ -1117,7 +1120,25 @@ pub(super) fn build_scenario_pool(
             })?;
             Ok((day, baseline))
         })
-        .collect()
+        .collect::<Result<Vec<_>, DashboardError>>()?;
+    if pool.is_empty()
+        && cfg.regime_set.is_empty()
+        && (cfg.objective == Objective::MapElites || cfg.map_elites.enabled)
+    {
+        return generate_multi_regime_pool(
+            cfg.map_elites.pool_windows,
+            cfg.map_elites.window_span_days,
+            cadence_minutes,
+            cfg.day_window.start,
+            cfg.baseline_untouched_window.end,
+            "xvn-dashboard",
+        )
+        .map_err(|e| DashboardError::Validation {
+            field: "map_elites".into(),
+            msg: format!("synthesize multi-regime pool: {e}"),
+        });
+    }
+    Ok(pool)
 }
 
 pub(super) async fn load_strategy_parent(

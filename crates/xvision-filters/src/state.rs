@@ -196,8 +196,15 @@ fn collect_from_condition(c: &Condition, out: &mut Vec<IndicatorRef>) {
 }
 
 fn collect_from_operand(o: &Operand, out: &mut Vec<IndicatorRef>) {
-    if let Operand::Indicator(r) = o {
-        out.push(r.clone());
+    match o {
+        Operand::Indicator(r) => out.push(r.clone()),
+        Operand::ScaledIndicator(s) => {
+            if let Some(base) = &s.base {
+                out.push(base.clone());
+            }
+            out.push(s.indicator.clone());
+        }
+        Operand::Numeric(_) | Operand::Range(_, _) => {}
     }
 }
 

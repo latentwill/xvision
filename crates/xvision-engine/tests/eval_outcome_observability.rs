@@ -115,6 +115,7 @@ fn tp_exit_setup() -> (Vec<Ohlcv>, Arc<dyn LlmDispatch>) {
             low: l,
             close: c,
             volume: 1_000.0,
+            ..Default::default()
         });
     }
     (bars, long_open_with_tp_then_holds(6.0, 6))
@@ -484,6 +485,7 @@ async fn backtest_fill_emits_broker_call_span_with_backtest_venue() {
             low: 99.0,
             close: 100.0,
             volume: 1_000.0,
+            ..Default::default()
         })
         .collect();
     let dispatch = sequenced_dispatch(&["long_open", "hold", "hold", "hold", "hold", "hold"]);

@@ -472,6 +472,7 @@ mod tests {
             low: close * 0.99,
             close,
             volume: 1_000.0,
+            ..Default::default()
         }
     }
 
@@ -483,6 +484,7 @@ mod tests {
             low: close.min(open) * 0.995,
             close,
             volume: 1_000.0,
+            ..Default::default()
         }
     }
 

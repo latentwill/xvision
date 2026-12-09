@@ -240,6 +240,26 @@ pub async fn ensure_lineage_schema(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await
     .context("create autooptimizer_regime_results")?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS autooptimizer_map_elites (
+            root_bundle_hash TEXT NOT NULL,
+            trade_frequency TEXT NOT NULL,
+            regime_profile TEXT NOT NULL,
+            bundle_hash TEXT NOT NULL,
+            fitness REAL NOT NULL,
+            trimmed_mean_net_return_pct REAL NOT NULL,
+            sortino REAL NOT NULL,
+            calmar REAL NOT NULL,
+            profitable_fraction REAL NOT NULL,
+            mean_trades_per_window REAL NOT NULL,
+            window_count INTEGER NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (root_bundle_hash, trade_frequency, regime_profile)
+        )",
+    )
+    .execute(pool)
+    .await
+    .context("create autooptimizer_map_elites")?;
     for (sql, label) in [
         (
             "CREATE INDEX IF NOT EXISTS idx_lineage_parent ON lineage_nodes(parent_hash)",

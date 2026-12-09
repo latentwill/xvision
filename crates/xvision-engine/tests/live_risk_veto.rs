@@ -53,6 +53,7 @@ fn market_bar_at(seconds: i64, close: f64) -> MarketBar {
         low: close - 2.0,
         close,
         volume: 1_000.0,
+        ..Default::default()
     }
 }
 

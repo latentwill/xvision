@@ -40,6 +40,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::errors::ParseError;
 
+/// Maximum historical bar lookback (`bar_offset` magnitude) allowed in DSL v2.
+pub const MAX_BAR_OFFSET: u32 = 500;
+
 /// v1 default agent context template id. Exposed as a `pub const` so
 /// tests can reference it without typo risk.
 pub const DEFAULT_AGENT_CONTEXT_TEMPLATE: &str = "compact_trade_context_v1";
@@ -583,6 +586,21 @@ impl IndicatorRef {
         self
     }
 
+    /// Attach a historical bar lookback offset (`0` clears `bar_offset`,
+    /// `n > 0` stores `Some(-(n as i32))` meaning `n` bars ago).
+    pub fn with_bar_offset(mut self, lookback: u32) -> Self {
+        self.bar_offset = (lookback > 0).then_some(-(lookback as i32));
+        self
+    }
+
+    /// Historical bar lookback distance (`0` when current bar).
+    pub fn lookback(&self) -> usize {
+        self.bar_offset
+            .filter(|&off| off < 0)
+            .map(|off| (-off) as usize)
+            .unwrap_or(0)
+    }
+
     fn htf_token_prefix(tf: &str) -> Option<&'static str> {
         match tf.trim().to_ascii_lowercase().as_str() {
             "4h" | "h4" | "240m" => Some("h4_"),
@@ -593,23 +611,57 @@ impl IndicatorRef {
         }
     }
 
-    /// Parse the DSL token form (`"ema_20"`, `"rsi_14"`, `"h4_ema_50"`, `"close"`)
-    /// into an `IndicatorRef`. Future-bar syntax (`+N`) and nested HTF prefixes
-    /// are rejected here.
+    /// Parse the DSL token form (`"ema_20"`, `"rsi_14[1]"`, `"h4_ema_50[2]"`,
+    /// `"close[1]"`) into an `IndicatorRef`. Future-bar syntax (`+N`), negative
+    /// brackets (`[-1]`), and nested HTF prefixes are rejected here.
     pub fn parse_dsl(token: &str) -> Result<Self, ParseError> {
-        let (timeframe, base_token) = if let Some(rest) = token.strip_prefix("h4_") {
+        let token = token.trim();
+        let (core_token, bar_offset) = if let Some(without_close) = token.strip_suffix(']') {
+            let Some((prefix, offset_str)) = without_close.rsplit_once('[') else {
+                return Err(ParseError::IndicatorDsl {
+                    path: format!("indicator '{}'", token),
+                    token: token.to_string(),
+                });
+            };
+            if prefix.contains('[')
+                || prefix.contains(']')
+                || offset_str.is_empty()
+                || !offset_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(ParseError::IndicatorDsl {
+                    path: format!("indicator '{}'", token),
+                    token: token.to_string(),
+                });
+            }
+            let lookback: u32 = offset_str.parse().map_err(|_| ParseError::IndicatorDsl {
+                path: format!("indicator '{}'", token),
+                token: token.to_string(),
+            })?;
+            let off = (lookback > 0).then_some(-(lookback as i32));
+            (prefix, off)
+        } else if token.contains('[') || token.contains(']') {
+            return Err(ParseError::IndicatorDsl {
+                path: format!("indicator '{}'", token),
+                token: token.to_string(),
+            });
+        } else {
+            (token, None)
+        };
+
+        let (timeframe, base_token) = if let Some(rest) = core_token.strip_prefix("h4_") {
             (Some(Timeframe::from("4h")), rest)
-        } else if let Some(rest) = token.strip_prefix("h8_") {
+        } else if let Some(rest) = core_token.strip_prefix("h8_") {
             (Some(Timeframe::from("8h")), rest)
-        } else if let Some(rest) = token.strip_prefix("d1_") {
+        } else if let Some(rest) = core_token.strip_prefix("d1_") {
             (Some(Timeframe::from("1d")), rest)
-        } else if let Some(rest) = token.strip_prefix("w1_") {
+        } else if let Some(rest) = core_token.strip_prefix("w1_") {
             (Some(Timeframe::from("1w")), rest)
         } else {
-            (None, token)
+            (None, core_token)
         };
         let mut parsed = Self::parse_base_dsl(base_token, token)?;
         parsed.timeframe = timeframe;
+        parsed.bar_offset = bar_offset;
         Ok(parsed)
     }
 
@@ -797,8 +849,8 @@ impl IndicatorRef {
         })
     }
 
-    /// Render to the DSL token form. Mirror of `parse_dsl`. Does not
-    /// emit `bar_offset` because no DSL syntax exists for it in v1.
+    /// Render to the DSL token form. Mirror of `parse_dsl`. Emits `[N]` when
+    /// `bar_offset` is a negative historical lookback (`Some(-N)`).
     pub fn to_dsl(&self) -> String {
         let base = match (self.name, self.period) {
             (IndicatorName::Close, _) => "close".to_string(),
@@ -821,9 +873,13 @@ impl IndicatorRef {
             (name, Some(p)) => format!("{}_{}", name.dsl_prefix(), p),
             (name, None) => name.dsl_prefix().to_string(),
         };
-        match self.timeframe.as_ref().and_then(|tf| Self::htf_token_prefix(tf.as_str())) {
+        let with_tf = match self.timeframe.as_ref().and_then(|tf| Self::htf_token_prefix(tf.as_str())) {
             Some(prefix) => format!("{prefix}{base}"),
             None => base,
+        };
+        match self.bar_offset {
+            Some(off) if off < 0 => format!("{with_tf}[{}]", -off),
+            _ => with_tf,
         }
     }
 }
@@ -999,24 +1055,273 @@ fn fmt_decimal_token(value: f64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Operand
+// ScaledIndicator + Operand
 // ---------------------------------------------------------------------------
 
-/// One side of a `Condition`. Discriminates by JSON/TOML type — see
-/// module docs. `Serialize` is derived as `#[serde(untagged)]`;
-/// `Deserialize` is hand-rolled via `OperandVisitor` so failures surface
-/// per-shape (string vs number vs sequence) instead of the opaque
-/// untagged-derive message.
+fn default_scale() -> f64 {
+    1.0
+}
+
+/// Linear combination of one or two indicators:
+/// `base.unwrap_or(0.0) + scale * indicator + offset`.
+///
+/// Expresses structures like `1.5 * volume_sma_20`, `ema_20 + 2 * atr_14`,
+/// `ema_20 - 1.5 * atr_14`, or `close[1] + 2 * atr_14[1]` without requiring a
+/// full expression VM.
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[cfg_attr(
     feature = "ts-export",
     ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
 )]
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScaledIndicator {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<IndicatorRef>,
+    pub indicator: IndicatorRef,
+    #[serde(default = "default_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub offset: f64,
+}
+
+impl ScaledIndicator {
+    pub fn scaled(indicator: IndicatorRef, scale: f64) -> Self {
+        Self {
+            base: None,
+            indicator,
+            scale,
+            offset: 0.0,
+        }
+    }
+
+    pub fn offset_by_indicator(base: IndicatorRef, scale: f64, indicator: IndicatorRef) -> Self {
+        Self {
+            base: Some(base),
+            indicator,
+            scale,
+            offset: 0.0,
+        }
+    }
+
+    /// Render to canonical DSL string form (round-trips via [`Self::parse_dsl`]).
+    pub fn to_dsl(&self) -> String {
+        let mut s = match &self.base {
+            None => format!("{} * {}", fmt_decimal_token(self.scale), self.indicator.to_dsl()),
+            Some(base) => {
+                let op = if self.scale < 0.0 { "-" } else { "+" };
+                let abs_scale = self.scale.abs();
+                let rhs = if (abs_scale - 1.0).abs() <= f64::EPSILON {
+                    self.indicator.to_dsl()
+                } else {
+                    format!("{} * {}", fmt_decimal_token(abs_scale), self.indicator.to_dsl())
+                };
+                format!("{} {op} {rhs}", base.to_dsl())
+            }
+        };
+        if self.offset > 0.0 {
+            s.push_str(&format!(" + {}", fmt_decimal_token(self.offset)));
+        } else if self.offset < 0.0 {
+            s.push_str(&format!(" - {}", fmt_decimal_token(self.offset.abs())));
+        }
+        s
+    }
+
+    /// Parse a linear-scaled indicator expression from DSL string form.
+    ///
+    /// Rejects bare `<indicator>+<number>` (e.g. `"ema_20+1"`) so future-bar
+    /// syntax errors remain parse errors.
+    pub fn parse_dsl(expr: &str) -> Result<Self, ParseError> {
+        let trimmed = expr.trim();
+        let make_err = || ParseError::IndicatorDsl {
+            path: format!("indicator '{}'", expr),
+            token: expr.to_string(),
+        };
+        if trimmed.is_empty() {
+            return Err(make_err());
+        }
+
+        let raw_terms = split_linear_terms(trimmed).ok_or_else(make_err)?;
+        if raw_terms.is_empty() {
+            return Err(make_err());
+        }
+
+        enum Term {
+            Scaled(IndicatorRef, f64),
+            Ind(f64, IndicatorRef),
+            Num(f64),
+        }
+
+        let mut terms = Vec::with_capacity(raw_terms.len());
+        for (sign, term) in raw_terms {
+            if term.contains('*') {
+                let mut parts = term.split('*');
+                let lhs = parts.next().map(str::trim).ok_or_else(make_err)?;
+                let rhs = parts.next().map(str::trim).ok_or_else(make_err)?;
+                if parts.next().is_some() || lhs.is_empty() || rhs.is_empty() {
+                    return Err(make_err());
+                }
+                let (ind, mult) = if let Ok(n) = lhs.parse::<f64>() {
+                    if !n.is_finite() {
+                        return Err(make_err());
+                    }
+                    (IndicatorRef::parse_dsl(rhs).map_err(|_| make_err())?, n)
+                } else if let Ok(n) = rhs.parse::<f64>() {
+                    if !n.is_finite() {
+                        return Err(make_err());
+                    }
+                    (IndicatorRef::parse_dsl(lhs).map_err(|_| make_err())?, n)
+                } else {
+                    return Err(make_err());
+                };
+                terms.push(Term::Scaled(ind, sign * mult));
+            } else if let Ok(n) = term.parse::<f64>() {
+                if !n.is_finite() {
+                    return Err(make_err());
+                }
+                terms.push(Term::Num(sign * n));
+            } else {
+                let ind = IndicatorRef::parse_dsl(term).map_err(|_| make_err())?;
+                terms.push(Term::Ind(sign, ind));
+            }
+        }
+
+        let mut ind_terms: Vec<(Option<f64>, IndicatorRef, bool)> = Vec::new();
+        let mut offset = 0.0_f64;
+        for term in terms {
+            match term {
+                Term::Scaled(ind, scale) => ind_terms.push((Some(scale), ind, true)),
+                Term::Ind(sign, ind) => ind_terms.push((Some(sign), ind, false)),
+                Term::Num(n) => offset += n,
+            }
+        }
+
+        match ind_terms.len() {
+            1 => {
+                let (scale, indicator, used_star) = ind_terms.pop().unwrap();
+                let scale = scale.unwrap();
+                // Require explicit `*` for single-indicator scaled expressions so
+                // invalid future-bar tokens like `ema_20+1` remain rejected.
+                if !used_star {
+                    return Err(make_err());
+                }
+                Ok(Self {
+                    base: None,
+                    indicator,
+                    scale,
+                    offset,
+                })
+            }
+            2 => {
+                let second = ind_terms.pop().unwrap();
+                let first = ind_terms.pop().unwrap();
+                match (first, second) {
+                    ((Some(s1), base, false), (Some(s2), indicator, _))
+                        if (s1 - 1.0).abs() <= f64::EPSILON =>
+                    {
+                        Ok(Self {
+                            base: Some(base),
+                            indicator,
+                            scale: s2,
+                            offset,
+                        })
+                    }
+                    _ => Err(make_err()),
+                }
+            }
+            _ => Err(make_err()),
+        }
+    }
+}
+
+impl fmt::Display for ScaledIndicator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_dsl())
+    }
+}
+
+fn split_linear_terms(expr: &str) -> Option<Vec<(f64, &str)>> {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut terms = Vec::new();
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let mut sign = 1.0_f64;
+        if bytes[i] == b'+' {
+            i += 1;
+        } else if bytes[i] == b'-' {
+            sign = -1.0;
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        let mut bracket_depth = 0usize;
+        let mut last_non_ws: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'[' => bracket_depth += 1,
+                b']' => {
+                    if bracket_depth == 0 {
+                        return None;
+                    }
+                    bracket_depth -= 1;
+                }
+                b'+' | b'-' if bracket_depth == 0 => {
+                    let is_exp_sign = matches!(last_non_ws, Some(b'e' | b'E'))
+                        && i >= start + 2
+                        && bytes[i - 2].is_ascii_digit();
+                    let after_mul = matches!(last_non_ws, Some(b'*'));
+                    if !is_exp_sign && !after_mul {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if !b.is_ascii_whitespace() {
+                last_non_ws = Some(b);
+            }
+            i += 1;
+        }
+        if bracket_depth != 0 {
+            return None;
+        }
+        let slice = expr[start..i].trim();
+        if slice.is_empty() {
+            return None;
+        }
+        terms.push((sign, slice));
+    }
+    Some(terms)
+}
+
+/// One side of a `Condition`. Discriminates by JSON/TOML type — see
+/// module docs. `Serialize` emits strings for `Indicator` and
+/// `ScaledIndicator` DSL expressions; `Deserialize` is hand-rolled via
+/// `OperandVisitor` so failures surface per-shape.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "ts-export", ts(untagged))]
 pub enum Operand {
-    /// String DSL form: `"ema_20"`, `"close"`, etc.
+    /// String DSL form: `"ema_20"`, `"close[1]"`, etc.
     Indicator(IndicatorRef),
+    /// Linearly scaled/shifted indicator: `"1.5 * volume_sma_20"`,
+    /// `"ema_20 + 2 * atr_14"`, or struct map form.
+    ScaledIndicator(ScaledIndicator),
     /// Numeric literal: `0.6`, `50.0`, …
     Numeric(f64),
     /// Two-element ascending range: `[50.0, 70.0]`. Only valid with
@@ -1024,11 +1329,23 @@ pub enum Operand {
     Range(f64, f64),
 }
 
+impl Serialize for Operand {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Operand::Indicator(ind) => ind.serialize(s),
+            Operand::ScaledIndicator(scaled) => s.serialize_str(&scaled.to_dsl()),
+            Operand::Numeric(n) => s.serialize_f64(*n),
+            Operand::Range(lo, hi) => (lo, hi).serialize(s),
+        }
+    }
+}
+
 impl Operand {
     /// Discriminator name used in error messages.
     pub fn kind_name(&self) -> &'static str {
         match self {
             Operand::Indicator(_) => "indicator",
+            Operand::ScaledIndicator(_) => "scaled_indicator",
             Operand::Numeric(_) => "numeric",
             Operand::Range(_, _) => "range",
         }
@@ -1048,7 +1365,8 @@ impl<'de> serde::de::Visitor<'de> for OperandVisitor {
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "an indicator DSL string (e.g. \"ema_20\", \"close\"), \
+            "an indicator DSL string (e.g. \"ema_20\", \"close[1]\", \"ema_20 + 2 * atr_14\"), \
+             a scaled-indicator object, \
              a numeric literal, \
              or a two-element numeric range array (e.g. [50.0, 70.0])",
         )
@@ -1069,15 +1387,32 @@ impl<'de> serde::de::Visitor<'de> for OperandVisitor {
     fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
         match IndicatorRef::parse_dsl(v) {
             Ok(ind) => Ok(Operand::Indicator(ind)),
-            Err(ParseError::IndicatorDsl { token, .. }) => {
-                Err(E::custom(format!("invalid indicator DSL token '{}'", token)))
+            Err(err) => {
+                if v.contains('*') || v.contains(' ') || v.contains('+') || v.contains('-') {
+                    if let Ok(scaled) = ScaledIndicator::parse_dsl(v) {
+                        return Ok(Operand::ScaledIndicator(scaled));
+                    }
+                }
+                match err {
+                    ParseError::IndicatorDsl { token, .. } => {
+                        Err(E::custom(format!("invalid indicator DSL token '{}'", token)))
+                    }
+                    other => Err(E::custom(other.to_string())),
+                }
             }
-            Err(other) => Err(E::custom(other.to_string())),
         }
     }
 
     fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
         self.visit_str(&v)
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let scaled = ScaledIndicator::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+        Ok(Operand::ScaledIndicator(scaled))
     }
 
     fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>

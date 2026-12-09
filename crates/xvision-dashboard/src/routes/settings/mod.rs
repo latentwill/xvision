@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod danger;
 pub mod dashboard_auth;
 pub mod data_tools;
+pub mod decision_models;
 pub mod identity;
 pub mod memory;
 pub mod observability;

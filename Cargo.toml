@@ -13,6 +13,7 @@ exclude = ["probes/m0-byreal"]
 # marketplace crates' own tests.
 default-members = [
     "crates/xvision-core",
+    "crates/xvision-indicators",
     "crates/xvision-data",
     "crates/xvision-memory",
     "crates/xvision-execution",

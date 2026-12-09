@@ -207,6 +207,7 @@ mod tests {
             low: l,
             close: c,
             volume: 1_000.0,
+            ..Default::default()
         }
     }
 
@@ -282,6 +283,7 @@ mod tests {
             low: 98.0,
             close: 100.0,
             volume: 1.0,
+            ..Default::default()
         };
         let err = validate_bar_series(&[b], None).unwrap_err();
         assert_eq!(err.bar_ts, ts);

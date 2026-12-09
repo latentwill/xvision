@@ -215,6 +215,7 @@ fn pnl_bars(scenario: &Scenario) -> Vec<Ohlcv> {
             low: close - 75.0,
             close,
             volume: 100.0,
+            ..Default::default()
         });
         ts += chrono::Duration::hours(1);
     }

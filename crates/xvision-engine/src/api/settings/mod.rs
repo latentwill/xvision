@@ -13,6 +13,7 @@ pub mod brokers;
 pub mod daemon;
 pub mod danger;
 pub mod data_tools;
+pub mod decision_models;
 pub mod identity;
 pub mod memory;
 pub mod observability;

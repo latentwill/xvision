@@ -17,8 +17,7 @@ use crate::errors::ValidationError;
 use crate::indicators::Bar;
 use crate::state::{FilterState, CONDITION_HISTORY_CAP};
 use crate::types::{
-    Condition, ConditionGroup, ConditionItem, ConditionTree, Filter, IndicatorRef, Operand, Operator,
-    WakeInPosition,
+    Condition, ConditionItem, ConditionTree, Filter, IndicatorRef, Operand, Operator, WakeInPosition,
 };
 use crate::validate::validate;
 
@@ -554,6 +553,14 @@ fn resolve_numeric(o: &Operand, engine: &crate::indicators::IndicatorEngine) -> 
     match o {
         Operand::Numeric(n) => Some(*n),
         Operand::Indicator(r) => engine.value(r),
+        Operand::ScaledIndicator(s) => {
+            let val = engine.value(&s.indicator)?;
+            let base = match &s.base {
+                Some(b) => engine.value(b)?,
+                None => 0.0,
+            };
+            Some(base + s.scale * val + s.offset)
+        }
         Operand::Range(_, _) => None,
     }
 }
@@ -1468,5 +1475,172 @@ mod tests {
             expected_leaves,
             "FilterState.prev_conditions must match leaf_count()"
         );
+    }
+
+    #[test]
+    fn bar_offset_dsl_parse_and_roundtrip() {
+        let cases = [
+            ("close[1]", IndicatorName::Close, None, None, Some(-1), "close[1]"),
+            ("rsi_14[3]", IndicatorName::Rsi, Some(14), None, Some(-3), "rsi_14[3]"),
+            (
+                "h4_ema_50[2]",
+                IndicatorName::Ema,
+                Some(50),
+                Some("4h"),
+                Some(-2),
+                "h4_ema_50[2]",
+            ),
+            ("close[0]", IndicatorName::Close, None, None, None, "close"),
+        ];
+        for (input, name, period, tf, offset, canonical) in cases {
+            let parsed = IndicatorRef::parse_dsl(input).expect("valid bar_offset token");
+            assert_eq!(parsed.name, name);
+            assert_eq!(parsed.period, period);
+            assert_eq!(parsed.timeframe.as_ref().map(|t| t.as_str()), tf);
+            assert_eq!(parsed.bar_offset, offset);
+            assert_eq!(parsed.to_dsl(), canonical);
+        }
+
+        for invalid in ["close[-1]", "close[+1]", "close[]", "close[1][2]", "close[abc]", "ema_20+1"] {
+            assert!(
+                IndicatorRef::parse_dsl(invalid).is_err(),
+                "expected parse error for '{invalid}'"
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_indicator_dsl_parse_and_roundtrip() {
+        use crate::types::ScaledIndicator;
+
+        let cases = [
+            "1.5 * volume_sma_20",
+            "ema_20 + 2 * atr_14",
+            "ema_20 - 1.5 * atr_14",
+            "ema_20 + atr_14",
+            "ema_20 - atr_14",
+            "close[1] + 2 * atr_14[1] - 5",
+        ];
+        for expr in cases {
+            let parsed = ScaledIndicator::parse_dsl(expr).expect(expr);
+            let roundtrip = ScaledIndicator::parse_dsl(&parsed.to_dsl()).expect("roundtrip");
+            assert_eq!(parsed, roundtrip);
+        }
+
+        // Commutative factor and map deserialization
+        let swapped = Operand::Indicator(IndicatorRef::close());
+        let _ = swapped;
+        let comm: Operand = serde_json::from_str("\"volume_sma_20 * 1.5\"").unwrap();
+        let canonical: Operand = serde_json::from_str("\"1.5 * volume_sma_20\"").unwrap();
+        assert_eq!(comm, canonical);
+
+        let map_form: Operand = serde_json::from_str(
+            r#"{"base":"ema_20","indicator":"atr_14","scale":2.0,"offset":0.0}"#,
+        )
+        .unwrap();
+        let str_form: Operand = serde_json::from_str("\"ema_20 + 2 * atr_14\"").unwrap();
+        assert_eq!(map_form, str_form);
+
+        // Must still reject future-bar `+1` without `*` or second indicator
+        assert!(ScaledIndicator::parse_dsl("ema_20+1").is_err());
+        assert!(serde_json::from_str::<Operand>("\"ema_20+1\"").is_err());
+    }
+
+    #[test]
+    fn bar_offset_evaluates_lagged_values_and_warmup() {
+        let tree = ConditionTree::All(vec![
+            ConditionItem::Leaf(Condition {
+                lhs: Operand::Indicator(IndicatorRef::close()),
+                op: Operator::Gt,
+                rhs: Operand::Indicator(IndicatorRef::close().with_bar_offset(1)),
+            }),
+            ConditionItem::Leaf(Condition {
+                lhs: Operand::Indicator(IndicatorRef::periodic(IndicatorName::Sma, 2)),
+                op: Operator::Gt,
+                rhs: Operand::Indicator(IndicatorRef::periodic(IndicatorName::Sma, 2).with_bar_offset(1)),
+            }),
+        ]);
+        let f = mk_filter(tree, 0, None);
+        let rt = RuntimeFilter::new(&f).unwrap();
+        let mut state = rt.fresh_state();
+        let ctx = EvalContext {
+            ts: ts(0),
+            in_position: false,
+        };
+
+        // SMA_2 with lookback=1 requires 2 + 1 = 3 bars to have both sma_2[0] and sma_2[1].
+        assert!(matches!(
+            rt.evaluate(&mut state, &bar(10.0), ctx).decision,
+            ActivationDecision::Warming { bars_left: 2 }
+        ));
+        assert!(matches!(
+            rt.evaluate(&mut state, &bar(12.0), ctx).decision,
+            ActivationDecision::Warming { bars_left: 1 }
+        ));
+        // Bar 3: close=14 > close[1]=12 AND sma_2=13 > sma_2[1]=11 => Active Trip.
+        let o3 = rt.evaluate(&mut state, &bar(14.0), ctx);
+        assert!(o3.decision.is_trip(), "expected Trip on bar 3, got {:?}", o3.decision);
+        // Bar 4: close=13 < close[1]=14 => Inactive.
+        let o4 = rt.evaluate(&mut state, &bar(13.0), ctx);
+        assert_eq!(o4.decision, ActivationDecision::Inactive);
+    }
+
+    #[test]
+    fn scaled_indicator_evaluates_volume_spike_and_atr_band() {
+        let cond_vol = serde_json::from_str::<Condition>(
+            r#"{"lhs":"volume","op":">","rhs":"1.5 * volume_sma_20"}"#,
+        )
+        .unwrap();
+        // Use sma_2 + 2 * atr_2 style with sma_2 + 0.5 * close[1]
+        let cond_band = serde_json::from_str::<Condition>(
+            r#"{"lhs":"close","op":">","rhs":"sma_2 + 0.5 * close[1]"}"#,
+        )
+        .unwrap();
+        let f = mk_filter(
+            ConditionTree::All(vec![
+                ConditionItem::Leaf(cond_vol),
+                ConditionItem::Leaf(cond_band),
+            ]),
+            0,
+            None,
+        );
+        let rt = RuntimeFilter::new(&f).unwrap();
+        let mut state = rt.fresh_state();
+        let ctx = EvalContext {
+            ts: ts(0),
+            in_position: false,
+        };
+
+        for i in 0..19 {
+            let b = Bar::with_volume(10.0, 10.5, 9.5, 10.0, 100.0);
+            let _ = rt.evaluate(&mut state, &b, ctx);
+            let _ = i;
+        }
+        // Bar 20: volume=200 -> volume_sma_20 = (19*100 + 200)/20 = 105 -> 1.5 * 105 = 157.5 (200 > 157.5)
+        // close=20 -> sma_2=(10+20)/2=15, close[1]=10 -> 15 + 0.5*10 = 20 (20 > 20 is false).
+        let b20 = Bar::with_volume(20.0, 20.5, 19.5, 20.0, 200.0);
+        let o20 = rt.evaluate(&mut state, &b20, ctx);
+        assert_eq!(o20.decision, ActivationDecision::Inactive);
+
+        // Bar 21: close=35 -> sma_2=(20+35)/2=27.5, close[1]=20 -> 27.5 + 0.5*20 = 37.5 (false)
+        // Let's push close=40 -> sma_2=(20+40)/2=30, close[1]=20 -> 30 + 10 = 40 -> close=41: sma_2=30.5, rhs=40.5 -> 41 > 40.5!
+        let b21 = Bar::with_volume(41.0, 41.5, 40.5, 41.0, 300.0);
+        let o21 = rt.evaluate(&mut state, &b21, ctx);
+        assert!(o21.decision.is_trip(), "expected Trip, got {:?}", o21.decision);
+    }
+
+    #[test]
+    fn bar_offset_rejects_excessive_lookback() {
+        let bad = Operand::Indicator(IndicatorRef::close().with_bar_offset(crate::types::MAX_BAR_OFFSET + 1));
+        let f = mk_filter(
+            ConditionTree::All(vec![ConditionItem::Leaf(Condition {
+                lhs: bad,
+                op: Operator::Gt,
+                rhs: Operand::Numeric(0.0),
+            })]),
+            0,
+            None,
+        );
+        assert!(RuntimeFilter::new(&f).is_err());
     }
 }

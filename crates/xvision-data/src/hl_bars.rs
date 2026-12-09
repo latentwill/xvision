@@ -51,6 +51,7 @@ fn parse_candle(c: &serde_json::Value) -> Option<MarketBar> {
         low: num("l")?,
         close: num("c")?,
         volume: num("v").unwrap_or(0.0),
+        ..Default::default()
     })
 }
 

@@ -61,6 +61,7 @@ fn test_bars(count: usize) -> Vec<Ohlcv> {
                 low: px - 50.0,
                 close: px + 5.0,
                 volume: 100.0,
+                ..Default::default()
             }
         })
         .collect()

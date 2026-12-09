@@ -231,6 +231,7 @@ fn _support_stream(n: usize, initial: f64) -> MultiLiveStream {
                 low: initial - 2.0,
                 close: initial,
                 volume: 1_000.0,
+                ..Default::default()
             }
         })
         .collect();

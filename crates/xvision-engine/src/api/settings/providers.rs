@@ -679,21 +679,32 @@ async fn fetch_models_inner(config_path: &Path, name: &str) -> ApiResult<Provide
             xvision_core::providers::policy::GROQ_DISABLED_MESSAGE.into(),
         ));
     }
+    let is_vertex = crate::providers::is_vertex_ai_endpoint(&entry.base_url);
     let api_key = if entry.api_key_env.is_empty() {
-        String::new()
+        if is_vertex {
+            crate::providers::resolve_vertex_access_token(None, false)
+                .await
+                .map_err(|e| ApiError::Validation(e.to_string()))?
+        } else {
+            String::new()
+        }
+    } else if let Ok(v) = std::env::var(&entry.api_key_env) {
+        v
+    } else if is_vertex {
+        crate::providers::resolve_vertex_access_token(None, false)
+            .await
+            .map_err(|e| ApiError::Validation(e.to_string()))?
     } else {
-        std::env::var(&entry.api_key_env).map_err(|_| {
-            ApiError::Validation(format!(
-                "no API key set for `{}` (env var {} unset); paste a key first",
-                entry.name, entry.api_key_env
-            ))
-        })?
+        return Err(ApiError::Validation(format!(
+            "no API key set for `{}` (env var {} unset); paste a key first",
+            entry.name, entry.api_key_env
+        )));
     };
     let no_auth_kind = matches!(
         entry.kind,
         ProviderKind::LocalCandle | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::Vllm
     );
-    if api_key.is_empty() && !no_auth_kind {
+    if api_key.is_empty() && !no_auth_kind && !is_vertex {
         return Err(ApiError::Validation(format!(
             "provider `{}` has no API key set",
             entry.name
@@ -710,15 +721,37 @@ async fn fetch_models_inner(config_path: &Path, name: &str) -> ApiResult<Provide
         "fetching model catalog"
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| ApiError::Internal(format!("build http client: {e}")))?;
+    let client = if is_vertex {
+        crate::providers::build_ipv4_http_client(
+            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(10),
+        )
+    } else {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+    }
+    .map_err(|e| ApiError::Internal(format!("build http client: {e}")))?;
 
     let models = match kind {
         ProviderKind::Anthropic => fetch_anthropic_models(&client, &api_key).await?,
         ProviderKind::OpenaiCompat | ProviderKind::Vllm => {
-            fetch_openai_compat_models(&client, &base_url, &api_key).await?
+            if is_vertex {
+                match fetch_openai_compat_models(&client, &base_url, &api_key).await {
+                    Ok(m) if !m.is_empty() => m,
+                    _ => crate::providers::fetcher::curated_vertex_ai_models()
+                        .into_iter()
+                        .map(|m| ProviderModelEntry {
+                            id: m.id,
+                            display_name: m.display_name,
+                            owned_by: Some("google-vertex".to_string()),
+                            context_length: m.context_window,
+                        })
+                        .collect(),
+                }
+            } else {
+                fetch_openai_compat_models(&client, &base_url, &api_key).await?
+            }
         }
         ProviderKind::Ollama => fetch_ollama_provider_models(&client, &base_url, &api_key).await?,
         ProviderKind::LlamaCpp => fetch_openai_compat_models(&client, &base_url, &api_key).await?,
@@ -1030,10 +1063,11 @@ async fn add_inner(config_path: &Path, xvn_home: &Path, req: AddProviderRequest)
     // command ran). Without this guard the route silently persisted
     // a row that surfaced in Settings → Providers as "missing key".
     let trimmed_key = api_key.as_deref().map(str::trim).unwrap_or("");
+    let is_vertex = crate::providers::is_vertex_ai_endpoint(&base_url);
     let needs_api_key = !matches!(
         parsed_kind,
         ProviderKind::LocalCandle | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::Vllm
-    );
+    ) && !is_vertex;
     if trimmed_key.is_empty() && needs_api_key {
         // Compute the env var we'd use for this provider so the env
         // pre-set check matches what the daemon will read.
@@ -1042,12 +1076,21 @@ async fn add_inner(config_path: &Path, xvn_home: &Path, req: AddProviderRequest)
         } else {
             api_key_env.clone()
         };
-        let env_set = std::env::var(&env_var).map(|v| !v.is_empty()).unwrap_or(false);
+        let env_set = if env_var.is_empty() {
+            false
+        } else {
+            std::env::var(&env_var).map(|v| !v.is_empty()).unwrap_or(false)
+        };
         if !env_set {
             return Err(ApiError::Validation(format!(
                 "api_key is required for `{name}` — paste a key or export {env_var} before adding"
             )));
         }
+    }
+    if trimmed_key.is_empty() && is_vertex && !crate::providers::check_vertex_adc_status(None).available {
+        return Err(ApiError::Validation(
+            "Vertex AI requires local ADC/gcloud authentication (`gcloud auth application-default login`) or a bearer token".into(),
+        ));
     }
     // Cheap base-URL sanity check so a typo like "api.deepseek.com" (no
     // scheme) doesn't silently land in the config and 500 every subsequent
@@ -1467,12 +1510,18 @@ fn entry_has_key(entry: &ProviderEntry, secrets: &ProvidersSecretsFile) -> bool 
         ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::Vllm
     );
     if entry.api_key_env.is_empty() {
+        if crate::providers::is_vertex_ai_endpoint(&entry.base_url) {
+            return secrets.provider.contains_key(&entry.name)
+                || crate::providers::check_vertex_adc_status(None).available;
+        }
         return optional_auth;
     }
     secrets.provider.contains_key(&entry.name)
         || std::env::var(&entry.api_key_env)
             .map(|v| !v.is_empty())
             .unwrap_or(false)
+        || (crate::providers::is_vertex_ai_endpoint(&entry.base_url)
+            && crate::providers::check_vertex_adc_status(None).available)
 }
 
 /// Build the canonical `EffectiveProvider` view for one row. Shared by
@@ -1680,6 +1729,7 @@ pub fn default_api_key_env_for(kind: ProviderKind, name: &str) -> String {
         // Conventional env vars for named OpenAI-compatible presets so the
         // add-flow env matches the UI presets without seeding provider rows.
         ProviderKind::OpenaiCompat if name == "gemini" => "GEMINI_API_KEY".to_string(),
+        ProviderKind::OpenaiCompat if name == "vertex-ai" => String::new(),
         ProviderKind::OpenaiCompat if name == "nous-research" => "NOUS_API_KEY".to_string(),
         ProviderKind::OpenaiCompat => {
             format!("XVN_PROVIDER_{}_KEY", name.to_ascii_uppercase().replace('-', "_"))
@@ -1706,6 +1756,7 @@ fn sensible_default_model(kind: ProviderKind, name: &str) -> Option<&'static str
             // yields a working model without a manual catalog pick. Operators
             // can override via Settings → Providers → Manage models.
             "gemini" => Some("gemini-2.5-flash"),
+            "vertex-ai" => Some("google/gemini-3.8-flash"),
             "nous-research" => Some("Hermes-4-405B"),
             _ => None,
         },
@@ -1844,6 +1895,14 @@ pub async fn resolve_provider_key_value(xvn_home: &Path, entry: &ProviderEntry) 
         if !secret.api_key.is_empty() {
             return Ok(Some(secret.api_key.clone()));
         }
+    }
+    // 3. For Google Vertex AI endpoints, resolve short-lived OAuth2 bearer
+    //    token via local ADC / gcloud (uses operator's cloud credits).
+    if crate::providers::is_vertex_ai_endpoint(&entry.base_url) {
+        let token = crate::providers::resolve_vertex_access_token(None, false)
+            .await
+            .map_err(|e| ApiError::Validation(e.to_string()))?;
+        return Ok(Some(token));
     }
     Ok(None)
 }

@@ -10,214 +10,47 @@
 
 use std::cmp::Ordering;
 
+pub use xvision_indicators::{BollingerBands, Donchian, Macd};
+
 /// Simple moving average over `period`.
 pub fn sma(prices: &[f64], period: usize) -> Vec<f64> {
-    assert!(period > 0, "period must be > 0");
-    let n = prices.len();
-    let mut out = vec![f64::NAN; n];
-    if n < period {
-        return out;
-    }
-    let mut sum: f64 = prices[..period].iter().sum();
-    out[period - 1] = sum / period as f64;
-    for i in period..n {
-        sum += prices[i] - prices[i - period];
-        out[i] = sum / period as f64;
-    }
-    out
+    xvision_indicators::sma(prices, period)
 }
 
 /// Exponential moving average. Seeded with the SMA of the first `period`
 /// values, then `EMA_t = alpha * P_t + (1 - alpha) * EMA_{t-1}` with
 /// `alpha = 2 / (period + 1)`.
 pub fn ema(prices: &[f64], period: usize) -> Vec<f64> {
-    assert!(period > 0, "period must be > 0");
-    let n = prices.len();
-    let mut out = vec![f64::NAN; n];
-    if n < period {
-        return out;
-    }
-    let alpha = 2.0 / (period as f64 + 1.0);
-    let mut prev: f64 = prices[..period].iter().sum::<f64>() / period as f64;
-    out[period - 1] = prev;
-    for i in period..n {
-        prev = alpha * prices[i] + (1.0 - alpha) * prev;
-        out[i] = prev;
-    }
-    out
+    xvision_indicators::ema(prices, period)
 }
 
 /// Wilder-smoothed RSI. `period` is typically 14.
 ///
 /// First valid output at index `period` (need `period` deltas to seed).
 pub fn rsi(prices: &[f64], period: usize) -> Vec<f64> {
-    assert!(period > 0, "period must be > 0");
-    let n = prices.len();
-    let mut out = vec![f64::NAN; n];
-    if n <= period {
-        return out;
-    }
-    // Seed with simple averages over the first `period` deltas.
-    let mut gain_sum = 0.0;
-    let mut loss_sum = 0.0;
-    for i in 1..=period {
-        let delta = prices[i] - prices[i - 1];
-        if delta >= 0.0 {
-            gain_sum += delta;
-        } else {
-            loss_sum -= delta;
-        }
-    }
-    let mut avg_gain = gain_sum / period as f64;
-    let mut avg_loss = loss_sum / period as f64;
-    out[period] = rsi_value(avg_gain, avg_loss);
-    let alpha = 1.0 / period as f64;
-    for i in period + 1..n {
-        let delta = prices[i] - prices[i - 1];
-        let (g, l) = if delta >= 0.0 { (delta, 0.0) } else { (0.0, -delta) };
-        avg_gain = (1.0 - alpha) * avg_gain + alpha * g;
-        avg_loss = (1.0 - alpha) * avg_loss + alpha * l;
-        out[i] = rsi_value(avg_gain, avg_loss);
-    }
-    out
-}
-
-fn rsi_value(avg_gain: f64, avg_loss: f64) -> f64 {
-    if avg_loss == 0.0 {
-        if avg_gain == 0.0 {
-            50.0
-        } else {
-            100.0
-        }
-    } else {
-        let rs = avg_gain / avg_loss;
-        100.0 - 100.0 / (1.0 + rs)
-    }
+    xvision_indicators::rsi(prices, period)
 }
 
 /// Bollinger Bands `(middle = SMA(period), upper = middle + k*σ, lower = middle - k*σ)`.
 /// σ uses the population standard deviation (divisor `period`, not `period-1`)
 /// to match TA-Lib / the prevailing trading convention.
 pub fn bollinger(prices: &[f64], period: usize, k: f64) -> BollingerBands {
-    assert!(period > 0, "period must be > 0");
-    let n = prices.len();
-    let mid = sma(prices, period);
-    let mut upper = vec![f64::NAN; n];
-    let mut lower = vec![f64::NAN; n];
-    for i in (period - 1)..n {
-        let mean = mid[i];
-        let var = prices[i + 1 - period..=i]
-            .iter()
-            .map(|p| (p - mean).powi(2))
-            .sum::<f64>()
-            / period as f64;
-        let std = var.sqrt();
-        upper[i] = mean + k * std;
-        lower[i] = mean - k * std;
-    }
-    BollingerBands {
-        middle: mid,
-        upper,
-        lower,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BollingerBands {
-    pub middle: Vec<f64>,
-    pub upper: Vec<f64>,
-    pub lower: Vec<f64>,
+    xvision_indicators::bollinger(prices, period, k)
 }
 
 /// Wilder-smoothed Average True Range. Inputs are equal-length OHLC series.
 pub fn atr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-    assert!(period > 0, "period must be > 0");
-    assert_eq!(high.len(), low.len());
-    assert_eq!(low.len(), close.len());
-    let n = close.len();
-    let mut out = vec![f64::NAN; n];
-    if n <= period {
-        return out;
-    }
-    let mut tr = vec![0.0; n];
-    tr[0] = high[0] - low[0];
-    for i in 1..n {
-        let hl = high[i] - low[i];
-        let hc = (high[i] - close[i - 1]).abs();
-        let lc = (low[i] - close[i - 1]).abs();
-        tr[i] = hl.max(hc).max(lc);
-    }
-    // Seed first ATR as simple mean of the first `period` TRs.
-    let mut prev: f64 = tr[1..=period].iter().sum::<f64>() / period as f64;
-    out[period] = prev;
-    let alpha = 1.0 / period as f64;
-    for i in period + 1..n {
-        prev = (1.0 - alpha) * prev + alpha * tr[i];
-        out[i] = prev;
-    }
-    out
+    xvision_indicators::atr(high, low, close, period)
 }
 
 /// MACD: `(macd, signal, histogram)`.
 pub fn macd(prices: &[f64], fast: usize, slow: usize, signal: usize) -> Macd {
-    let fast_ema = ema(prices, fast);
-    let slow_ema = ema(prices, slow);
-    let n = prices.len();
-    let mut macd_line = vec![f64::NAN; n];
-    for i in 0..n {
-        if fast_ema[i].is_nan() || slow_ema[i].is_nan() {
-            continue;
-        }
-        macd_line[i] = fast_ema[i] - slow_ema[i];
-    }
-    // Signal is EMA of the MACD line restricted to its valid prefix.
-    let valid_start = macd_line.iter().position(|x| !x.is_nan()).unwrap_or(n);
-    let valid: Vec<f64> = macd_line[valid_start..].to_vec();
-    let signal_partial = ema(&valid, signal);
-    let mut signal_full = vec![f64::NAN; n];
-    for (i, v) in signal_partial.into_iter().enumerate() {
-        signal_full[valid_start + i] = v;
-    }
-    let mut hist = vec![f64::NAN; n];
-    for i in 0..n {
-        if !macd_line[i].is_nan() && !signal_full[i].is_nan() {
-            hist[i] = macd_line[i] - signal_full[i];
-        }
-    }
-    Macd {
-        macd: macd_line,
-        signal: signal_full,
-        histogram: hist,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Macd {
-    pub macd: Vec<f64>,
-    pub signal: Vec<f64>,
-    pub histogram: Vec<f64>,
+    xvision_indicators::macd(prices, fast, slow, signal)
 }
 
 /// Donchian channels — rolling `period` high and low.
 pub fn donchian(high: &[f64], low: &[f64], period: usize) -> Donchian {
-    assert!(period > 0);
-    assert_eq!(high.len(), low.len());
-    let n = high.len();
-    let mut up = vec![f64::NAN; n];
-    let mut dn = vec![f64::NAN; n];
-    for i in (period - 1)..n {
-        let win_h = &high[i + 1 - period..=i];
-        let win_l = &low[i + 1 - period..=i];
-        up[i] = win_h.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        dn[i] = win_l.iter().cloned().fold(f64::INFINITY, f64::min);
-    }
-    Donchian { upper: up, lower: dn }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Donchian {
-    pub upper: Vec<f64>,
-    pub lower: Vec<f64>,
+    xvision_indicators::donchian(high, low, period)
 }
 
 /// Fibonacci retracement levels for a window's swing high → swing low.

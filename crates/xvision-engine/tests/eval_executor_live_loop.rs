@@ -71,6 +71,7 @@ fn market_bar_at(seconds: i64, close: f64) -> MarketBar {
         low: close - 2.0,
         close,
         volume: 1_000.0,
+        ..Default::default()
     }
 }
 
@@ -121,6 +122,7 @@ fn live_stream_with_warmup_for(asset: &str, warmup: Vec<MarketBar>, bars: Vec<Ma
                 low: b.low,
                 close: b.close,
                 volume: b.volume,
+                ..Default::default()
             })
             .collect(),
         ws,

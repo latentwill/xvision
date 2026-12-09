@@ -35,6 +35,7 @@ pub mod dspy_bridge;
 pub mod dspy_flywheel;
 pub mod dspy_slot;
 pub mod eval_adapter;
+pub mod onnx_meta;
 pub mod wakeup_cohort;
 pub mod pool_eval;
 pub mod events_store;
@@ -47,6 +48,7 @@ pub mod inversion;
 pub mod judge;
 pub mod lineage;
 pub mod local_dispatch;
+pub mod map_elites;
 pub mod metering_dispatch;
 pub mod mutator;
 pub mod mutator_ladder;
@@ -76,8 +78,8 @@ pub use canary::{
     HonestyCheckResult, SabotageVariant,
 };
 pub use config::{
-    AutoOptimizerConfig, BaselineUntouchedWindow, DayWindow, LooseningSchedule, MutatorConfig,
-    ScenarioWindowPair, TradeDirection,
+    AutoOptimizerConfig, BaselineUntouchedWindow, DayWindow, LooseningSchedule, MapElitesConfig,
+    MutatorConfig, ScenarioWindowPair, TradeDirection,
 };
 pub use content_hash::{canonical_json, canonicalize_json, hash_bytes, hash_canonical_json, ContentHash};
 pub use cycle::{
@@ -113,12 +115,19 @@ pub use gate::{evaluate, GateInput, GateVerdict};
 pub use inversion::{invert_mutation, run_inversion_pair, InversionPairResult};
 pub use lineage::{LineageNode, LineageStatus, LineageStore};
 pub use local_dispatch::AutoOptimizerLocalDispatch;
+pub use map_elites::{
+    ArchiveElite, InsertOutcome, MapElitesArchive, MapElitesCell, RegimeProfileBucket,
+    TradeFrequencyBucket,
+};
 pub use metering_dispatch::{CostMeteringDispatch, CycleMeter, MaxTokensCapDispatch};
 pub use mutator::{MutationDiff, MutationKind, Mutator, ParamChange, ProseEdit, ToolDiff};
 pub use mutator_ladder::{compute_ladder, record_outcome, record_proposal, MutatorScore};
 pub use parent_policy::{select_parents, select_parents_for_root, ParentPolicy, ScoreField};
 pub use program_view::{from_markdown, round_trip_invariant_ok, to_markdown, ProgramViewError};
-pub use scenario_synthesis::{generate_scenario_rotation_pool, synthesize_baseline_untouched_scenario};
+pub use scenario_synthesis::{
+    generate_multi_regime_pool, generate_scenario_rotation_pool,
+    synthesize_baseline_untouched_scenario,
+};
 pub use session::{
     create_session, create_session_with_id, ensure_session_schema, get_active_session,
     increment_cycle_completed, loosening_floor_reached, mark_interrupted_sessions, run_session,

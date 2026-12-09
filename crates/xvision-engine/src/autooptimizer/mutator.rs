@@ -588,7 +588,7 @@ fn collect_condition_paths(
             paths.push((format!("{prefix}.lhs.range.lo"), serde_json::json!(lo)));
             paths.push((format!("{prefix}.lhs.range.hi"), serde_json::json!(hi)));
         }
-        Operand::Indicator(_) => {}
+        Operand::Indicator(_) | Operand::ScaledIndicator(_) => {}
     }
     match &cond.rhs {
         Operand::Numeric(v) => {
@@ -598,7 +598,7 @@ fn collect_condition_paths(
             paths.push((format!("{prefix}.rhs.range.lo"), serde_json::json!(lo)));
             paths.push((format!("{prefix}.rhs.range.hi"), serde_json::json!(hi)));
         }
-        Operand::Indicator(_) => {}
+        Operand::Indicator(_) | Operand::ScaledIndicator(_) => {}
     }
     match cond.op {
         Operator::AboveFor(n) => {
@@ -911,6 +911,7 @@ pub fn mechanistic_tunable_paths(
                     serde_json::json!(usd),
                 ));
             }
+            ClosePolicy::SignalExit { .. } => {}
         }
     }
     paths
@@ -955,6 +956,7 @@ pub fn set_mechanistic_value(
         }
         ClosePolicy::TimeExit { .. } => "bars",
         ClosePolicy::TargetPnl { .. } => "usd",
+        ClosePolicy::SignalExit { .. } => "signal",
     };
 
     if leaf != variant_leaf {
@@ -985,6 +987,9 @@ pub fn set_mechanistic_value(
                 MutatePathError::InvalidValue(format!("expected f64 for .usd, got {value}"))
             })?;
             *usd = v;
+        }
+        ClosePolicy::SignalExit { .. } => {
+            return Err(MutatePathError::UnknownPath(path.to_string()));
         }
     }
 
@@ -3091,6 +3096,7 @@ recent candidate feedback:
             ],
             entry_session_utc: None,
             veto_slot: None,
+            veto_backend: None,
         }
     }
 
@@ -3237,6 +3243,7 @@ recent candidate feedback:
             close_policies: vec![ClosePolicy::StopLoss { pct: 2.0 }],
             entry_session_utc: None,
             veto_slot: None,
+            veto_backend: None,
         });
         s.tunable_bounds = vec![
             TunableBound {

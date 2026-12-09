@@ -91,10 +91,23 @@ fn check_operand(
     bars_per_day: u64,
     available: u64,
 ) -> Option<WarmupWarning> {
-    let ind = match operand {
-        Operand::Indicator(i) => i,
-        _ => return None,
-    };
+    match operand {
+        Operand::Indicator(i) => check_indicator_warmup(i, cadence_minutes, bars_per_day, available),
+        Operand::ScaledIndicator(s) => s
+            .base
+            .as_ref()
+            .and_then(|b| check_indicator_warmup(b, cadence_minutes, bars_per_day, available))
+            .or_else(|| check_indicator_warmup(&s.indicator, cadence_minutes, bars_per_day, available)),
+        Operand::Numeric(_) | Operand::Range(_, _) => None,
+    }
+}
+
+fn check_indicator_warmup(
+    ind: &crate::types::IndicatorRef,
+    cadence_minutes: u32,
+    bars_per_day: u64,
+    available: u64,
+) -> Option<WarmupWarning> {
 
     if let Some(tf) = &ind.timeframe {
         if let Some(tf_mins) = htf_minutes(tf.as_str()) {

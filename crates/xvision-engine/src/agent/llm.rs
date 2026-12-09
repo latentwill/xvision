@@ -1283,11 +1283,16 @@ impl OpenaiCompatDispatch {
     /// timeout test completes in milliseconds rather than waiting for the
     /// production 300 s ceiling.
     pub fn with_timeout(base_url: String, api_key: String, timeout: Duration) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(LLM_CONNECT_TIMEOUT.min(timeout))
-            .build()
-            .expect("reqwest client build is infallible with these settings");
+        let client = if crate::providers::is_vertex_ai_endpoint(&base_url) {
+            crate::providers::build_ipv4_http_client(timeout, LLM_CONNECT_TIMEOUT.min(timeout))
+                .expect("reqwest IPv4 client build is infallible with these settings")
+        } else {
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .connect_timeout(LLM_CONNECT_TIMEOUT.min(timeout))
+                .build()
+                .expect("reqwest client build is infallible with these settings")
+        };
         Self {
             base_url: normalize_openai_compat_base_url(&base_url),
             api_key,
@@ -1595,6 +1600,11 @@ enum OpenAiAttempt {
         url: String,
         body_excerpt: String,
     },
+    /// 401 Unauthorized on a Vertex AI endpoint — bearer token can be refreshed once.
+    Unauthorized {
+        url: String,
+        body: String,
+    },
     /// Non-retriable error. Surfaces as `anyhow::Error` exactly as the
     /// pre-retry code path did.
     Fatal(anyhow::Error),
@@ -1604,22 +1614,38 @@ impl OpenaiCompatDispatch {
     /// One policy attempt against `/chat/completions`, including the legacy
     /// fresh-request retry for transient invalid JSON bodies. Returns a typed
     /// outcome so `complete` can apply its retry policy.
-    async fn complete_once(&self, body: &serde_json::Value, url: &str) -> OpenAiAttempt {
+    async fn complete_once(
+        &self,
+        body: &serde_json::Value,
+        url: &str,
+        token_override: Option<&str>,
+    ) -> OpenAiAttempt {
         if xvision_core::providers::policy::is_groq_endpoint(url) {
             return OpenAiAttempt::Fatal(anyhow::anyhow!(
                 xvision_core::providers::policy::GROQ_DISABLED_MESSAGE
             ));
         }
+        let bearer = token_override.unwrap_or(&self.api_key);
         for decode_attempt in 0..=RESPONSE_DECODE_RETRIES {
             let mut request = self.client.post(url).header("content-type", "application/json");
-            if !self.api_key.is_empty() {
-                request = request.header("authorization", format!("Bearer {}", self.api_key));
+            if !bearer.is_empty() {
+                request = request.header("authorization", format!("Bearer {bearer}"));
             }
             let http_resp = match request.json(body).send().await {
                 Ok(r) => r,
                 Err(e) => return OpenAiAttempt::Fatal(anyhow::Error::from(e)),
             };
             let status = http_resp.status();
+            if status.as_u16() == 401
+                && token_override.is_none()
+                && crate::providers::is_vertex_ai_endpoint(&self.base_url)
+            {
+                let body_text = http_resp.text().await.unwrap_or_default();
+                return OpenAiAttempt::Unauthorized {
+                    url: url.to_string(),
+                    body: body_text,
+                };
+            }
             if status.as_u16() == 429 {
                 // Read headers BEFORE consuming the body — once `.text()` is
                 // called the underlying response is moved.
@@ -1812,10 +1838,24 @@ impl LlmDispatch for OpenaiCompatDispatch {
         // `retry_count` populated so the eval classifier can downcast.
         let mut rate_limit_retries: u32 = 0;
         let mut missing_choices_retries: u32 = 0;
+        let mut token_override: Option<String> = None;
         loop {
-            match self.complete_once(&body, &url).await {
+            match self.complete_once(&body, &url, token_override.as_deref()).await {
                 OpenAiAttempt::Ok(resp) => return Ok(resp),
                 OpenAiAttempt::Fatal(err) => return Err(err),
+                OpenAiAttempt::Unauthorized { url: u, body: b } => {
+                    if token_override.is_some() {
+                        return Err(anyhow::anyhow!("OpenAI-compat API error 401 at {u}: {b}"));
+                    }
+                    let fresh = crate::providers::resolve_vertex_access_token(None, true)
+                        .await
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "Vertex AI 401 at {u} and OAuth2 token refresh failed: {e}"
+                            )
+                        })?;
+                    token_override = Some(fresh);
+                }
                 OpenAiAttempt::RateLimited {
                     status,
                     url: u,

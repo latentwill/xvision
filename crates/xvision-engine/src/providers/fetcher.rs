@@ -88,6 +88,12 @@ pub fn fetcher_for(provider: &ProviderEntry, api_key: String) -> Result<Box<dyn 
                     openrouter_base_url(&provider.base_url),
                     api_key,
                 )))
+            } else if super::vertex_auth::is_vertex_ai_endpoint(&provider.base_url) {
+                Ok(Box::new(VertexAiCatalogFetcher::new(
+                    provider.name.clone(),
+                    provider.base_url.clone(),
+                    api_key,
+                )))
             } else {
                 Ok(Box::new(OpenAiCompatFetcher::new(
                     provider.name.clone(),
@@ -466,6 +472,84 @@ impl CatalogFetcher for OpenAiCompatFetcher {
             .with_context(|| format!("{} returned non-JSON: {}", self.url, truncate(&body, 200)))?;
         let models = parse_openai_compat_models(&json)?;
         Ok(Catalog::new(self.provider.clone(), self.url.clone(), models))
+    }
+}
+
+// --- Google Vertex AI (OpenAI-compat endpoint) ------------------------
+
+pub struct VertexAiCatalogFetcher {
+    provider: String,
+    url: String,
+    api_key: String,
+}
+
+impl VertexAiCatalogFetcher {
+    pub fn new(provider: String, base_url: String, api_key: String) -> Self {
+        let url = openai_compat_models_url(&base_url);
+        Self {
+            provider,
+            url,
+            api_key,
+        }
+    }
+}
+
+pub(crate) fn curated_vertex_ai_models() -> Vec<ModelEntry> {
+    let entries = [
+        ("google/gemini-3.8-flash", "Gemini 3.8 Flash (Vertex AI)", 1_048_576, 65_536),
+        ("google/gemini-2.5-flash", "Gemini 2.5 Flash (Vertex AI)", 1_048_576, 65_536),
+        ("google/gemini-2.5-pro", "Gemini 2.5 Pro (Vertex AI)", 1_048_576, 65_536),
+        ("google/gemini-2.0-flash", "Gemini 2.0 Flash (Vertex AI)", 1_048_576, 8_192),
+    ];
+    entries
+        .into_iter()
+        .map(|(id, name, ctx, out)| ModelEntry {
+            id: id.to_string(),
+            display_name: Some(name.to_string()),
+            context_window: Some(ctx),
+            max_output_tokens: Some(out),
+            supports_reasoning: Some(true),
+            supports_tools: Some(true),
+            pricing_per_million_input_usd: None,
+            pricing_per_million_output_usd: None,
+            raw: serde_json::json!({ "id": id, "owned_by": "google-vertex" }),
+        })
+        .collect()
+}
+
+#[async_trait]
+impl CatalogFetcher for VertexAiCatalogFetcher {
+    fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    fn source_url(&self) -> &str {
+        &self.url
+    }
+
+    async fn fetch(&self, http: &reqwest::Client) -> Result<Catalog> {
+        let mut req = http.get(&self.url);
+        if !self.api_key.is_empty() {
+            req = req.bearer_auth(&self.api_key);
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    if let Ok(json) = serde_json::from_str::<Value>(&body) {
+                        if let Ok(models) = parse_openai_compat_models(&json) {
+                            if !models.is_empty() {
+                                return Ok(Catalog::new(self.provider.clone(), self.url.clone(), models));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Catalog::new(
+            self.provider.clone(),
+            self.url.clone(),
+            curated_vertex_ai_models(),
+        ))
     }
 }
 

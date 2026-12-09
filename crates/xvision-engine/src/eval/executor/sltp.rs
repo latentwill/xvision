@@ -258,28 +258,15 @@ fn basic_tp_price(direction: Direction, entry: f64, tp_pct: f64) -> f64 {
     }
 }
 
-/// Compute a simple 14-bar ATR (simple average of true ranges) from a history slice.
+/// Compute 14-bar Wilder-smoothed ATR from a chronological history slice.
 pub fn compute_atr14(bars: &[&Ohlcv]) -> Option<f64> {
-    let n = bars.len();
-    if n < 2 {
-        return None;
+    let mut state = xvision_indicators::AtrState::new(14);
+    let mut prev_close = None;
+    for bar in bars {
+        state.push(bar.high, bar.low, bar.close, prev_close);
+        prev_close = Some(bar.close);
     }
-    let start = n.saturating_sub(15);
-    let slice = &bars[start..];
-    let mut sum = 0.0_f64;
-    let mut count = 0u32;
-    for i in 1..slice.len().min(15) {
-        let b = slice[i];
-        let pc = slice[i - 1].close;
-        let tr = (b.high - b.low).max((b.high - pc).abs()).max((b.low - pc).abs());
-        sum += tr;
-        count += 1;
-    }
-    if count == 0 {
-        None
-    } else {
-        Some(sum / count as f64)
-    }
+    state.value()
 }
 
 /// Update state for the current bar and return any exit trigger.
@@ -344,14 +331,7 @@ mod tests {
     use chrono::Utc;
 
     fn bar(low: f64, high: f64, close: f64) -> Ohlcv {
-        Ohlcv {
-            timestamp: Utc::now(),
-            open: close,
-            high,
-            low,
-            close,
-            volume: 1000.0,
-        }
+        Ohlcv::new(Utc::now(), close, high, low, close, 1000.0)
     }
 
     fn long_state(sl_pct: f64, tp_pct: f64) -> PositionRiskState {
@@ -457,19 +437,28 @@ mod tests {
     }
 
     #[test]
-    fn compute_atr14_returns_mean_true_range() {
-        let bars: Vec<Ohlcv> = (0..15)
-            .map(|i| Ohlcv {
-                timestamp: Utc::now(),
-                open: 100.0,
-                high: 102.0,
-                low: 98.0,
-                close: 100.0 + i as f64 * 0.1,
-                volume: 1000.0,
+    fn compute_atr14_matches_wilder_rma() {
+        let bars: Vec<Ohlcv> = (0..25)
+            .map(|i| {
+                let spread = if i < 15 { 2.0 } else { 6.0 };
+                Ohlcv::new(
+                    Utc::now(),
+                    100.0,
+                    100.0 + spread,
+                    100.0 - spread,
+                    100.0 + i as f64 * 0.1,
+                    1000.0,
+                )
             })
             .collect();
         let refs: Vec<&Ohlcv> = bars.iter().collect();
+        assert!(compute_atr14(&refs[..14]).is_none());
+
         let atr = compute_atr14(&refs).unwrap();
-        assert!(atr > 0.0);
+        let high: Vec<f64> = bars.iter().map(|b| b.high).collect();
+        let low: Vec<f64> = bars.iter().map(|b| b.low).collect();
+        let close: Vec<f64> = bars.iter().map(|b| b.close).collect();
+        let expected = xvision_indicators::compute_atr_ohlc(&high, &low, &close, 14).unwrap();
+        assert!((atr - expected).abs() < 1e-12);
     }
 }

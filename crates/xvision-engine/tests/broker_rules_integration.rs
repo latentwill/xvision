@@ -267,6 +267,7 @@ fn daily_bars_at(price: f64, count: usize) -> Vec<Ohlcv> {
             low: price - 100.0,
             close: price + 10.0,
             volume: 500.0,
+            ..Default::default()
         })
         .collect()
 }

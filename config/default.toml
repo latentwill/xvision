@@ -55,3 +55,18 @@ sqlite_url = "sqlite://data/decisions.db"
 # and passed to `AlpacaBarsFetcher::with_rate_limit`.
 [data.alpaca]
 rate_limit_rpm = 200
+
+# Fast decision models: sub-ms in-process ONNX meta-labeling and local Google
+# Vertex AI (authenticated via local ADC / gcloud OAuth2 using cloud credits).
+[decision_models]
+enabled              = true
+default_backend      = "onnx_meta_model" # onnx_meta_model | vertex_ai | dspy_llm
+default_threshold    = 0.52
+default_sizing_curve = "quarter_kelly"   # quarter_kelly | linear | step
+
+[decision_models.vertex_ai]
+enabled               = true
+gcp_project           = ""
+location              = "global"
+model                 = "google/gemini-3.8-flash"
+use_cloud_credits_adc = true

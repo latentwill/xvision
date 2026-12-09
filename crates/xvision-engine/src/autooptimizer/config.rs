@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 /// span at config-validation time — before the lock and before any bars load —
 /// keeps the cycle from ever entering that trap.
 pub const MAX_WINDOW_DAYS: i64 = 120;
+pub const MIN_MULTI_REGIME_POOL_WINDOWS: usize = 15;
+pub const DEFAULT_MULTI_REGIME_POOL_WINDOWS: usize = 20;
+pub const MAX_MULTI_REGIME_POOL_WINDOWS: usize = 25;
 /// Maximum number of benchmark windows GEPA real-eval will accept in one
 /// config. Each window can trigger a full benchmark per surviving candidate, so
 /// this is intentionally conservative until production evaluator budgeting is
@@ -259,6 +262,10 @@ pub struct AutoOptimizerConfig {
     /// on a different date range. On by default.
     #[serde(default)]
     pub scenario_rotation: ScenarioRotationConfig,
+
+    /// Multi-regime MAP-Elites pool and archive configuration.
+    #[serde(default)]
+    pub map_elites: MapElitesConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +416,34 @@ impl Default for ScenarioRotationConfig {
     }
 }
 
+fn default_map_elites_pool_windows() -> usize {
+    DEFAULT_MULTI_REGIME_POOL_WINDOWS
+}
+
+fn default_map_elites_window_span_days() -> i64 {
+    14
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapElitesConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_map_elites_pool_windows")]
+    pub pool_windows: usize,
+    #[serde(default = "default_map_elites_window_span_days")]
+    pub window_span_days: i64,
+}
+
+impl Default for MapElitesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pool_windows: default_map_elites_pool_windows(),
+            window_span_days: default_map_elites_window_span_days(),
+        }
+    }
+}
+
 impl Default for AutoOptimizerConfig {
     fn default() -> Self {
         Self {
@@ -459,6 +494,7 @@ impl Default for AutoOptimizerConfig {
             gepa_benchmark_pool: vec![],
             max_window_days: None,
             scenario_rotation: ScenarioRotationConfig::default(),
+            map_elites: MapElitesConfig::default(),
         }
     }
 }
@@ -1018,6 +1054,22 @@ impl AutoOptimizerConfig {
             Some(&self.day_window),
             Some(&self.baseline_untouched_window),
         )?;
+        if self.map_elites.enabled || self.objective == crate::autooptimizer::gate::Objective::MapElites {
+            if self.map_elites.pool_windows < MIN_MULTI_REGIME_POOL_WINDOWS
+                || self.map_elites.pool_windows > MAX_MULTI_REGIME_POOL_WINDOWS
+            {
+                bail!(
+                    "map_elites.pool_windows must be between {MIN_MULTI_REGIME_POOL_WINDOWS} and {MAX_MULTI_REGIME_POOL_WINDOWS} (got {})",
+                    self.map_elites.pool_windows
+                );
+            }
+            if self.map_elites.window_span_days < 1 || self.map_elites.window_span_days > MAX_WINDOW_DAYS {
+                bail!(
+                    "map_elites.window_span_days must be between 1 and {MAX_WINDOW_DAYS} (got {})",
+                    self.map_elites.window_span_days
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -1929,6 +1981,42 @@ max_retries = 2
             .unwrap_err()
             .to_string()
             .contains("simplicity_equal_tolerance"));
+    }
+
+    #[test]
+    fn map_elites_config_defaults_and_validation() {
+        let mut cfg = AutoOptimizerConfig::default();
+        assert!(!cfg.map_elites.enabled);
+        assert_eq!(cfg.map_elites.pool_windows, 20);
+        assert_eq!(cfg.map_elites.window_span_days, 14);
+        assert!(cfg.validate().is_ok());
+
+        cfg.map_elites.enabled = true;
+        cfg.map_elites.pool_windows = 14;
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("map_elites.pool_windows"));
+
+        cfg.map_elites.pool_windows = 26;
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("map_elites.pool_windows"));
+
+        cfg.map_elites.pool_windows = 20;
+        cfg.map_elites.window_span_days = 0;
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("map_elites.window_span_days"));
+
+        cfg.map_elites.window_span_days = 14;
+        cfg.objective = crate::autooptimizer::gate::Objective::MapElites;
+        assert!(cfg.validate().is_ok());
     }
 
 }
