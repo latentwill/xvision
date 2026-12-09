@@ -7,7 +7,7 @@
 // tick gets the gold treatment. Filtered rows dim to 0.78 and show `—` in
 // `--text-4` for every engaged-only cell (action/conviction/justification/pnl).
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "@/components/primitives/Icon";
 import { SignalSelectMenu } from "@/components/primitives/SignalMenu";
 import type { FilterSummary } from "@/api/types.gen/FilterSummary";
@@ -183,6 +183,17 @@ export function DecisionsTable({
   const [sortKey, setSortKey] = useState<SortKey>("time-asc");
   const [focused, setFocused] = useState(false);
   const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
+  const tableContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (focusedIdx == null || !tableContainerRef.current) return;
+    const row = tableContainerRef.current.querySelector<HTMLElement>(
+      `[data-decision-idx="${focusedIdx}"]`,
+    );
+    if (row && typeof row.scrollIntoView === "function") {
+      row.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }, [focusedIdx]);
 
   const counts = useMemo(() => actionCounts(decisions), [decisions]);
 
@@ -212,7 +223,7 @@ export function DecisionsTable({
   const isChronological = sortKey === "time-asc" || sortKey === "time-desc";
 
   return (
-    <div className="bg-surface-card border border-border rounded-card">
+    <div ref={tableContainerRef} className="bg-surface-card border border-border rounded-card">
       <div
         className="flex items-start justify-between px-5 pt-4 pb-3 gap-3"
         style={{ borderBottom: "1px solid var(--border-soft)" }}
@@ -408,6 +419,7 @@ export function DecisionsTable({
                 return (
                   <tr
                     key={d.i}
+                    data-decision-idx={d.i}
                     onClick={() => {
                       onJump(d.i);
                       const expanded = expandedIdx === d.i;

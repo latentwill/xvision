@@ -4,6 +4,29 @@ import type { RunSpan } from "@/api/types-agent-runs";
 import { categoryOfSpan, type SpanCategory } from "./span-colors";
 
 export type StatusFilter = "all" | "green" | "blue" | "amber" | "red";
+export type TracePreset =
+  | "all"
+  | "actionable"
+  | "stage_b"
+  | "onnx_vetoes"
+  | "exits_fills"
+  | "anomalies";
+
+const ACCEPTED_URL_KINDS: ReadonlySet<string> = new Set([
+  "agent",
+  "decision",
+  "model",
+  "tool",
+  "broker",
+  "supervisor",
+  "artifact",
+  "regime",
+  "filter",
+  "meta_onnx",
+  "stage_b_veto",
+  "exec_policy",
+  "exit_engine",
+]);
 
 type SerializedState = {
   q: string;
@@ -56,7 +79,7 @@ function parseQueryString(qs: string): SerializedState {
       // `supervisor` is no longer surfaced in the filter row but is
       // still accepted from URL/localStorage state for back-compat
       // with already-shared deep links.
-      if (["agent", "model", "tool", "broker", "supervisor", "artifact"].includes(v)) out.k.push(v);
+      if (ACCEPTED_URL_KINDS.has(v)) out.k.push(v);
     } else if (tok.startsWith("status:")) {
       const v = tok.slice(7) as StatusFilter;
       if (["green", "blue", "amber", "red", "all"].includes(v)) out.s = v;
@@ -81,9 +104,11 @@ function serialize(s: SerializedState): string {
 
 export function useSpanFilter({ runId, spans }: { runId: string; spans: RunSpan[] }) {
   const [state, setState] = useState<RunFilterState>(() => initialForRun(runId));
+  const [preset, setPreset] = useState<TracePreset>("all");
 
   useEffect(() => {
     setState((prev) => (prev.runId === runId ? prev : initialForRun(runId, false)));
+    setPreset("all");
   }, [runId]);
 
   const activeState = state.runId === runId ? state : initialForRun(runId, false);
@@ -135,8 +160,39 @@ export function useSpanFilter({ runId, spans }: { runId: string; spans: RunSpan[
   // Reset every filter dimension to its default in one setState. The empty
   // trace state offers this as a one-click recovery when an active (often
   // sticky URL/localStorage) filter is hiding every span.
-  const reset = () =>
+  const reset = () => {
+    setPreset("all");
     setState((prev) => ({ ...stateForRun(prev, runId), q: "", k: [], s: "all", d: "all" }));
+  };
+
+  const actionableDecisionIds = useMemo(() => {
+    if (preset !== "actionable") return null;
+    const ids = new Set<string>();
+    for (const s of spans) {
+      if (
+        s.parent_span_id &&
+        (s.kind === "stage_b.veto" ||
+          s.kind === "meta.onnx" ||
+          s.kind === "decision.model" ||
+          s.kind === "model.call" ||
+          s.kind === "broker.call" ||
+          s.kind === "execution.policy" ||
+          s.kind === "exit.engine" ||
+          s.kind === "risk.gate" ||
+          s.status === "error")
+      ) {
+        ids.add(s.parent_span_id);
+      }
+      if (
+        s.kind === "agent.decision" &&
+        ((typeof s.attributes.action === "string" && s.attributes.action !== "hold") ||
+          s.status === "error")
+      ) {
+        ids.add(s.span_id);
+      }
+    }
+    return ids;
+  }, [preset, spans]);
 
   const filtered = useMemo(() => {
     const q = activeState.q.trim().toLowerCase();
@@ -154,6 +210,65 @@ export function useSpanFilter({ runId, spans }: { runId: string; spans: RunSpan[
       if (activeState.s === "green" && s.status !== "ok") return false;
       if (activeState.s === "blue" && s.status !== "in_progress") return false;
       if (activeState.s === "red" && s.status !== "error") return false;
+      // Preset filter
+      if (preset === "actionable") {
+        const isHoldRoot =
+          s.kind === "agent.decision" &&
+          !actionableDecisionIds?.has(s.span_id);
+        const isHoldDet =
+          s.kind === "filter.deterministic" &&
+          s.attributes.action === "hold" &&
+          s.status === "ok";
+        if (isHoldRoot || isHoldDet) return false;
+      } else if (preset === "stage_b") {
+        if (s.kind !== "stage_b.veto" && s.kind !== "decision.model" && s.kind !== "model.call") {
+          return false;
+        }
+      } else if (preset === "onnx_vetoes") {
+        const vetoAttr = s.attributes.vetoed === true;
+        const isVetoEvent =
+          s.kind === "engine.event" &&
+          (s.attributes.engine_event_kind === "risk_veto" ||
+            s.attributes.engine_event_kind === "stage_b_veto");
+        if (
+          !(
+            (s.kind === "meta.onnx" && vetoAttr) ||
+            (s.kind === "stage_b.veto" && vetoAttr) ||
+            s.kind === "risk.gate" ||
+            isVetoEvent
+          )
+        ) {
+          return false;
+        }
+      } else if (preset === "exits_fills") {
+        const isOrderEvent =
+          s.kind === "engine.event" &&
+          (s.attributes.engine_event_kind === "fill_attempted" ||
+            s.attributes.engine_event_kind === "position_exit" ||
+            s.attributes.engine_event_kind === "order_state");
+        if (
+          s.kind !== "exit.engine" &&
+          s.kind !== "execution.policy" &&
+          s.kind !== "broker.call" &&
+          !isOrderEvent
+        ) {
+          return false;
+        }
+      } else if (preset === "anomalies") {
+        const isAnomalyEvent =
+          s.kind === "engine.event" &&
+          (s.attributes.engine_event_kind === "data_defect" ||
+            s.attributes.engine_event_kind === "broker_rule_violation" ||
+            s.attributes.engine_event_kind === "guardrail_fired");
+        if (
+          s.status !== "error" &&
+          s.attributes.parse_fallback !== true &&
+          s.attributes.fallback_to_taker !== true &&
+          !isAnomalyEvent
+        ) {
+          return false;
+        }
+      }
       // TODO(agent-run-observability): wire amber to warning_count when backend adds it
       if (!q) return true;
       const tokens = q.split(/\s+/);
@@ -171,19 +286,21 @@ export function useSpanFilter({ runId, spans }: { runId: string; spans: RunSpan[
         );
       });
     });
-  }, [spans, activeState.q, activeState.d, activeState.s, kinds]);
+  }, [spans, activeState.q, activeState.d, activeState.s, kinds, preset, actionableDecisionIds]);
 
   return {
     query: activeState.q, setQuery,
     kinds, toggleKind, setKinds,
     status: activeState.s, setStatus,
     decisionFilter: activeState.d, setDecisionFilter,
+    preset, setPreset,
     reset,
     active:
       activeState.q.trim() !== "" ||
       activeState.k.length > 0 ||
       activeState.s !== "all" ||
-      activeState.d !== "all",
+      activeState.d !== "all" ||
+      preset !== "all",
     filtered,
     summary: { total: spans.length, filtered: filtered.length },
   };

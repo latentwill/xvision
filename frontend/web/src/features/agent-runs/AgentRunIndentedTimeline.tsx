@@ -1,6 +1,7 @@
 // frontend/web/src/features/agent-runs/AgentRunIndentedTimeline.tsx
 import { useMemo } from "react";
 import type { RunSpan } from "@/api/types-agent-runs";
+import { formatDurationUs, spanDurationUs } from "./format-duration";
 import { categoryOf, spanColorForSpan, withAlpha } from "./span-colors";
 
 function depthOf(span: RunSpan, byId: Map<string, RunSpan>): number {
@@ -18,22 +19,12 @@ function ts(iso: string): number {
   return new Date(iso).getTime();
 }
 
-function formatMs(ms: number | null): string {
-  if (ms == null) return "…";
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s`;
-  const total = Math.round(ms / 1000);
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}m${s.toString().padStart(2, "0")}s`;
-}
-
 type Row = {
   span: RunSpan;
   depth: number;
   leftPct: number;
   widthPct: number;
-  durationMs: number | null;
+  durationUs: number | null;
 };
 
 function buildRows(spans: RunSpan[]): Row[] {
@@ -57,7 +48,7 @@ function buildRows(spans: RunSpan[]): Row[] {
       depth: depthOf(span, byId),
       leftPct,
       widthPct: Math.min(100 - leftPct, widthPct),
-      durationMs: span.finished_at ? end - start : null,
+      durationUs: spanDurationUs(span),
     };
   });
 }
@@ -99,7 +90,7 @@ export function AgentRunIndentedTimeline({
       aria-label="span waterfall"
     >
       {rows.map((row) => {
-        const { span, depth, leftPct, widthPct, durationMs } = row;
+        const { span, depth, leftPct, widthPct, durationUs } = row;
         const color = spanColorForSpan(span);
         const selected = span.span_id === selectedSpanId;
         const isError = span.status === "error";
@@ -181,7 +172,7 @@ export function AgentRunIndentedTimeline({
 
             {/* Duration column */}
             <span className="text-text-3 text-right tabular-nums mt-px">
-              {formatMs(durationMs)}
+              {formatDurationUs(durationUs)}
             </span>
           </button>
         );

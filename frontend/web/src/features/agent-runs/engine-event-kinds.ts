@@ -105,6 +105,12 @@ const REGISTRY: Record<string, { family: EngineEventFamily; label: string }> = {
   broker_rule_violation: { family: "order", label: "Broker rule violation" },
   venue_account_snapshot: { family: "order", label: "Venue account snapshot" },
   position_exit: { family: "order", label: "Position exit" },
+  exit_engine_triggered: { family: "order", label: "Exit engine triggered" },
+  execution_policy_applied: { family: "order", label: "Execution policy applied" },
+
+  // ── stage B / ONNX meta-model ──
+  onnx_meta_scored: { family: "filter", label: "ONNX meta scored" },
+  stage_b_veto: { family: "risk", label: "Stage B veto" },
 
   // ── memory ──
   memory_recall: { family: "memory", label: "Memory recall" },

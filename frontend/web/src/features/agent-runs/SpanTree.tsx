@@ -6,25 +6,19 @@
 // on the same `depthOf` walk as AgentRunIndentedTimeline; collapse state
 // lives in the shared trace-dock store (persisted to localStorage) so the
 // operator's expand/collapse choices survive a reload.
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type { RunSpan } from "@/api/types-agent-runs";
 import { formatCostUsd } from "@/lib/format";
 import { useTraceDock } from "@/stores/trace-dock";
+import { formatDurationUs, spanDurationUs } from "./format-duration";
 import { spanColorForSpan, withAlpha } from "./span-colors";
 
 function ts(iso: string): number {
   return new Date(iso).getTime();
 }
 
-function formatMs(ms: number | null): string {
-  if (ms == null) return "…";
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 2 : 1)}s`;
-  const total = Math.round(ms / 1000);
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}m${s.toString().padStart(2, "0")}s`;
-}
+const QUIET_FOLD_THRESHOLD = 4;
+const VIRTUAL_WINDOW_STEP = 250;
 
 /**
  * Pull a cost figure off a span. Real export-backed spans land on
@@ -37,12 +31,62 @@ function costOf(span: RunSpan): number | undefined {
 type TreeRow = {
   span: RunSpan;
   depth: number;
-  durationMs: number | null;
+  durationUs: number | null;
   /** Number of descendants (transitive) under this node within the set. */
   descendantCount: number;
   hasChildren: boolean;
   collapsed: boolean;
 };
+
+type DisplayItem =
+  | { kind: "row"; row: TreeRow }
+  | {
+      kind: "fold";
+      foldKey: string;
+      rows: TreeRow[];
+      firstIdx?: number;
+      lastIdx?: number;
+    };
+
+function isQuietRootDecision(row: TreeRow): boolean {
+  if (row.depth !== 0 || row.hasChildren) return false;
+  if (row.span.kind !== "agent.decision" || row.span.status !== "ok") return false;
+  const action = row.span.attributes?.action;
+  return action === undefined || action === null || action === "hold";
+}
+
+function collapseQuietRuns(rows: TreeRow[], expandedFolds: Set<string>): DisplayItem[] {
+  const out: DisplayItem[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    if (!isQuietRootDecision(rows[i])) {
+      out.push({ kind: "row", row: rows[i] });
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < rows.length && isQuietRootDecision(rows[j])) j += 1;
+    const run = rows.slice(i, j);
+    if (run.length < QUIET_FOLD_THRESHOLD) {
+      for (const r of run) out.push({ kind: "row", row: r });
+    } else {
+      const foldKey = `${run[0].span.span_id}:${run[run.length - 1].span.span_id}`;
+      if (expandedFolds.has(foldKey)) {
+        for (const r of run) out.push({ kind: "row", row: r });
+      } else {
+        out.push({
+          kind: "fold",
+          foldKey,
+          rows: run,
+          firstIdx: run[0].span.decision_idx,
+          lastIdx: run[run.length - 1].span.decision_idx,
+        });
+      }
+    }
+    i = j;
+  }
+  return out;
+}
 
 /**
  * Build the ordered, depth-annotated row list, then prune any row whose
@@ -94,9 +138,7 @@ function buildVisibleRows(
     rows.push({
       span,
       depth,
-      durationMs: span.finished_at
-        ? ts(span.finished_at) - ts(span.started_at)
-        : null,
+      durationUs: spanDurationUs(span),
       descendantCount: descendantCount.get(span.span_id) ?? 0,
       hasChildren,
       collapsed: isCollapsed,
@@ -121,11 +163,32 @@ export function SpanTree({
   const toggleSpanCollapsed = useTraceDock((s) => s.toggleSpanCollapsed);
   const collapseAllSpans = useTraceDock((s) => s.collapseAllSpans);
   const expandAllSpans = useTraceDock((s) => s.expandAllSpans);
+  const [expandedFolds, setExpandedFolds] = useState<Set<string>>(() => new Set());
+  const [visibleLimit, setVisibleLimit] = useState(VIRTUAL_WINDOW_STEP);
 
   const rows = useMemo(
     () => buildVisibleRows(spans, collapsedSpanIds),
     [spans, collapsedSpanIds],
   );
+
+  const displayItems = useMemo(
+    () => collapseQuietRuns(rows, expandedFolds),
+    [rows, expandedFolds],
+  );
+
+  const selectedPosition = useMemo(() => {
+    if (!selectedSpanId) return -1;
+    return displayItems.findIndex(
+      (item) => item.kind === "row" && item.row.span.span_id === selectedSpanId,
+    );
+  }, [displayItems, selectedSpanId]);
+
+  const effectiveLimit = Math.max(
+    visibleLimit,
+    selectedPosition >= 0 ? selectedPosition + 25 : 0,
+  );
+  const windowedItems = displayItems.slice(0, effectiveLimit);
+  const remainingItems = displayItems.length - windowedItems.length;
 
   // The set of nodes that *can* be collapsed — only those with children.
   const collapsibleIds = useMemo(() => {
@@ -177,15 +240,59 @@ export function SpanTree({
         role="tree"
         aria-label="span tree"
       >
-        {rows.map((row) => (
-          <SpanTreeRow
-            key={row.span.span_id}
-            row={row}
-            selected={row.span.span_id === selectedSpanId}
-            onSelect={onSelect}
-            onToggle={toggleSpanCollapsed}
-          />
-        ))}
+        {windowedItems.map((item) =>
+          item.kind === "fold" ? (
+            <button
+              key={`fold:${item.foldKey}`}
+              type="button"
+              data-testid={`span-tree-quiet-fold-${item.foldKey}`}
+              onClick={() =>
+                setExpandedFolds((prev) => {
+                  const next = new Set(prev);
+                  next.add(item.foldKey);
+                  return next;
+                })
+              }
+              className="w-full flex items-center gap-2 px-3 py-1 text-left text-[11px] font-mono text-text-3 hover:bg-surface-elev/60 hover:text-text border-l-2 border-transparent"
+            >
+              <span className="opacity-70">⋯</span>
+              <span>
+                {item.rows.length} quiet bars
+                {item.firstIdx != null && item.lastIdx != null
+                  ? ` (#${item.firstIdx}–#${item.lastIdx})`
+                  : ""}
+              </span>
+              <span className="ml-auto text-[10px] text-gold/80">expand</span>
+            </button>
+          ) : (
+            <SpanTreeRow
+              key={item.row.span.span_id}
+              row={item.row}
+              selected={item.row.span.span_id === selectedSpanId}
+              onSelect={onSelect}
+              onToggle={toggleSpanCollapsed}
+            />
+          ),
+        )}
+        {remainingItems > 0 ? (
+          <div className="flex items-center justify-center gap-3 py-2 border-t border-border-soft text-[11px] font-mono text-text-3">
+            <span>{remainingItems} more rows hidden</span>
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((n) => n + VIRTUAL_WINDOW_STEP)}
+              className="px-2 py-0.5 rounded border border-border hover:text-text"
+            >
+              Show {Math.min(VIRTUAL_WINDOW_STEP, remainingItems)} more
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleLimit(displayItems.length)}
+              className="px-2 py-0.5 rounded border border-border hover:text-gold text-gold"
+            >
+              Show all
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -202,12 +309,13 @@ function SpanTreeRow({
   onSelect: (spanId: string) => void;
   onToggle: (spanId: string) => void;
 }) {
-  const { span, depth, durationMs, descendantCount, hasChildren, collapsed } =
+  const { span, depth, durationUs, descendantCount, hasChildren, collapsed } =
     row;
   const color = spanColorForSpan(span);
   const isError = span.status === "error";
   const isLive = span.status === "in_progress";
   const cost = costOf(span);
+  const durLabel = formatDurationUs(durationUs);
 
   return (
     <div
@@ -303,11 +411,11 @@ function SpanTreeRow({
         <span
           data-testid={`span-tree-rollup-${span.span_id}`}
           className="shrink-0 ml-auto flex items-center gap-1.5 text-[10px] text-text-3 tabular-nums"
-          title={`${color.label} · ${formatMs(durationMs)} · ${span.status} · ${descendantCount} hidden`}
+          title={`${color.label} · ${durLabel} · ${span.status} · ${descendantCount} hidden`}
         >
           <span style={{ color: color.hex }}>{color.label}</span>
           <span className="opacity-40">·</span>
-          <span>{formatMs(durationMs)}</span>
+          <span>{durLabel}</span>
           <span className="opacity-40">·</span>
           <span className={isError ? "text-red-400" : ""}>{span.status}</span>
           {cost != null ? (
@@ -321,7 +429,7 @@ function SpanTreeRow({
         </span>
       ) : (
         <span className="shrink-0 ml-auto text-text-3 text-right tabular-nums text-[10px] mt-px">
-          {formatMs(durationMs)}
+          {durLabel}
         </span>
       )}
     </div>

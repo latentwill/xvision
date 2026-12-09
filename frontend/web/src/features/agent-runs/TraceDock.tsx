@@ -88,6 +88,20 @@ const KNOWN_SPAN_KINDS: ReadonlySet<string> = new Set<SpanKindLike>([
   // RISK GATE pull-quote / color on the trace dock.
   "risk.gate",
   "filter.eval",
+  "regime.eval",
+  "filter.deterministic",
+  "meta.onnx",
+  "stage_b.veto",
+  "execution.policy",
+  "exit.engine",
+  "opti.cycle",
+  "opti.parent",
+  "opti.experiment",
+  "opti.gate",
+  "opti.honesty",
+  "opti.judge",
+  "opti.flywheel",
+  "opti.eval-run",
   "tool.call",
   "tool.validate_input",
   "tool.validate_output",
@@ -153,6 +167,9 @@ export function projectionToRunSpan(p: SpanProjection): RunSpan {
     ...(p.brokerCall !== undefined ? { broker_call: p.brokerCall } : {}),
     ...(p.decisionIdx !== undefined ? { decision_idx: p.decisionIdx } : {}),
     ...(p.errorMessage !== undefined ? { error_message: p.errorMessage } : {}),
+    ...(typeof (p as { durationUs?: number | null }).durationUs === "number"
+      ? { duration_us: (p as { durationUs?: number | null }).durationUs }
+      : {}),
   };
 }
 
@@ -171,6 +188,7 @@ export function TraceDock() {
   const activeRunId = useTraceDock((s) => s.byScope[scope].activeRunId);
   const selectedSpanId = useTraceDock((s) => s.byScope[scope].selectedSpanId);
   const costOverrideUsd = useTraceDock((s) => s.byScope[scope].costOverrideUsd);
+  const focusedDecisionIdx = useTraceDock((s) => s.byScope[scope].focusedDecisionIdx ?? null);
   const setSelectedSpan = (id: string | null) =>
     useTraceDock.getState().setSelectedSpan(scope, id);
   const navigate = useNavigate();
@@ -264,6 +282,17 @@ export function TraceDock() {
 
   // Decisions derived from spans that carry a decision_idx, deduped and sorted.
   const decisions = useMemo(() => deriveDecisions(sourceSpans), [sourceSpans]);
+
+  useEffect(() => {
+    if (focusedDecisionIdx == null) return;
+    const match =
+      sourceSpans.find(
+        (s) => s.decision_idx === focusedDecisionIdx && s.kind === "agent.decision",
+      ) ?? sourceSpans.find((s) => s.decision_idx === focusedDecisionIdx);
+    if (match) {
+      useTraceDock.getState().setSelectedSpan(scope, match.span_id);
+    }
+  }, [focusedDecisionIdx, scope, sourceSpans]);
 
   // F-7 (qa round 7): the Trade quick-filter is enabled iff the run
   // carries at least one broker.call span. When the executor stage
@@ -495,6 +524,7 @@ export function TraceDock() {
         decisionFilter={filter.decisionFilter} setDecisionFilter={filter.setDecisionFilter}
         decisions={decisions}
         total={filter.summary.total} filtered={filter.summary.filtered}
+        preset={filter.preset} setPreset={filter.setPreset}
       />
       <div className="flex items-center gap-3 px-3 h-8 border-b border-border text-[11px] font-mono">
         <span className="text-text-2">TRACE</span>
@@ -730,12 +760,18 @@ export function TraceDock() {
               hiddenInSimpleMode={selectedSpanHiddenInSimple}
               onRequestAdvanced={() => setAdvancedView(true)}
               runSummary={q.data?.summary}
+              allSpans={sourceSpans}
+              onSelectSpan={setSelectedSpan}
+              supervisorNotes={q.data?.supervisor_notes}
               onRerun={(spanId) => {
                 // Phase 4 stub — checkpoint design pending.
                 console.warn("[agent-runs] rerun-from-here — pending checkpoint design", { spanId });
               }}
-              onJumpToDecision={() => {
-                // Phase 2.5.4 will wire cross-link to eval-runs-detail.
+              onJumpToDecision={(_spanId, decisionIdx) => {
+                if (decisionIdx !== undefined) {
+                  useTraceDock.getState().setFocusedDecisionIdx(scope, decisionIdx);
+                  filter.setDecisionFilter(String(decisionIdx));
+                }
               }}
             />
           </div>

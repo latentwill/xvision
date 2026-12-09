@@ -34,6 +34,13 @@ export type SpanCategory =
   // signal, not a lifecycle event.
   | "risk_gate"
   | "filter_eval"
+  // 0.40 deterministic-core + Stage-B + execution/exit span categories
+  | "regime"
+  | "filter"
+  | "meta_onnx"
+  | "stage_b_veto"
+  | "exec_policy"
+  | "exit_engine"
   // WS-8 typed fallback: a span kind we don't recognise lands here instead of
   // being silently bucketed into `supervisor` (which read as a confident
   // "SUPER" badge). An `unknown`-category row still renders — it just shows the
@@ -82,8 +89,15 @@ export const CATEGORY_STYLES: Record<SpanCategory, CategoryStyle> = {
   unknown:    { hex: "#64748b", label: "EVENT" },
   // WS-13: risk.gate rows share the engine-event risk family tone so a
   // veto reads consistently across engine.event and span surfaces.
-  risk_gate:  { hex: "#f87171", label: "RISK" },
-  filter_eval:{ hex: "#2dd4bf", label: "FLTR" },
+  risk_gate:    { hex: "#f87171", label: "RISK" },
+  filter_eval:  { hex: "#2dd4bf", label: "FLTR" },
+  // 0.40 deterministic-core + Stage-B + execution/exit swatches
+  regime:       { hex: "#c084fc", label: "REGIM" },
+  filter:       { hex: "#34d399", label: "FILTR" },
+  meta_onnx:    { hex: "#2dd4bf", label: "ONNX" },
+  stage_b_veto: { hex: "#f59e0b", label: "VETO" },
+  exec_policy:  { hex: "#60a5fa", label: "EXEC" },
+  exit_engine:  { hex: "#fb7185", label: "EXIT" },
 };
 
 /**
@@ -128,6 +142,12 @@ export function categoryOf(kind: SpanKind): SpanCategory {
   // red family — never let it fall into the unknown bucket.
   if (kind === "risk.gate") return "risk_gate";
   if (kind === "filter.eval") return "filter_eval";
+  if (kind === "regime.eval") return "regime";
+  if (kind === "filter.deterministic") return "filter";
+  if (kind === "meta.onnx") return "meta_onnx";
+  if (kind === "stage_b.veto") return "stage_b_veto";
+  if (kind === "execution.policy") return "exec_policy";
+  if (kind === "exit.engine") return "exit_engine";
   if (kind === "broker.call") return "broker";
   if (kind === "artifact.write") return "artifact";
   // WS-11a OPTI scope: the autooptimizer cycle trace rows. The cycle root gets

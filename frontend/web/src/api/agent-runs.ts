@@ -30,6 +30,7 @@ import type {
   RetentionMode,
   RunSpan,
   RunStatus,
+  SupervisorNote,
 } from "./types-agent-runs";
 
 const MOCK_BY_ID: Record<string, AgentRunDetail> = {
@@ -193,6 +194,10 @@ function flattenExportSpans(
     // fall back to broker `idempotency_key`, or inherit from an enclosing decision span.
     const directDecisionIdx = decisionIdxFromAttributes(attrs);
     const decisionIdx = directDecisionIdx ?? inheritedDecisionIdx;
+    const durationUs =
+      typeof raw.duration_us === "number" && Number.isFinite(raw.duration_us)
+        ? raw.duration_us
+        : undefined;
     out.push({
       span_id: id,
       parent_span_id: asNullableString(raw.parent_span_id),
@@ -200,6 +205,7 @@ function flattenExportSpans(
       kind,
       started_at: asString(raw.started_at),
       finished_at: asNullableString(raw.ended_at ?? raw.finished_at),
+      ...(durationUs !== undefined ? { duration_us: durationUs } : {}),
       status: spanStatus(raw),
       attributes: attrs,
       ...(errorMessage ? { error_message: errorMessage } : {}),
@@ -440,6 +446,21 @@ function normalizeAgentRunExport(payload: Record<string, unknown>): AgentRunDeta
     spans.filter((s) => s.status === "error").length +
     (status === "failed" || status === "agent_failure" ? 1 : 0);
 
+  const supervisorNotesRaw = Array.isArray(payload.supervisor_notes)
+    ? payload.supervisor_notes
+    : [];
+  const supervisorNotes: SupervisorNote[] = supervisorNotesRaw
+    .filter(isObject)
+    .map((row) => ({
+      id: asString(row.id),
+      ...(typeof row.run_id === "string" ? { run_id: row.run_id } : {}),
+      role: asString(row.role, "supervisor"),
+      content: asString(row.content),
+      severity: asString(row.severity, "info"),
+      created_at: asString(row.created_at),
+    }))
+    .filter((note) => note.id.length > 0 && note.content.length > 0);
+
   return {
     summary: {
       run_id: asString(payload.run_id),
@@ -496,6 +517,7 @@ function normalizeAgentRunExport(payload: Record<string, unknown>): AgentRunDeta
         finished_at: span?.finished_at ?? null,
       };
     }),
+    ...(supervisorNotes.length > 0 ? { supervisor_notes: supervisorNotes } : {}),
   };
 }
 

@@ -187,6 +187,7 @@ export function AgentRunDetailRoute() {
             decisionFilter={filter.decisionFilter} setDecisionFilter={filter.setDecisionFilter}
             decisions={decisions}
             total={filter.summary.total} filtered={filter.summary.filtered}
+            preset={filter.preset} setPreset={filter.setPreset}
           />
           <div
             role="group"
@@ -254,6 +255,9 @@ export function AgentRunDetailRoute() {
               hiddenInSimpleMode={selectedSpanHiddenInSimple}
               onRequestAdvanced={() => setAdvancedView(true)}
               runSummary={detail.summary}
+              allSpans={detail.spans}
+              onSelectSpan={setSelectedSpanId}
+              supervisorNotes={detail.supervisor_notes}
               onRerun={(spanId) => {
                 // Phase 4 stub — checkpoint design pending.
                 console.warn("[agent-runs] rerun-from-here — pending checkpoint design", { spanId });

@@ -99,6 +99,13 @@ export type SpanKind =
   // to hold (2026-08-24 campaign postmortem).
   | "risk.gate"
   | "filter.eval"
+  // 0.40 deterministic-core + Stage-B + execution/exit spans
+  | "regime.eval"
+  | "filter.deterministic"
+  | "meta.onnx"
+  | "stage_b.veto"
+  | "execution.policy"
+  | "exit.engine"
   | "engine.event";
 
 /**
@@ -152,6 +159,8 @@ export type RunSpan = {
   kind: SpanKind;
   started_at: string; // ISO
   finished_at: string | null; // ISO, null = in-flight
+  /** Backend-recorded elapsed duration in microseconds (sub-ms accurate). */
+  duration_us?: number | null;
   status: SpanStatus;
   attributes: Record<string, unknown>;
   /**
@@ -399,11 +408,21 @@ export type AgentRunSummary = {
   accounting?: AgentRunAccounting | null;
 };
 
+export type SupervisorNote = {
+  id: string;
+  run_id?: string;
+  role: string;
+  content: string;
+  severity: string;
+  created_at: string;
+};
+
 export type AgentRunDetail = {
   summary: AgentRunSummary;
   spans: RunSpan[];
   model_calls: ModelCall[];
   tool_calls: ToolCall[];
+  supervisor_notes?: SupervisorNote[];
 };
 
 // ---------------------------------------------------------------------------

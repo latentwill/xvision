@@ -38,6 +38,7 @@ type ScopeState = {
   selectedSpanId: string | null;
   mode: DockMode;
   costOverrideUsd: number | null;
+  focusedDecisionIdx?: number | null;
 };
 
 /**
@@ -146,6 +147,7 @@ type Actions = {
   toggle: () => void;
   minimize: () => void;
   setSelectedSpan: (scope: TraceScope, id: string | null) => void;
+  setFocusedDecisionIdx: (scope: TraceScope, idx: number | null) => void;
   /**
    * Point `scope`'s dock at `id` in `mode`. Resets that scope's
    * selection + cost override (so per-run state never leaks across
@@ -199,6 +201,7 @@ function freshScopeState(): ScopeState {
     selectedSpanId: null,
     mode: "post-hoc",
     costOverrideUsd: null,
+    focusedDecisionIdx: null,
   };
 }
 
@@ -369,6 +372,13 @@ export const useTraceDock = create<State & Actions>((set, get) => ({
         [scope]: { ...s.byScope[scope], selectedSpanId: id },
       },
     })),
+  setFocusedDecisionIdx: (scope, idx) =>
+    set((s) => ({
+      byScope: {
+        ...s.byScope,
+        [scope]: { ...s.byScope[scope], focusedDecisionIdx: idx },
+      },
+    })),
   setActiveRun: (scope, id, mode) =>
     set((s) => ({
       // Only the targeted scope's slice is rebuilt; the other scope is
@@ -381,6 +391,7 @@ export const useTraceDock = create<State & Actions>((set, get) => ({
           selectedSpanId: null,
           mode,
           costOverrideUsd: null,
+          focusedDecisionIdx: null,
         },
       },
       // Streaming stays shared (one live stream at a time) but still

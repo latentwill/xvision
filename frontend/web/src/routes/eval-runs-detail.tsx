@@ -1031,7 +1031,8 @@ function DecisionsCard({
   status: string;
   errorMsg: string | null | undefined;
 }) {
-  const [focusedIdx, setFocusedIdx] = useState<number | null>(null);
+  const storeFocusedIdx = useTraceDock((s) => s.byScope.eval.focusedDecisionIdx ?? null);
+  const focusedIdx = storeFocusedIdx;
   const decisions = useMemo(() => toTimelineDecisions(rows), [rows]);
 
   if (rows.length === 0) {
@@ -1083,11 +1084,13 @@ function DecisionsCard({
     );
   }
 
-  // Local focus is the page-level decision-jump handler. The trace-dock
-  // decision filter is not wired yet (see TODO in agent-run observability), so
-  // jumping highlights the row + density tick in place rather than cross-
-  // filtering the dock. Clicking the focused row again clears the focus.
-  const onJump = (i: number) => setFocusedIdx((cur) => (cur === i ? null : i));
+  // Bi-directional link: clicking a decision row highlights it in the table
+  // AND focuses the matching decision span in the eval trace dock; jumping from
+  // SpanInspector ("Jump to decision #N") sets focusedDecisionIdx and scrolls here.
+  const onJump = (i: number) => {
+    const next = storeFocusedIdx === i ? null : i;
+    useTraceDock.getState().setFocusedDecisionIdx("eval", next);
+  };
 
   return (
     <DecisionsTable

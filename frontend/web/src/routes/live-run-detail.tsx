@@ -292,6 +292,9 @@ export function LiveRunDetailRoute() {
               // re-run affordance has no meaning on a live-money run.
               isLive={true}
               runSummary={summary}
+              allSpans={q.data?.spans}
+              onSelectSpan={setSelectedSpanId}
+              supervisorNotes={q.data?.supervisor_notes}
               onRerun={() => {
                 /* locked on live runs */
               }}

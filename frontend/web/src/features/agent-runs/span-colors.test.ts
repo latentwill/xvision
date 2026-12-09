@@ -67,6 +67,12 @@ const ALL_SPAN_KINDS: SpanKind[] = [
   "opti.eval-run",
   "risk.gate",
   "filter.eval",
+  "regime.eval",
+  "filter.deterministic",
+  "meta.onnx",
+  "stage_b.veto",
+  "execution.policy",
+  "exit.engine",
   "engine.event",
 ];
 

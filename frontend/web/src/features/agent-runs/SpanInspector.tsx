@@ -7,6 +7,7 @@ import type {
   BrokerCallDetail,
   RetentionMode,
   RunSpan,
+  SupervisorNote,
 } from "@/api/types-agent-runs";
 import { TrajectoryModePill } from "./TrajectoryModeBadge";
 import { agentRunKeys, fetchAgentRunBlob } from "@/api/agent-runs";
@@ -15,8 +16,17 @@ import { useTraceDock } from "@/stores/trace-dock";
 import { useCurrentTraceScope } from "./use-trace-scope";
 import { engineEventKindOf, spanColorForSpan, withAlpha } from "./span-colors";
 import { engineEventLabelOf } from "./engine-event-kinds";
+import { formatDurationUs } from "./format-duration";
 import { PullQuote } from "./PullQuote";
 import { formatTraceLabel } from "./trace-labels";
+import { DecisionOutcomeCard } from "./cards/DecisionOutcomeCard";
+import { DecisionPipelineStepper } from "./cards/DecisionPipelineStepper";
+import { ExecutionPolicyCard } from "./cards/ExecutionPolicyCard";
+import { ExitEngineCard } from "./cards/ExitEngineCard";
+import { FilterDeterministicCard } from "./cards/FilterDeterministicCard";
+import { OnnxMetaCard } from "./cards/OnnxMetaCard";
+import { RegimeEvalCard } from "./cards/RegimeEvalCard";
+import { StageBVetoCard } from "./cards/StageBVetoCard";
 import { useQueryClient } from "@tanstack/react-query";
 
 type SpanInspectorProps = {
@@ -54,6 +64,12 @@ type SpanInspectorProps = {
    * `setAdvancedView(true)` action by the dock owners.
    */
   onRequestAdvanced?: () => void;
+  /** Full span list for cross-stage decision pipeline stepping & outcome lookup. */
+  allSpans?: RunSpan[];
+  /** Jump inspector selection to another span (e.g. a stage inside DecisionPipelineStepper). */
+  onSelectSpan?: (spanId: string) => void;
+  /** Run-level supervisor/risk notes rendered inline on agent.run spans. */
+  supervisorNotes?: SupervisorNote[];
 };
 
 /**
@@ -273,6 +289,9 @@ export function SpanInspector({
   hiddenInSimpleMode = false,
   onRequestAdvanced,
   runSummary,
+  allSpans,
+  onSelectSpan,
+  supervisorNotes,
 }: SpanInspectorProps) {
   const color = spanColorForSpan(span);
   const ms = durationMs(span);
@@ -388,9 +407,57 @@ export function SpanInspector({
           // open was rewritten to hold.
           <PullQuote
             label="RISK GATE"
-            body={span.error_message}
+            body={<RiskGateBody raw={span.error_message} />}
             accent="var(--warn)"
             glyph="i"
+          />
+        ) : null}
+        {span.kind === "meta.onnx" ? (
+          <PullQuote
+            label="ONNX META GATE"
+            accent={color.hex}
+            glyph="◈"
+            body={<OnnxMetaCard attrs={span.attributes} durationUs={span.duration_us} />}
+          />
+        ) : null}
+        {span.kind === "stage_b.veto" ? (
+          <PullQuote
+            label="STAGE-B VETO"
+            accent={color.hex}
+            glyph="⚖"
+            body={<StageBVetoCard attrs={span.attributes} durationUs={span.duration_us} />}
+          />
+        ) : null}
+        {span.kind === "execution.policy" ? (
+          <PullQuote
+            label="EXECUTION POLICY"
+            accent={color.hex}
+            glyph="⚡"
+            body={<ExecutionPolicyCard attrs={span.attributes} />}
+          />
+        ) : null}
+        {span.kind === "exit.engine" ? (
+          <PullQuote
+            label="EXIT ENGINE"
+            accent={color.hex}
+            glyph="⏏"
+            body={<ExitEngineCard attrs={span.attributes} />}
+          />
+        ) : null}
+        {span.kind === "regime.eval" ? (
+          <PullQuote
+            label="REGIME EVAL"
+            accent={color.hex}
+            glyph="∿"
+            body={<RegimeEvalCard attrs={span.attributes} />}
+          />
+        ) : null}
+        {span.kind === "filter.deterministic" || span.kind === "filter.eval" ? (
+          <PullQuote
+            label="DETERMINISTIC FILTER"
+            accent={color.hex}
+            glyph="▽"
+            body={<FilterDeterministicCard attrs={span.attributes} />}
           />
         ) : null}
         {span.kind === "broker.call" && span.broker_call ? (
@@ -422,18 +489,52 @@ export function SpanInspector({
           />
         ) : null}
         {span.kind === "agent.decision" ? (
-          // QA30: decision spans previously rendered empty. The engine
-          // now stamps the entry-state snapshot (asset, bar_ts,
-          // mark_price, position_pre) into `attributes_json` at span
-          // open so the inspector has something to show even when the
-          // close-time payload (action, fill, position_post) hasn't
-          // been folded onto the row yet — that flows through the
-          // separate `decision_completed` engine event.
+          <>
+            {allSpans && allSpans.length > 0 ? (
+              <DecisionPipelineStepper
+                decisionSpan={span}
+                allSpans={allSpans}
+                onSelectSpan={onSelectSpan}
+              />
+            ) : null}
+            <PullQuote
+              label="DECISION"
+              accent={color.hex}
+              glyph="◆"
+              body={
+                <>
+                  <DecisionSpanDetailRows attrs={span.attributes} />
+                  <DecisionOutcomeCard decisionSpan={span} allSpans={allSpans} />
+                </>
+              }
+            />
+          </>
+        ) : null}
+        {(span.kind === "decision.reasoning" || span.kind === "model.reasoning") &&
+        !span.response &&
+        (typeof span.attributes.reasoning === "string" ||
+          typeof span.attributes.reasoning_payload_ref === "string" ||
+          typeof span.attributes.payload_ref === "string") ? (
           <PullQuote
-            label="DECISION"
+            label="REASONING"
             accent={color.hex}
-            glyph="◆"
-            body={<DecisionSpanDetailRows attrs={span.attributes} />}
+            glyph="∴"
+            body={
+              typeof span.attributes.reasoning === "string" ? (
+                <pre className="m-0 whitespace-pre-wrap text-[11px] font-mono text-text-2">
+                  {span.attributes.reasoning}
+                </pre>
+              ) : (
+                <PayloadRefDetails
+                  runId={activeRunId}
+                  payloadRef={String(
+                    span.attributes.reasoning_payload_ref ?? span.attributes.payload_ref,
+                  )}
+                  label="Load chain-of-thought"
+                  testIdPrefix="span-inspector-reasoning-ref"
+                />
+              )
+            }
           />
         ) : null}
         {span.kind === "engine.event" ? (
@@ -670,6 +771,40 @@ export function SpanInspector({
           </div>
         ) : null}
 
+        {span.kind === "agent.run" && supervisorNotes && supervisorNotes.length > 0 ? (
+          <div className="mb-3" data-testid="span-inspector-supervisor-notes">
+            <div className="text-[9px] font-mono tracking-[0.18em] text-text-3 mb-1">
+              SUPERVISOR NOTES ({supervisorNotes.length})
+            </div>
+            <div className="space-y-1.5">
+              {supervisorNotes.map((note) => {
+                const tone =
+                  note.severity === "error"
+                    ? "var(--danger)"
+                    : note.severity === "warn"
+                      ? "var(--warn)"
+                      : "var(--text-3)";
+                return (
+                  <div
+                    key={note.id}
+                    className="rounded border border-border-soft bg-surface-elev/60 px-2 py-1.5 text-[11px] font-mono"
+                  >
+                    <div className="flex items-center gap-2 text-[9px] uppercase tracking-[0.14em] mb-0.5">
+                      <span style={{ color: tone }}>{note.severity}</span>
+                      <span className="text-text-3">·</span>
+                      <span className="text-text-2">{note.role}</span>
+                      <span className="ml-auto text-text-4 normal-case tabular-nums">
+                        {note.created_at.slice(11, 19)}
+                      </span>
+                    </div>
+                    <div className="text-text-2 whitespace-pre-wrap break-words">{note.content}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
         {simpleMode ? (
           // Simple-mode collapse (F-7). One line derived from the
           // typed projection of F-2's SpanAttributes bag. Operators
@@ -706,7 +841,16 @@ export function SpanInspector({
             <div className="text-[9px] font-mono tracking-[0.18em] text-text-3 mb-1">FIELDS</div>
             <Row k="span.id" v={span.span_id} />
             <Row k="kind" v={span.kind} />
-            <Row k="duration" v={ms != null ? formatDuration(ms) : "—"} />
+            <Row
+              k="duration"
+              v={
+                span.duration_us != null
+                  ? formatDurationUs(span.duration_us)
+                  : ms != null
+                    ? formatDuration(ms)
+                    : "—"
+              }
+            />
             <Row k="start" v={span.started_at} />
             {span.provider ? <Row k="provider" v={span.provider} /> : null}
             {span.model ? <Row k="model" v={span.model} tone="gold" /> : null}
@@ -1004,4 +1148,30 @@ function EngineEventDetail({ span }: { span: RunSpan }) {
       ) : null}
     </div>
   );
+}
+
+function RiskGateBody({ raw }: { raw: string }) {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const entries = Object.entries(parsed as Record<string, unknown>);
+      if (entries.length > 0) {
+        return (
+          <dl className="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 text-[11px] font-mono">
+            {entries.map(([k, v]) => (
+              <div key={k} className="contents">
+                <dt className="text-text-3">{k}</dt>
+                <dd className="text-text break-words">
+                  {typeof v === "string" ? v : JSON.stringify(v)}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        );
+      }
+    }
+  } catch {
+    // Plain text risk-gate string — render verbatim below.
+  }
+  return <span className="whitespace-pre-wrap break-words">{raw}</span>;
 }

@@ -2,7 +2,7 @@
 import type { Dispatch, SetStateAction } from "react";
 import { DecisionJump, type DecisionRef } from "./DecisionJump";
 import { CATEGORY_STYLES, type SpanCategory } from "./span-colors";
-import type { StatusFilter } from "./use-span-filter";
+import type { StatusFilter, TracePreset } from "./use-span-filter";
 
 // QA round 7, F-7: the `supervisor` (SUPER) chip is removed — no
 // operator workflow filtered on it. Supervisor-category spans
@@ -14,7 +14,29 @@ import type { StatusFilter } from "./use-span-filter";
 // QA30: `decision` chip added between agent and model — operators
 // want the three primary span kinds (decision / tool / model) first-class
 // on the filter row.
-const KIND_ORDER: SpanCategory[] = ["agent", "decision", "model", "tool", "broker", "artifact"];
+const KIND_ORDER: SpanCategory[] = [
+  "agent",
+  "decision",
+  "model",
+  "tool",
+  "broker",
+  "artifact",
+  "regime",
+  "filter",
+  "meta_onnx",
+  "stage_b_veto",
+  "exec_policy",
+  "exit_engine",
+];
+
+const PRESET_OPTIONS: Array<{ value: TracePreset; label: string }> = [
+  { value: "all", label: "All Bars" },
+  { value: "actionable", label: "Actionable" },
+  { value: "stage_b", label: "Stage-B Wakeups" },
+  { value: "onnx_vetoes", label: "ONNX & Vetoes" },
+  { value: "exits_fills", label: "Exits & Fills" },
+  { value: "anomalies", label: "Anomalies" },
+];
 
 const STATUS_DEF: Array<{ k: StatusFilter; glyph: string; tint: string; bg: string; bd: string }> = [
   { k: "green", glyph: "✓", tint: "var(--gold)",   bg: "var(--gold-bg)",         bd: "var(--gold-soft)" },
@@ -30,6 +52,8 @@ export function FilterBar({
   decisionFilter, setDecisionFilter,
   decisions,
   total, filtered,
+  preset,
+  setPreset,
 }: {
   query: string;
   setQuery: Dispatch<SetStateAction<string>> | ((v: string) => void);
@@ -42,10 +66,12 @@ export function FilterBar({
   decisions: DecisionRef[];
   total: number;
   filtered: number;
+  preset?: TracePreset;
+  setPreset?: (p: TracePreset) => void;
 }) {
   return (
     <div
-      className="h-9 px-2 flex items-center gap-2 shrink-0 overflow-hidden"
+      className="h-9 px-2 flex items-center gap-2 shrink-0 overflow-x-auto overflow-y-hidden"
       style={{ borderBottom: "1px solid var(--border)", background: "var(--surface-elev)" }}
     >
       <div
@@ -126,6 +152,22 @@ export function FilterBar({
       <div className="w-px h-4 shrink-0" style={{ background: "var(--border)" }} />
 
       <DecisionJump value={decisionFilter} onChange={setDecisionFilter} decisions={decisions} />
+
+      {setPreset ? (
+        <select
+          aria-label="trace filter preset"
+          data-testid="trace-filter-preset"
+          value={preset ?? "all"}
+          onChange={(e) => setPreset(e.target.value as TracePreset)}
+          className="h-6 px-1.5 text-[10px] font-mono bg-bg text-text-2 rounded border border-border outline-none shrink-0"
+        >
+          {PRESET_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      ) : null}
 
       <div className="ml-auto text-[10px] font-mono text-text-3 tabular-nums pr-1 shrink-0 whitespace-nowrap">
         <span className="text-text">{filtered}</span>
