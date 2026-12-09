@@ -100,6 +100,7 @@ pub async fn run(
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: format!("xvn-spot-{symbol}"),
+        execution_hint: None,
     };
 
     let label = if mode == ByrealSpotMode::Live {

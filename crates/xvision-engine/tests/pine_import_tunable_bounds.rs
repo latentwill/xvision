@@ -105,6 +105,8 @@ fn non_pine_strategy_omits_tunable_bounds_key() {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
 
     let serialized = serde_json::to_string(&strategy).unwrap();
@@ -167,6 +169,8 @@ fn strategy_round_trips_with_tunable_bounds() {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: bounds.clone(),
+        exit_policy: None,
+        execution_policy: None,
     };
 
     let json_str = serde_json::to_string(&strategy).unwrap();
@@ -236,6 +240,8 @@ fn from_markdown_preserves_tunable_bounds() {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: bounds.clone(),
+        exit_policy: None,
+        execution_policy: None,
     };
 
     let md = to_markdown(&strategy);

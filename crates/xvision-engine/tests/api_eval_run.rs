@@ -99,6 +99,8 @@ async fn save_test_strategy(ctx: &ApiContext, strategy_id: &str) -> Strategy {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
     let store = FilesystemStore::new(ctx.xvn_home.join("strategies"));
     store.save(&strategy).await.unwrap();
@@ -697,6 +699,8 @@ async fn save_openrouter_strategy_with_agent_ref(ctx: &ApiContext, strategy_id: 
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
     let store = FilesystemStore::new(ctx.xvn_home.join("strategies"));
     store.save(&strategy).await.unwrap();

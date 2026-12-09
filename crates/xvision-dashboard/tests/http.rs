@@ -177,6 +177,8 @@ async fn strategies_list_returns_seeded_strategy() {
             acknowledge_no_filter: false,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         })
         .await
         .unwrap();
@@ -1419,6 +1421,8 @@ async fn strategy_chart_returns_empty_run_series_for_unused_strategy() {
             acknowledge_no_filter: false,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         })
         .await
         .unwrap();

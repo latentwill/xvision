@@ -15,6 +15,7 @@ async fn bybit_paper_surface_buy_records_correct_symbol() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "test-buy-btc".to_string(),
+        execution_hint: None,
     };
     surface
         .submit_order(req)
@@ -39,6 +40,7 @@ async fn bybit_paper_surface_sell_records_correct_symbol() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "test-sell-eth".to_string(),
+        execution_hint: None,
     };
     surface
         .submit_order(req)

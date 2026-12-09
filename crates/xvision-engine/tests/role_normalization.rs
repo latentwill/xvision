@@ -67,6 +67,8 @@ fn fixture_strategy_with_agents(agents: Vec<AgentRef>, pipeline: PipelineDef) ->
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     }
 }
 

@@ -137,6 +137,8 @@ fn fixture_strategy(agents: Vec<AgentRef>, cadence: u32) -> Strategy {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     }
 }
 

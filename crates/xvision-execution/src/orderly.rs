@@ -264,6 +264,22 @@ pub trait OrderlyApi: Send + Sync {
         reduce_only: Option<bool>,
     ) -> Result<OrderlyOrder, ExecutorError>;
 
+    /// Submit a maker limit (`POST_ONLY` or `LIMIT`) order to Orderly `/v1/order`.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_limit_order(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        quantity: f64,
+        _price: f64,
+        _post_only: bool,
+        client_order_id: Option<String>,
+        reduce_only: Option<bool>,
+    ) -> Result<OrderlyOrder, ExecutorError> {
+        self.create_order(symbol, side, quantity, client_order_id, reduce_only)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn create_algo_order(
         &self,
@@ -506,6 +522,43 @@ impl OrderlyApi for ReqwestOrderlyApi {
         // Fetch full order details immediately after creation.
         let order = self.get_order(order_id).await?;
         Ok(order)
+    }
+
+    async fn create_limit_order(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        quantity: f64,
+        price: f64,
+        post_only: bool,
+        client_order_id: Option<String>,
+        reduce_only: Option<bool>,
+    ) -> Result<OrderlyOrder, ExecutorError> {
+        let side_str = match side {
+            OrderSide::Buy => "BUY",
+            OrderSide::Sell => "SELL",
+        };
+        let order_type = if post_only { "POST_ONLY" } else { "LIMIT" };
+        let mut body = serde_json::json!({
+            "symbol": symbol,
+            "order_type": order_type,
+            "side": side_str,
+            "order_quantity": quantity,
+            "order_price": price,
+        });
+        if let Some(id) = &client_order_id {
+            body["client_order_id"] = serde_json::Value::String(id.clone());
+        }
+        if let Some(ro) = reduce_only {
+            body["reduce_only"] = serde_json::Value::Bool(ro);
+        }
+        let body_str =
+            serde_json::to_string(&body).map_err(|e| ExecutorError::Internal(format!("json: {e}")))?;
+        let resp = self
+            .signed_request(reqwest::Method::POST, "/v1/order", Some(&body_str))
+            .await?;
+        let env: OkEnvelope<CreateOrderData> = Self::parse_response(resp).await?;
+        self.get_order(env.data.order_id).await
     }
 
     async fn create_algo_order(

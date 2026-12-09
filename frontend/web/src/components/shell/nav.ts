@@ -19,6 +19,7 @@ export type NavItem = {
 export const PRIMARY_NAV: NavItem[] = [
   { to: "/", label: "Dashboard", icon: "home", summary: "Workspace status at a glance" },
   { to: "/strategies", label: "Strategies", icon: "chart", summary: "Manage strategies" },
+  { to: "/regime-router", label: "Regime Router", icon: "branch", summary: "5-component portfolio regime router" },
   { to: "/agents", label: "Agents", icon: "user", summary: "Reusable agent templates" },
   { to: "/scenarios", label: "Scenarios", icon: "list", summary: "Browse and create eval scenarios" },
   { to: "/charts", label: "Charts", icon: "chartPie", summary: "Market charts & chart lab" },

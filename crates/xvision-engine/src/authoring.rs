@@ -304,6 +304,8 @@ pub async fn create_blank_strategy(
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
     let mut warnings = every_bar_warning(&draft).map(|w| vec![w]).unwrap_or_default();
     if let Some(w) = high_position_size_warning(&draft) {

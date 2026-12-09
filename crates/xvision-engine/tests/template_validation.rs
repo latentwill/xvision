@@ -77,6 +77,8 @@ fn template_to_strategy(t: &AgentTemplate) -> Strategy {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     }
 }
 

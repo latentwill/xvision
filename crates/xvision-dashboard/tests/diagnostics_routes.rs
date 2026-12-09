@@ -104,6 +104,8 @@ async fn seed_strategy(tmp: &TempDir, strategy_id: &str, agent_id: &str, require
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         })
         .await
         .unwrap();

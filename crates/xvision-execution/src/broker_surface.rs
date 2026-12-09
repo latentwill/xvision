@@ -93,6 +93,22 @@ pub enum Side {
     Sell,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokerOrderKind {
+    Market,
+    Limit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OrderExecutionHint {
+    pub order_kind: BrokerOrderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_price: Option<f64>,
+    #[serde(default)]
+    pub post_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OrderRequest {
     pub asset: String,
@@ -111,6 +127,10 @@ pub struct OrderRequest {
     /// Echoed to the broker as `client_order_id`. Brokers dedupe on this so
     /// duplicate retries collapse to a single fill.
     pub idempotency_key: String,
+    /// Optional execution-policy hint selecting maker limit (post-only) vs
+    /// taker market execution on perpetual venues (Aster, Orderly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_hint: Option<OrderExecutionHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -961,12 +981,35 @@ impl<A: OrderlyApi> BrokerSurface for OrderlyLiveSurface<A> {
             Side::Sell => OrderlyOrderSide::Sell,
         };
 
-        // Entry market order; client_order_id = idempotency key.
-        let entry = self
-            .api
-            .create_order(&symbol, side, qty, Some(req.idempotency_key.clone()), None)
-            .await
-            .map_err(|e| anyhow::anyhow!("orderly create_order: {e}"))?;
+        // Entry order: maker limit (POST_ONLY / LIMIT) when execution_hint
+        // requests a passive limit with positive price; otherwise market.
+        let entry = match req.execution_hint.as_ref() {
+            Some(hint) if hint.order_kind == BrokerOrderKind::Limit => {
+                let raw_px = hint.limit_price.unwrap_or(req.reference_price_usd);
+                anyhow::ensure!(
+                    raw_px.is_finite() && raw_px > 0.0,
+                    "orderly limit order requires positive limit_price"
+                );
+                let limit_px = (raw_px * 100.0).round() / 100.0;
+                self.api
+                    .create_limit_order(
+                        &symbol,
+                        side,
+                        qty,
+                        limit_px,
+                        hint.post_only,
+                        Some(req.idempotency_key.clone()),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("orderly create_limit_order: {e}"))?
+            }
+            _ => self
+                .api
+                .create_order(&symbol, side, qty, Some(req.idempotency_key.clone()), None)
+                .await
+                .map_err(|e| anyhow::anyhow!("orderly create_order: {e}"))?,
+        };
         let filled = self.await_fill(entry.order_id).await?;
         let fill_price = filled.average_executed_price;
         let fill_qty = filled.executed_quantity.unwrap_or(0.0);
@@ -1209,6 +1252,13 @@ mod orderly_live_surface_tests {
         reduce_only: Option<bool>,
     }
 
+    #[derive(Debug, Clone)]
+    struct MockLimitCall {
+        symbol: String,
+        price: f64,
+        post_only: bool,
+    }
+
     #[derive(Default)]
     struct MockApi {
         account: Option<OrderlyAccount>,
@@ -1218,6 +1268,7 @@ mod orderly_live_surface_tests {
         create_err: Option<String>,
         algo_err: Option<String>,
         created: Mutex<Vec<CreateCall>>,
+        created_limits: Mutex<Vec<MockLimitCall>>,
         algos: Mutex<Vec<AlgoCall>>,
     }
 
@@ -1234,6 +1285,33 @@ mod orderly_live_surface_tests {
             if let Some(msg) = &self.create_err {
                 return Err(ExecutorError::Rejected(msg.clone()));
             }
+            self.created.lock().unwrap().push(CreateCall {
+                symbol: symbol.to_string(),
+                side,
+                quantity,
+                client_order_id,
+            });
+            Ok(self.create_result.clone().expect("create_result fixture"))
+        }
+
+        async fn create_limit_order(
+            &self,
+            symbol: &str,
+            side: OrderlyOrderSide,
+            quantity: f64,
+            price: f64,
+            post_only: bool,
+            client_order_id: Option<String>,
+            _reduce_only: Option<bool>,
+        ) -> Result<OrderlyOrder, ExecutorError> {
+            if let Some(msg) = &self.create_err {
+                return Err(ExecutorError::Rejected(msg.clone()));
+            }
+            self.created_limits.lock().unwrap().push(MockLimitCall {
+                symbol: symbol.to_string(),
+                price,
+                post_only,
+            });
             self.created.lock().unwrap().push(CreateCall {
                 symbol: symbol.to_string(),
                 side,
@@ -1320,6 +1398,7 @@ mod orderly_live_surface_tests {
             stop_loss_pct: Some(2.0),
             take_profit_pct: Some(5.0),
             idempotency_key: "cycle-abc".into(),
+            execution_hint: None,
         }
     }
 
@@ -1458,6 +1537,30 @@ mod orderly_live_surface_tests {
         let class = classify_broker_error_message(&format!("{err:#}"));
         assert_eq!(class, BrokerErrorClass::UnsupportedAsset);
         assert!(surface.api.created.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn orderly_surface_routes_maker_limit_post_only_when_hinted() {
+        let mut api = MockApi::default();
+        api.create_result = Some(filled_order(99, 0.1, 49995.0));
+        api.get_result = api.create_result.clone();
+        let surface = OrderlyLiveSurface::with_api(api);
+        let mut req = buy_req(0.1);
+        req.reference_price_usd = 50_000.0;
+        req.stop_loss_pct = None;
+        req.take_profit_pct = None;
+        req.execution_hint = Some(OrderExecutionHint {
+            order_kind: BrokerOrderKind::Limit,
+            limit_price: Some(49995.33),
+            post_only: true,
+        });
+        let conf = surface.submit_order(req).await.expect("limit submit ok");
+        assert_eq!(conf.fill_price, Some(49995.0));
+        let limits = surface.api.created_limits.lock().unwrap();
+        assert_eq!(limits.len(), 1);
+        assert_eq!(limits[0].symbol, "PERP_BTC_USDC");
+        assert!((limits[0].price - 49995.33).abs() < 1e-6);
+        assert!(limits[0].post_only);
     }
 
     #[tokio::test]
@@ -1648,6 +1751,7 @@ mod venue_identity_tests {
                 stop_loss_pct: None,
                 take_profit_pct: None,
                 idempotency_key: "test".into(),
+                execution_hint: None,
             })
             .await
             .expect("post-cancel partial fill must be returned");

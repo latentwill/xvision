@@ -112,6 +112,8 @@ fn seed_route_strategy(
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
 
     let home = home.to_path_buf();

@@ -75,6 +75,7 @@ fn buy() -> OrderRequest {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "k1".into(),
+        execution_hint: None,
     }
 }
 

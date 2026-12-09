@@ -24,6 +24,7 @@ pub mod attest_hook;
 pub mod backtest;
 pub mod book;
 pub mod byreal_spot_marks;
+pub(crate) mod exit_engine;
 pub mod gated_broker;
 pub mod live_session;
 pub mod live_source;

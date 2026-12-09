@@ -45,7 +45,9 @@ const SettingsWalletRoute = lazy(() => import("./routes/settings").then((m) => (
 const SettingsMarketplaceRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.SettingsMarketplaceRoute })));
 const AutoresearcherSettingsRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.AutoresearcherSettingsRoute })));
 const SettingsDecisionModelsRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.SettingsDecisionModelsRoute })));
+const SettingsFeaturesRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.SettingsFeaturesRoute })));
 const SettingsToolsRoute = lazy(() => import("./routes/settings").then((m) => ({ default: m.SettingsToolsRoute })));
+const RegimeRouterRoute = lazy(() => import("./routes/regime-router").then((m) => ({ default: m.RegimeRouterRoute })));
 const SafetyRoute = lazy(() => import("./routes/safety").then((m) => ({ default: m.SafetyRoute })));
 const ChartLabLayout = lazy(() => import("./routes/chart-lab").then((m) => ({ default: m.ChartLabLayout })));
 const ChartLabOverview = lazy(() => import("./routes/chart-lab/ChartLabOverview").then((m) => ({ default: m.ChartLabOverview })));
@@ -203,6 +205,7 @@ export const router = createBrowserRouter([
       { path: "live/:id", element: <LegacyLiveConsoleRedirect /> },
       { path: "setup", element: page(<SetupRoute />) },
       { path: "safety", element: page(<SafetyRoute />) },
+      { path: "regime-router", element: page(<RegimeRouterRoute />) },
       {
         path: "chart-lab",
         element: page(<ChartLabLayout />),
@@ -282,6 +285,7 @@ export const router = createBrowserRouter([
           { path: "marketplace", element: page(<SettingsMarketplaceRoute />) },
           { path: "autoresearcher", element: page(<AutoresearcherSettingsRoute />) },
           { path: "decision-models", element: page(<SettingsDecisionModelsRoute />) },
+          { path: "features", element: page(<SettingsFeaturesRoute />) },
           { path: "tool-policy", element: <Navigate to="/agents" replace /> },
           { path: "identity", element: <Navigate to="/settings/marketplace" replace /> },
           { path: "tools", element: page(<SettingsToolsRoute />) },

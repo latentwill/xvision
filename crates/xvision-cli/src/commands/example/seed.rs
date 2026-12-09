@@ -272,6 +272,8 @@ async fn seed_strategies(
         acknowledge_no_filter: true,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
 
     store
@@ -509,6 +511,8 @@ mod tests {
             acknowledge_no_filter: false,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         }
     }
 

@@ -208,6 +208,64 @@ export type TunableBound = {
   kind: "int" | "float" | "bool";
 };
 
+export type PartialTpLeg = {
+  label: string;
+  target_pct?: number | null;
+  target_atr_mult?: number | null;
+  close_fraction: number;
+  move_sl_to_breakeven: boolean;
+};
+
+export type VolAdjustedTimeExit = {
+  enabled: boolean;
+  base_bars: number;
+  min_bars: number;
+  max_bars: number;
+  reference_vol_pct: number;
+  vol_scale_strength: number;
+};
+
+export type AtrTrailingStopConfig = {
+  enabled: boolean;
+  atr_period: number;
+  atr_multiplier: number;
+  activation_profit_pct?: number | null;
+  use_current_atr: boolean;
+};
+
+export type ExitPolicyConfig = {
+  enabled: boolean;
+  atr_trailing_stop?: AtrTrailingStopConfig | null;
+  vol_adjusted_time_exit?: VolAdjustedTimeExit | null;
+  partial_tp_legs: PartialTpLeg[];
+  hard_stop_loss_pct?: number | null;
+  hard_stop_loss_atr_mult?: number | null;
+  opportunity_cost_min_progress_pct?: number | null;
+  opportunity_cost_check_bars?: number | null;
+};
+
+export type ExecutionPolicyMode =
+  | "auto"
+  | "maker_preferred"
+  | "taker_always"
+  | "maker_only";
+
+export type OrderUrgency = "low" | "normal" | "high" | "emergency";
+
+export type ExecutionPolicyConfig = {
+  enabled: boolean;
+  mode: ExecutionPolicyMode;
+  max_spread_bps_for_taker: number;
+  min_spread_bps_for_maker: number;
+  maker_price_offset_bps: number;
+  maker_timeout_secs: number;
+  fallback_to_taker: boolean;
+  post_only: boolean;
+  entry_urgency: OrderUrgency;
+  tp_urgency: OrderUrgency;
+  sl_urgency: OrderUrgency;
+};
+
 export type Strategy = {
   manifest: PublicManifest;
   regime_slot: LLMSlot | null;
@@ -235,6 +293,10 @@ export type Strategy = {
   /// (`briefing_indicators`) which landed in #998. Absent for strategies
   /// that pre-date that release — treat as `[]`.
   briefing_indicators?: string[];
+  /// Strategy-level Decoupled Exit Engine options.
+  exit_policy?: ExitPolicyConfig | null;
+  /// Strategy-level Execution Policy options (maker limit vs taker market).
+  execution_policy?: ExecutionPolicyConfig | null;
 };
 
 export type StrategyRouteOut = {
@@ -789,4 +851,48 @@ export function useSetAgentCheckpoint(strategyId: string) {
       void qc.invalidateQueries({ queryKey: strategyKeys.validate(strategyId) });
     },
   });
+}
+
+export function setExitPolicy(
+  strategyId: string,
+  policy: ExitPolicyConfig,
+): Promise<Strategy> {
+  return apiFetch<Strategy>(
+    `/api/strategy/${encodeURIComponent(strategyId)}/exit-policy`,
+    {
+      method: "PUT",
+      body: JSON.stringify(policy),
+    },
+  );
+}
+
+export function clearExitPolicy(strategyId: string): Promise<Strategy> {
+  return apiFetch<Strategy>(
+    `/api/strategy/${encodeURIComponent(strategyId)}/exit-policy`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export function setExecutionPolicy(
+  strategyId: string,
+  policy: ExecutionPolicyConfig,
+): Promise<Strategy> {
+  return apiFetch<Strategy>(
+    `/api/strategy/${encodeURIComponent(strategyId)}/execution-policy`,
+    {
+      method: "PUT",
+      body: JSON.stringify(policy),
+    },
+  );
+}
+
+export function clearExecutionPolicy(strategyId: string): Promise<Strategy> {
+  return apiFetch<Strategy>(
+    `/api/strategy/${encodeURIComponent(strategyId)}/execution-policy`,
+    {
+      method: "DELETE",
+    },
+  );
 }

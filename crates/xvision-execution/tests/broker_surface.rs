@@ -160,6 +160,7 @@ fn order_request_has_expected_fields() {
         stop_loss_pct: Some(2.0),
         take_profit_pct: Some(5.0),
         idempotency_key: "test-key-1".into(),
+        execution_hint: None,
     };
     assert_eq!(req.asset, "BTC/USD");
     assert_eq!(req.size, 0.05);
@@ -202,6 +203,7 @@ async fn alpaca_paper_submit_buy_returns_confirmation() {
         stop_loss_pct: Some(2.0),
         take_profit_pct: Some(5.0),
         idempotency_key: client_id.into(),
+        execution_hint: None,
     };
 
     let conf = surface.submit_order(req).await.expect("submit must succeed");
@@ -244,6 +246,7 @@ async fn alpaca_paper_submit_crypto_drops_bracket_legs_when_flat() {
         stop_loss_pct: Some(2.0),
         take_profit_pct: Some(5.0),
         idempotency_key: client_id.into(),
+        execution_hint: None,
     };
 
     let conf = surface.submit_order(req).await.expect("submit must succeed");
@@ -287,6 +290,7 @@ async fn alpaca_paper_submit_non_crypto_keeps_bracket_legs() {
         stop_loss_pct: Some(2.0),
         take_profit_pct: Some(5.0),
         idempotency_key: client_id.into(),
+        execution_hint: None,
     };
 
     surface.submit_order(req).await.expect("submit must succeed");
@@ -318,6 +322,7 @@ async fn alpaca_paper_submit_crypto_short_from_flat_is_refused() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "test-crypto-short-1".into(),
+        execution_hint: None,
     };
 
     let err = surface
@@ -360,6 +365,7 @@ async fn alpaca_paper_submit_crypto_sell_closes_existing_long() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: client_id.into(),
+        execution_hint: None,
     };
 
     surface
@@ -398,6 +404,7 @@ async fn alpaca_paper_submit_crypto_sell_oversize_long_is_refused() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "test-oversize-sell".into(),
+        execution_hint: None,
     };
 
     let err = surface
@@ -521,6 +528,7 @@ async fn mock_broker_surface_records_submissions() {
         stop_loss_pct: Some(2.0),
         take_profit_pct: Some(5.0),
         idempotency_key: "mock-1".into(),
+        execution_hint: None,
     };
 
     let conf = mock.submit_order(req.clone()).await.unwrap();
@@ -556,6 +564,7 @@ async fn mock_broker_surface_buy_increments_position() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "k".into(),
+        execution_hint: None,
     };
     mock.submit_order(req).await.unwrap();
     assert_eq!(mock.position("BTC/USD").await.unwrap(), 0.2);
@@ -573,6 +582,7 @@ async fn mock_broker_surface_sell_decrements_position() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "buy".into(),
+        execution_hint: None,
     };
     mock.submit_order(buy).await.unwrap();
 
@@ -584,6 +594,7 @@ async fn mock_broker_surface_sell_decrements_position() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "sell".into(),
+        execution_hint: None,
     };
     mock.submit_order(sell).await.unwrap();
 

@@ -23,8 +23,9 @@ pub use aster::{
     AsterPositionMode, AsterSurface, MockAsterApi, ReqwestAsterApi,
 };
 pub use broker_surface::{
-    AlpacaLiveSurface, AlpacaPaperSurface, BrokerKind, BrokerSurface, MockBrokerSurface, OrderConfirmation,
-    OrderRequest as BrokerOrderRequest, OrderlyLiveSurface, Side,
+    AlpacaLiveSurface, AlpacaPaperSurface, BrokerKind, BrokerOrderKind, BrokerSurface,
+    MockBrokerSurface, OrderConfirmation, OrderExecutionHint, OrderRequest as BrokerOrderRequest,
+    OrderlyLiveSurface, Side,
 };
 pub use bybit::{BybitPaperSurface, BybitTestnetClient, MockBybitClient};
 pub use byreal::{

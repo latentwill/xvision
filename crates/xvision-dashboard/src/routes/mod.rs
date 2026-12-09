@@ -29,6 +29,7 @@ pub mod memory;
 pub mod nanochat;
 pub mod optimizations;
 pub mod publish_receipts;
+pub mod regime_router;
 pub mod safety;
 pub mod scenarios;
 pub mod search;

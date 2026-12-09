@@ -1,5 +1,7 @@
 pub mod agent_ref;
 pub mod exec_mode;
+pub mod execution_policy;
+pub mod exit_policy;
 pub mod id;
 pub mod manifest;
 pub mod mechanistic;
@@ -65,6 +67,14 @@ pub use crate::strategies::agent_ref::{
     RouteGraphEdge, RouteTraceMode,
 };
 pub use crate::strategies::exec_mode::{CapitalMode, ExecutionMode};
+pub use crate::strategies::execution_policy::{
+    validate_execution_policy, AggressorKind, ExecutionDecision, ExecutionOrderKind,
+    ExecutionPolicyConfig, ExecutionPolicyMode, OrderUrgency, resolve_execution_decision,
+};
+pub use crate::strategies::exit_policy::{
+    validate_exit_policy, AtrTrailingStopConfig, ExitPolicyConfig, PartialTpLeg,
+    VolAdjustedTimeExit,
+};
 use crate::strategies::manifest::PublicManifest;
 pub use crate::strategies::mechanistic::{
     select_entry_rule, trend_from_filter_context, ClosePolicy, DecisionMode, EntryDirection, EntryRule,
@@ -245,6 +255,18 @@ pub struct Strategy {
     /// remain byte-stable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tunable_bounds: Vec<TunableBound>,
+
+    /// Optional strategy-level Decoupled Exit Engine options (ATR trailing
+    /// stops, volatility-adjusted time exits, partial TP legs, hard stops).
+    /// Skipped when `None` so existing strategy JSON files stay byte-stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_policy: Option<ExitPolicyConfig>,
+
+    /// Optional strategy-level Execution Policy options (maker limit vs.
+    /// taker market based on spread and urgency).
+    /// Skipped when `None` so existing strategy JSON files stay byte-stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_policy: Option<ExecutionPolicyConfig>,
 }
 
 fn default_activation_mode() -> ActivationMode {
@@ -390,6 +412,10 @@ struct StrategyRaw {
     briefing_indicators: Vec<BriefingIndicator>,
     #[serde(default)]
     tunable_bounds: Vec<TunableBound>,
+    #[serde(default)]
+    exit_policy: Option<ExitPolicyConfig>,
+    #[serde(default)]
+    execution_policy: Option<ExecutionPolicyConfig>,
 }
 
 impl<'de> Deserialize<'de> for Strategy {
@@ -413,6 +439,8 @@ impl<'de> Deserialize<'de> for Strategy {
             mechanistic_config: raw.mechanistic_config,
             briefing_indicators: raw.briefing_indicators,
             tunable_bounds: raw.tunable_bounds,
+            exit_policy: raw.exit_policy,
+            execution_policy: raw.execution_policy,
         })
     }
 }
@@ -446,6 +474,8 @@ mod tests {
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         }
     }
 
@@ -588,6 +618,8 @@ mod tests {
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         };
         let s = serde_json::to_string(&strategy).unwrap();
         assert!(!s.contains("\"agents\""), "empty agents omitted: {s}");
@@ -631,6 +663,8 @@ mod tests {
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         };
         let s = serde_json::to_string(&strategy).unwrap();
         assert!(

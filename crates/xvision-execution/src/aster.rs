@@ -10,7 +10,10 @@ use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OnceCell};
 
-use crate::{BrokerOrderRequest as OrderRequest, BrokerSurface, ExecutorError, OrderConfirmation, Side};
+use crate::{
+    BrokerOrderKind, BrokerOrderRequest as OrderRequest, BrokerSurface, ExecutorError,
+    OrderConfirmation, Side,
+};
 
 pub const ASTER_MAINNET_BASE: &str = "https://fapi.asterdex.com";
 pub const ASTER_TESTNET_BASE: &str = "https://fapi.asterdex-testnet.com";
@@ -178,6 +181,8 @@ pub struct AsterOrderReq {
     pub side: Side,
     pub order_type: &'static str,
     pub quantity: String,
+    pub price: Option<String>,
+    pub time_in_force: Option<&'static str>,
     pub client_order_id: Option<String>,
     pub stop_price: Option<String>,
     pub reduce_only: bool,
@@ -195,6 +200,12 @@ impl AsterOrderReq {
             ("type".into(), self.order_type.into()),
             ("newOrderRespType".into(), "RESULT".into()),
         ]);
+        if let Some(price) = self.price {
+            params.insert("price".into(), price);
+        }
+        if let Some(tif) = self.time_in_force {
+            params.insert("timeInForce".into(), tif.into());
+        }
         if let Some(id) = self.client_order_id {
             params.insert("newClientOrderId".into(), id);
         }
@@ -579,13 +590,29 @@ impl<A: AsterApi> BrokerSurface for AsterSurface<A> {
         let qty: Num = quantity.parse()?;
         anyhow::ensure!(qty.is_positive() && qty >= decimal(f.market_min_qty.max(f.min_qty))? && &qty * decimal(req.reference_price_usd)? >= decimal(f.min_notional)?, "aster order amount is too small ({quantity} below minimum quantity or notional) (min order size)");
         self.check_one_way().await?;
+        let (order_type, limit_price, time_in_force) = match req.execution_hint.as_ref() {
+            Some(hint) if hint.order_kind == BrokerOrderKind::Limit => {
+                let raw_px = hint.limit_price.unwrap_or(req.reference_price_usd);
+                anyhow::ensure!(
+                    raw_px.is_finite() && raw_px > 0.0,
+                    "aster limit order requires positive limit_price"
+                );
+                let px_num = decimal(raw_px)?;
+                let quantized_px = grid(&px_num, f.tick_size, req.side == Side::Sell)?;
+                let tif = if hint.post_only { "GTX" } else { "GTC" };
+                ("LIMIT", Some(quantized_px), Some(tif))
+            }
+            _ => ("MARKET", None, None),
+        };
         let mut ack = self
             .api
             .place_order(AsterOrderReq {
                 symbol: symbol.clone(),
                 side: req.side,
-                order_type: "MARKET",
+                order_type,
                 quantity,
+                price: limit_price,
+                time_in_force,
                 client_order_id: Some(sanitize_client_order_id(&req.idempotency_key)),
                 stop_price: None,
                 reduce_only: false,
@@ -645,6 +672,8 @@ impl<A: AsterApi> BrokerSurface for AsterSurface<A> {
                         side: opposite,
                         order_type,
                         quantity: filled_quantity.clone(),
+                        price: None,
+                        time_in_force: None,
                         client_order_id: None,
                         stop_price: Some(price),
                         reduce_only: true,
@@ -930,6 +959,7 @@ mod tests {
             take_profit_pct: Some(2.),
             stop_loss_pct: Some(1.),
             idempotency_key: "test:1/2".into(),
+            execution_hint: None,
         }
     }
 
@@ -1208,5 +1238,30 @@ mod tests {
             assert_eq!(classify(&err), expected);
             mock.remove_async().await;
         }
+    }
+
+    #[tokio::test]
+    async fn maker_limit_hint_submits_gtx_limit_with_quantized_price() {
+        let mut api = mock_api();
+        api.place_results.get_mut().push_back(Ok(ack("FILLED", 0.58)));
+        let surface = AsterSurface::with_api(api);
+        let mut req = request();
+        req.take_profit_pct = None;
+        req.stop_loss_pct = None;
+        req.execution_hint = Some(crate::OrderExecutionHint {
+            order_kind: BrokerOrderKind::Limit,
+            limit_price: Some(99.88),
+            post_only: true,
+        });
+        surface.submit_order(req).await.expect("maker limit ok");
+        let orders = surface.api.placed.lock().await;
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].order_type, "LIMIT");
+        assert_eq!(orders[0].time_in_force, Some("GTX"));
+        // tick_size is 0.25 -> 99.88 floors to 99.75 for Buy
+        assert_eq!(orders[0].price.as_deref(), Some("99.75"));
+        let params = orders[0].clone().into_params();
+        assert_eq!(params.get("timeInForce").map(String::as_str), Some("GTX"));
+        assert_eq!(params.get("price").map(String::as_str), Some("99.75"));
     }
 }

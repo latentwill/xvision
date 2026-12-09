@@ -543,6 +543,59 @@ are recognized but `unsupported` and block launch when required.
 
 ---
 
+### `xvn strategy set-exit-policy` / `set-execution-policy`
+
+Configure the decoupled exit engine (`ATR` trailing stops, volatility-adjusted
+time exits, partial TP legs) and execution policy (maker limit vs. taker market)
+directly on a strategy:
+
+```
+xvn strategy set-exit-policy <strategy-id> --atr-trail-mult 2.5 --base-time-bars 24 --hard-sl-pct 2.0
+xvn strategy set-execution-policy <strategy-id> --mode auto --min-spread-bps-maker 3.0 --post-only true
+```
+
+Pass `--clear` on either verb to remove the policy override.
+
+---
+
+### `xvn regime-router`
+
+Configure and evaluate the 5-component portfolio regime router (`trend` /
+`chop` / `crash` / `expansion` using ADX, realized-vol percentiles, and HTF
+slope):
+
+```
+xvn regime-router show [--json]
+xvn regime-router set-route <trend|chop|crash|expansion> --strategy <id> --weight 0.85
+xvn regime-router set-thresholds --trend-adx 22 --crash-drawdown-pct 10 --min-dwell-bars 3
+xvn regime-router evaluate --scenario <scenario-id> --asset BTC/USD --capital 10000 [--json]
+```
+
+---
+
+### `xvn features`
+
+Inspect and toggle runtime feature flags (`regime_router`,
+`decoupled_exit_engine`, `execution_policy`):
+
+```
+xvn features list [--json]
+xvn features get <flag> [--json]
+xvn features set <flag> <true|false> [--json]
+```
+
+---
+
+### `xvn decision-model`
+
+Inspect, configure, train, and attach fast decision models (ONNX meta-labeling and Vertex AI):
+
+```
+xvn decision-model status [--json]
+```
+
+---
+
 ## Where things live
 
 `XVN_HOME` defaults to `~/.xvn` and is honored by every subcommand. Set it

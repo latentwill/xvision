@@ -218,6 +218,97 @@ pub struct RuntimeConfig {
     #[serde(default)]
     #[garde(skip)]
     pub decision_models: DecisionModelsConfig,
+    /// Runtime feature flags controlling the 5-component regime router,
+    /// decoupled exit engine, and execution policy layer.
+    #[serde(default)]
+    #[garde(skip)]
+    pub features: FeatureFlagsConfig,
+}
+
+pub const XVN_FEATURE_REGIME_ROUTER_ENV: &str = "XVN_FEATURE_REGIME_ROUTER";
+pub const XVN_FEATURE_DECOUPLED_EXIT_ENGINE_ENV: &str = "XVN_FEATURE_DECOUPLED_EXIT_ENGINE";
+pub const XVN_FEATURE_EXECUTION_POLICY_ENV: &str = "XVN_FEATURE_EXECUTION_POLICY";
+
+/// Runtime feature flags loaded from `[features]` in `default.toml` with
+/// environment-variable overrides (`XVN_FEATURE_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
+pub struct FeatureFlagsConfig {
+    #[serde(default = "default_true")]
+    pub regime_router: bool,
+    #[serde(default = "default_true")]
+    pub decoupled_exit_engine: bool,
+    #[serde(default = "default_true")]
+    pub execution_policy: bool,
+}
+
+impl Default for FeatureFlagsConfig {
+    fn default() -> Self {
+        Self {
+            regime_router: true,
+            decoupled_exit_engine: true,
+            execution_policy: true,
+        }
+    }
+}
+
+/// Indicates whether each feature flag is currently overridden by an
+/// `XVN_FEATURE_*` environment variable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
+pub struct FeatureFlagOverrides {
+    pub regime_router: bool,
+    pub decoupled_exit_engine: bool,
+    pub execution_policy: bool,
+}
+
+fn parse_env_bool(var_name: &str) -> Option<bool> {
+    let raw = std::env::var(var_name).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+impl FeatureFlagsConfig {
+    /// Apply `XVN_FEATURE_*` environment-variable overrides and report which
+    /// flags were overridden by env.
+    pub fn with_env_overrides(&self) -> (Self, FeatureFlagOverrides) {
+        let mut effective = self.clone();
+        let mut overrides = FeatureFlagOverrides::default();
+        if let Some(v) = parse_env_bool(XVN_FEATURE_REGIME_ROUTER_ENV) {
+            effective.regime_router = v;
+            overrides.regime_router = true;
+        }
+        if let Some(v) = parse_env_bool(XVN_FEATURE_DECOUPLED_EXIT_ENGINE_ENV) {
+            effective.decoupled_exit_engine = v;
+            overrides.decoupled_exit_engine = true;
+        }
+        if let Some(v) = parse_env_bool(XVN_FEATURE_EXECUTION_POLICY_ENV) {
+            effective.execution_policy = v;
+            overrides.execution_policy = true;
+        }
+        (effective, overrides)
+    }
+}
+
+/// Best-effort loader for effective feature flags given an optional config
+/// path (falling back to defaults + env overrides if the config file is absent).
+pub fn load_effective_features(config_path: Option<&Path>) -> FeatureFlagsConfig {
+    let base = config_path
+        .and_then(|p| load_runtime_lenient(p).ok())
+        .map(|(cfg, _)| cfg.features)
+        .unwrap_or_default();
+    base.with_env_overrides().0
 }
 
 fn default_true() -> bool {
@@ -2105,5 +2196,61 @@ sqlite_url = "sqlite://x.db"
         let serialized = toml::to_string(&parsed).expect("serialize");
         let reparsed = toml::from_str::<RuntimeConfig>(&serialized).expect("reparse");
         assert_eq!(parsed.decision_models, reparsed.decision_models);
+    }
+
+    #[test]
+    fn feature_flags_default_roundtrip_and_env_override() {
+        let min_toml = r#"
+[runtime]
+mode = "backtest"
+executor = "alpaca"
+random_seed = 42
+
+[trader]
+model_path = "models/x.gguf"
+temperature = 0.0
+forward_paper_temperature = 0.4
+max_tokens = 512
+[trader.vectors]
+enabled = false
+config = "off"
+
+[backtest]
+step = 16
+horizon = 8
+bootstrap_resamples = 1000
+bootstrap_block_size = 8
+
+[paths]
+data_root = "data"
+vectors = "data/vectors"
+probes = "data/probes"
+sqlite_url = "sqlite://x.db"
+"#;
+        let cfg = toml::from_str::<RuntimeConfig>(min_toml).expect("minimal runtime loads");
+        assert_eq!(cfg.features, FeatureFlagsConfig::default());
+        assert!(cfg.features.regime_router);
+        assert!(cfg.features.decoupled_exit_engine);
+        assert!(cfg.features.execution_policy);
+
+        let with_flags = format!(
+            "{min_toml}\n[features]\nregime_router = false\ndecoupled_exit_engine = true\nexecution_policy = false\n"
+        );
+        let parsed = toml::from_str::<RuntimeConfig>(&with_flags).expect("features roundtrip");
+        assert!(!parsed.features.regime_router);
+        assert!(parsed.features.decoupled_exit_engine);
+        assert!(!parsed.features.execution_policy);
+
+        std::env::set_var(XVN_FEATURE_REGIME_ROUTER_ENV, "true");
+        std::env::set_var(XVN_FEATURE_EXECUTION_POLICY_ENV, "0");
+        let (effective, overrides) = parsed.features.with_env_overrides();
+        std::env::remove_var(XVN_FEATURE_REGIME_ROUTER_ENV);
+        std::env::remove_var(XVN_FEATURE_EXECUTION_POLICY_ENV);
+
+        assert!(effective.regime_router);
+        assert!(overrides.regime_router);
+        assert!(!overrides.decoupled_exit_engine);
+        assert!(!effective.execution_policy);
+        assert!(overrides.execution_policy);
     }
 }

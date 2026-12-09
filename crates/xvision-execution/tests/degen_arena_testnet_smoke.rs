@@ -58,6 +58,7 @@ async fn degen_arena_testnet_smoke() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "degen-testnet-smoke-open".into(),
+        execution_hint: None,
     };
     match surface.submit_order(open).await {
         Ok(conf) => println!("[open ] FILLED: {conf:?}"),
@@ -77,6 +78,7 @@ async fn degen_arena_testnet_smoke() {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: "degen-testnet-smoke-close".into(),
+        execution_hint: None,
     };
     match surface.submit_order(close).await {
         Ok(conf) => println!("[close] FILLED: {conf:?}"),

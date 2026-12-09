@@ -124,9 +124,11 @@ vi.mock("@/api/settings", () => ({
   settingsKeys: {
     providers: () => ["settings", "providers"],
     profile: () => ["settings", "profile"],
+    decisionModels: () => ["settings", "decision-models"],
   },
   listProviders: vi.fn(),
   getProfile: vi.fn().mockResolvedValue({ display_name: null, persisted: false }),
+  getDecisionModels: vi.fn().mockResolvedValue({ onnx_models: [] }),
 }));
 
 function renderRoute() {

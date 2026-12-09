@@ -238,6 +238,8 @@ fn strategy_with_risk_pct(agent_id: &str, risk_pct: f64) -> Strategy {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     }
 }
 

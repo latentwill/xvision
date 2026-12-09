@@ -51,6 +51,8 @@ async fn seed_btc_strategy(ctx: &ApiContext, id: &str) {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
     let store = FilesystemStore::new(strategy_store_dir(&ctx.xvn_home));
     store.save(&strategy).await.unwrap();

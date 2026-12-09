@@ -31,6 +31,7 @@ async fn aster_testnet_smoke() -> anyhow::Result<()> {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: format!("{run}-o"),
+        execution_hint: None,
     };
     let fill = surface.submit_order(open.clone()).await?;
     let close = BrokerOrderRequest {
@@ -38,6 +39,7 @@ async fn aster_testnet_smoke() -> anyhow::Result<()> {
         size: fill.fill_size,
         reference_price_usd: fill.fill_price.unwrap_or(open.reference_price_usd),
         idempotency_key: format!("{run}-c"),
+        execution_hint: None,
         ..open
     };
     let closed = surface.submit_order(close).await?;

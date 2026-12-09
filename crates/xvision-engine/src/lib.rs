@@ -19,6 +19,7 @@ pub mod guardrails;
 pub mod mint;
 pub mod nanochat;
 pub mod optimization;
+pub mod portfolio;
 pub mod providers;
 pub mod safety;
 pub mod search;

@@ -87,6 +87,10 @@ pub enum ValidationError {
     UnsupportedAuxiliaryTimeframe(String),
     #[error("auxiliary timeframe '{auxiliary}' must be an integer multiple of native timeframe '{native}'")]
     NonNestedAuxiliaryTimeframe { native: String, auxiliary: String },
+    #[error("invalid exit policy: {0}")]
+    InvalidExitPolicy(String),
+    #[error("invalid execution policy: {0}")]
+    InvalidExecutionPolicy(String),
 }
 
 pub fn validate_strategy(b: &Strategy) -> Result<(), ValidationError> {
@@ -483,6 +487,14 @@ fn validate_common(b: &Strategy) -> Result<(), ValidationError> {
         )));
     }
     validate_timeframe_requirements(b)?;
+    if let Some(ep) = &b.exit_policy {
+        crate::strategies::validate_exit_policy(ep)
+            .map_err(ValidationError::InvalidExitPolicy)?;
+    }
+    if let Some(exec_p) = &b.execution_policy {
+        crate::strategies::validate_execution_policy(exec_p)
+            .map_err(ValidationError::InvalidExecutionPolicy)?;
+    }
     Ok(())
 }
 
@@ -925,6 +937,8 @@ mod preflight_tests {
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         }
     }
 

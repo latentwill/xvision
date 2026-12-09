@@ -103,6 +103,8 @@ fn strategy_validates_with_agent_ref_and_no_slot_prompt() {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
     validate_strategy(&strategy).expect("strategy with AgentRef and no slot prompt validates");
 }

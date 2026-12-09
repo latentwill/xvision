@@ -21,6 +21,7 @@ fn btc_buy(size: f64) -> OrderRequest {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: format!("buy-{size}"),
+        execution_hint: None,
     }
 }
 
@@ -33,6 +34,7 @@ fn btc_sell(size: f64) -> OrderRequest {
         stop_loss_pct: None,
         take_profit_pct: None,
         idempotency_key: format!("sell-{size}"),
+        execution_hint: None,
     }
 }
 

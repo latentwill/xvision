@@ -263,6 +263,10 @@ pub enum Command {
     Config(commands::config::ConfigCmd),
     /// Configure, test, train, and attach fast decision models (ONNX meta-labeling + local Vertex AI).
     DecisionModel(commands::decision_model::DecisionModelCmd),
+    /// Inspect and toggle runtime feature flags (`regime_router`, `decoupled_exit_engine`, `execution_policy`).
+    Features(commands::features::FeaturesCmd),
+    /// Configure and evaluate the 5-component portfolio regime router (`trend | chop | crash | expansion`).
+    RegimeRouter(commands::regime_router::RegimeRouterCmd),
 }
 
 impl Cli {
@@ -370,6 +374,8 @@ impl Cli {
             Command::Update(cmd) => commands::update::run(cmd).await.map_err(Into::into),
             Command::Config(cmd) => commands::config::run(cmd).await.map_err(Into::into),
             Command::DecisionModel(cmd) => commands::decision_model::run(cmd).await.map_err(Into::into),
+            Command::Features(cmd) => commands::features::run(cmd).await.map_err(Into::into),
+            Command::RegimeRouter(cmd) => commands::regime_router::run(cmd).await.map_err(Into::into),
         }
     }
 }

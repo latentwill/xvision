@@ -70,3 +70,9 @@ gcp_project           = ""
 location              = "global"
 model                 = "google/gemini-3.8-flash"
 use_cloud_credits_adc = true
+
+# Runtime feature flags (overridable via XVN_FEATURE_* environment variables).
+[features]
+regime_router         = true
+decoupled_exit_engine = true
+execution_policy      = true

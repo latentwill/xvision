@@ -41,6 +41,8 @@ import { createAgent, listAgents, type Agent } from "@/api/agents";
 // deferred per-agent filter composer; re-add it to this import when
 // un-deferring (see authoring.tsx FilterCard wiring below).
 import { FilterCard, RouteBuilderCard, StrategyRequirementChip } from "@/components/strategy";
+import { ExitPolicyCard } from "@/components/strategy/ExitPolicyCard";
+import { ExecutionPolicyCard } from "@/components/strategy/ExecutionPolicyCard";
 import {
   getDecisionModels,
   getProfile,
@@ -275,6 +277,8 @@ function StrategyEditor({ strategy }: { strategy: Strategy }) {
         <AgentsCard strategy={strategy} />
       )}
       <RiskCard strategy={strategy} />
+      <ExitPolicyCard strategy={strategy} />
+      <ExecutionPolicyCard strategy={strategy} />
       <ValidationCard strategy={strategy} />
     </>
   );

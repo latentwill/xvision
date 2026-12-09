@@ -134,6 +134,8 @@ fn seed_strategy_with_trader(home: &Path) -> (String, String) {
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         };
 
         let store = FilesystemStore::new(strategy_store_dir(&home));

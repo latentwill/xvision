@@ -211,6 +211,7 @@ mod tests {
             stop_loss_pct: None,
             take_profit_pct: None,
             idempotency_key: "test-key-1".into(),
+            execution_hint: None,
         }
     }
 

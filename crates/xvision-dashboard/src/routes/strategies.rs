@@ -14,7 +14,8 @@ use xvision_engine::agents::Capability;
 use xvision_engine::api::chart::{self as chart_api, StrategyChartPayload};
 use xvision_engine::api::strategy::{
     self, add_agent, archive_strategy, clear_strategy_filter, remove_agent, rename_agent_role,
-    set_agent_checkpoint, set_mechanistic_config, set_pipeline, set_risk_config, set_route, update_inspector,
+    set_agent_checkpoint, set_execution_policy, set_exit_policy, set_mechanistic_config,
+    set_pipeline, set_risk_config, set_route, update_inspector,
     update_metadata, update_slot, validate_draft, validate_route, AddAgentReq, CloneStrategyReq,
     ListStrategiesRequest, MarketplaceProvenance, RemoveAgentReq, RenameAgentRoleReq, SetAgentCheckpointReq,
     SetPipelineReq, SetRouteReq, StrategyAgentsOut, StrategyRequirements, StrategyRouteOut, StrategySummary,
@@ -784,6 +785,44 @@ pub async fn put_mechanistic(
         body.mechanistic_config,
     )
     .await?;
+    Ok(Json(strategy))
+}
+
+/// `PUT /api/strategy/:id/exit-policy` — configure strategy decoupled exit policy.
+pub async fn put_exit_policy(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Json(policy): Json<xvision_engine::strategies::ExitPolicyConfig>,
+) -> Result<Json<Strategy>, DashboardError> {
+    let strategy = set_exit_policy(&state.api_context(), &id, Some(policy)).await?;
+    Ok(Json(strategy))
+}
+
+/// `DELETE /api/strategy/:id/exit-policy` — clear strategy decoupled exit policy.
+pub async fn delete_exit_policy(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<Strategy>, DashboardError> {
+    let strategy = set_exit_policy(&state.api_context(), &id, None).await?;
+    Ok(Json(strategy))
+}
+
+/// `PUT /api/strategy/:id/execution-policy` — configure strategy execution policy.
+pub async fn put_execution_policy(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Json(policy): Json<xvision_engine::strategies::ExecutionPolicyConfig>,
+) -> Result<Json<Strategy>, DashboardError> {
+    let strategy = set_execution_policy(&state.api_context(), &id, Some(policy)).await?;
+    Ok(Json(strategy))
+}
+
+/// `DELETE /api/strategy/:id/execution-policy` — clear strategy execution policy.
+pub async fn delete_execution_policy(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<Strategy>, DashboardError> {
+    let strategy = set_execution_policy(&state.api_context(), &id, None).await?;
     Ok(Json(strategy))
 }
 

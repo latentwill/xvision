@@ -44,6 +44,7 @@ pub mod live_broker;
 pub mod live_deployments;
 pub mod memory;
 pub mod optimize;
+pub mod regime_router;
 pub mod safety;
 pub mod scenario;
 pub mod search;

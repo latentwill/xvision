@@ -104,6 +104,8 @@ fn fixture_strategy() -> Strategy {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     }
 }
 

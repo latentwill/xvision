@@ -30,8 +30,9 @@ use xvision_engine::strategies::validate::{
 };
 use xvision_engine::strategies::Hypothesis;
 use xvision_engine::strategies::{
-    AgentRef, Filter, PipelineDef, PipelineEdge, PipelineKind, RouteBranch, RouteContextField,
-    RouteDefinition, RouteGraphEdge, RouteTraceMode,
+    AgentRef, AtrTrailingStopConfig, ExecutionPolicyConfig, ExecutionPolicyMode, ExitPolicyConfig,
+    Filter, PipelineDef, PipelineEdge, PipelineKind, RouteBranch, RouteContextField,
+    RouteDefinition, RouteGraphEdge, RouteTraceMode, VolAdjustedTimeExit,
 };
 use xvision_engine::tokens::{estimate_pipeline_tokens, estimate_pipeline_tokens_from_slots};
 use xvision_engine::tools::ToolRegistry;
@@ -554,6 +555,65 @@ enum StrategyAction {
         #[arg(long)]
         max_drawdown_pct: Option<f64>,
     },
+    /// Configure or clear the strategy's Decoupled Exit Engine options.
+    #[command(name = "set-exit-policy")]
+    SetExitPolicy {
+        /// Strategy id (ULID or slug).
+        id: String,
+        /// Read ExitPolicyConfig JSON from a file.
+        #[arg(long = "from-json")]
+        from_json: Option<PathBuf>,
+        /// Clear exit_policy from the strategy.
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        enabled: Option<bool>,
+        #[arg(long)]
+        atr_period: Option<usize>,
+        #[arg(long)]
+        atr_trail_mult: Option<f64>,
+        #[arg(long)]
+        base_time_bars: Option<u32>,
+        #[arg(long)]
+        vol_min_bars: Option<u32>,
+        #[arg(long)]
+        vol_max_bars: Option<u32>,
+        #[arg(long)]
+        vol_strength: Option<f64>,
+        #[arg(long)]
+        hard_sl_pct: Option<f64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Configure or clear the strategy's Execution Policy options (maker limit vs taker market).
+    #[command(name = "set-execution-policy")]
+    SetExecutionPolicy {
+        /// Strategy id (ULID or slug).
+        id: String,
+        /// Read ExecutionPolicyConfig JSON from a file.
+        #[arg(long = "from-json")]
+        from_json: Option<PathBuf>,
+        /// Clear execution_policy from the strategy.
+        #[arg(long)]
+        clear: bool,
+        #[arg(long)]
+        enabled: Option<bool>,
+        /// auto | maker-preferred | taker-always | maker-only
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        max_spread_bps_taker: Option<f64>,
+        #[arg(long)]
+        min_spread_bps_maker: Option<f64>,
+        #[arg(long)]
+        maker_offset_bps: Option<f64>,
+        #[arg(long)]
+        post_only: Option<bool>,
+        #[arg(long)]
+        fallback_to_taker: Option<bool>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -783,6 +843,167 @@ pub async fn run(cmd: StrategyCmd) -> CliResult<()> {
             println!("  max_drawdown_usd:  {}", strategy.risk.max_drawdown_usd);
             if let Some(pct) = strategy.risk.max_drawdown_pct {
                 println!("  max_drawdown_pct:  {pct}%");
+            }
+            Ok(())
+        }
+        StrategyAction::SetExitPolicy {
+            id,
+            from_json,
+            clear,
+            enabled,
+            atr_period,
+            atr_trail_mult,
+            base_time_bars,
+            vol_min_bars,
+            vol_max_bars,
+            vol_strength,
+            hard_sl_pct,
+            json,
+        } => {
+            let ctx = open_ctx().await?;
+            let next = if clear {
+                None
+            } else if let Some(path) = from_json {
+                let raw = std::fs::read_to_string(&path)
+                    .map_err(|e| CliError::usage(anyhow::anyhow!("read {}: {e}", path.display())))?;
+                let parsed: ExitPolicyConfig = serde_json::from_str(&raw)
+                    .map_err(|e| CliError::usage(anyhow::anyhow!("parse exit_policy json: {e}")))?;
+                Some(parsed)
+            } else {
+                let existing = store().load(&id).await.exit_with(XvnExit::NotFound)?;
+                let mut cfg = existing.exit_policy.unwrap_or_default();
+                if let Some(v) = enabled {
+                    cfg.enabled = v;
+                }
+                if atr_period.is_some() || atr_trail_mult.is_some() {
+                    let trail = cfg
+                        .atr_trailing_stop
+                        .get_or_insert_with(AtrTrailingStopConfig::default);
+                    if let Some(p) = atr_period {
+                        trail.atr_period = p;
+                    }
+                    if let Some(m) = atr_trail_mult {
+                        trail.atr_multiplier = m;
+                    }
+                }
+                if base_time_bars.is_some()
+                    || vol_min_bars.is_some()
+                    || vol_max_bars.is_some()
+                    || vol_strength.is_some()
+                {
+                    let te = cfg
+                        .vol_adjusted_time_exit
+                        .get_or_insert_with(VolAdjustedTimeExit::default);
+                    if let Some(b) = base_time_bars {
+                        te.base_bars = b;
+                    }
+                    if let Some(m) = vol_min_bars {
+                        te.min_bars = m;
+                    }
+                    if let Some(m) = vol_max_bars {
+                        te.max_bars = m;
+                    }
+                    if let Some(s) = vol_strength {
+                        te.vol_scale_strength = s;
+                    }
+                }
+                if let Some(sl) = hard_sl_pct {
+                    cfg.hard_stop_loss_pct = Some(sl);
+                }
+                Some(cfg)
+            };
+            let updated = api_strategy::set_exit_policy(&ctx, &id, next)
+                .await
+                .map_err(|e| CliError::from(anyhow::anyhow!("{e}")))?;
+            if json {
+                emit_object(&updated, ObjectFormat::Json)?;
+            } else {
+                println!(
+                    "Exit policy {} for strategy {id}",
+                    if updated.exit_policy.is_some() {
+                        "updated"
+                    } else {
+                        "cleared"
+                    }
+                );
+            }
+            Ok(())
+        }
+        StrategyAction::SetExecutionPolicy {
+            id,
+            from_json,
+            clear,
+            enabled,
+            mode,
+            max_spread_bps_taker,
+            min_spread_bps_maker,
+            maker_offset_bps,
+            post_only,
+            fallback_to_taker,
+            json,
+        } => {
+            let ctx = open_ctx().await?;
+            let next = if clear {
+                None
+            } else if let Some(path) = from_json {
+                let raw = std::fs::read_to_string(&path)
+                    .map_err(|e| CliError::usage(anyhow::anyhow!("read {}: {e}", path.display())))?;
+                let parsed: ExecutionPolicyConfig = serde_json::from_str(&raw).map_err(|e| {
+                    CliError::usage(anyhow::anyhow!("parse execution_policy json: {e}"))
+                })?;
+                Some(parsed)
+            } else {
+                let existing = store().load(&id).await.exit_with(XvnExit::NotFound)?;
+                let mut cfg = existing.execution_policy.unwrap_or_default();
+                if let Some(v) = enabled {
+                    cfg.enabled = v;
+                }
+                if let Some(m) = mode {
+                    cfg.mode = match m.trim().to_ascii_lowercase().as_str() {
+                        "auto" => ExecutionPolicyMode::Auto,
+                        "maker-preferred" | "maker_preferred" => {
+                            ExecutionPolicyMode::MakerPreferred
+                        }
+                        "taker-always" | "taker_always" => ExecutionPolicyMode::TakerAlways,
+                        "maker-only" | "maker_only" => ExecutionPolicyMode::MakerOnly,
+                        other => {
+                            return Err(CliError::usage(anyhow::anyhow!(
+                                "invalid --mode `{other}`; expected auto | maker-preferred | taker-always | maker-only"
+                            )));
+                        }
+                    };
+                }
+                if let Some(v) = max_spread_bps_taker {
+                    cfg.max_spread_bps_for_taker = v;
+                }
+                if let Some(v) = min_spread_bps_maker {
+                    cfg.min_spread_bps_for_maker = v;
+                }
+                if let Some(v) = maker_offset_bps {
+                    cfg.maker_price_offset_bps = v;
+                }
+                if let Some(v) = post_only {
+                    cfg.post_only = v;
+                }
+                if let Some(v) = fallback_to_taker {
+                    cfg.fallback_to_taker = v;
+                }
+                Some(cfg)
+            };
+            let updated = api_strategy::set_execution_policy(&ctx, &id, next)
+                .await
+                .map_err(|e| CliError::from(anyhow::anyhow!("{e}")))?;
+            if json {
+                emit_object(&updated, ObjectFormat::Json)?;
+            } else {
+                println!(
+                    "Execution policy {} for strategy {id}",
+                    if updated.execution_policy.is_some() {
+                        "updated"
+                    } else {
+                        "cleared"
+                    }
+                );
             }
             Ok(())
         }
@@ -1512,6 +1733,8 @@ async fn new_atomic(
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
 
     // 2b. If --filter-from was provided, load and attach the filter.
@@ -4347,6 +4570,8 @@ pub mod atomic_create {
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         };
 
         let diag = diagnose(&strategy, &[agent]);
@@ -4424,6 +4649,8 @@ pub mod atomic_create {
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         };
 
         let diag = diagnose(&strategy, &[agent]);

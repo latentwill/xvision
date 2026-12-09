@@ -148,6 +148,7 @@ impl FillSink for RealBrokerFills {
             stop_loss_pct: None,
             take_profit_pct: None,
             idempotency_key,
+            execution_hint: None,
         };
 
         // 3. Submit + translate the outcome.

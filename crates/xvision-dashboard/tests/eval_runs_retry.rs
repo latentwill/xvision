@@ -154,6 +154,8 @@ sqlite_url = "sqlite://x.db"
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
     FilesystemStore::new(tmp.path().join("strategies"))
         .save(&strategy)

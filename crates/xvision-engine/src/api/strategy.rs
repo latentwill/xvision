@@ -2665,6 +2665,90 @@ pub async fn set_mechanistic_config(
     result
 }
 
+/// Set or clear a strategy's decoupled exit policy (`exit_policy` option).
+pub async fn set_exit_policy(
+    ctx: &ApiContext,
+    id: &str,
+    exit_policy: Option<crate::strategies::ExitPolicyConfig>,
+) -> ApiResult<Strategy> {
+    let started = Instant::now();
+    let store = FilesystemStore::new(strategy_store_dir(&ctx.xvn_home));
+    let result: ApiResult<Strategy> = async {
+        if let Some(ep) = &exit_policy {
+            crate::strategies::validate_exit_policy(ep).map_err(ApiError::Validation)?;
+        }
+        let mut s = store.load(id).await.map_err(|_| ApiError::NotFound(id.into()))?;
+        s.exit_policy = exit_policy;
+        store
+            .save(&s)
+            .await
+            .map_err(|e| ApiError::Internal(format!("save strategy {id}: {e}")))?;
+        Ok(s)
+    }
+    .await;
+
+    let outcome = match &result {
+        Ok(_) => Outcome::Ok,
+        Err(e) => Outcome::Error(e.to_string()),
+    };
+    let _ = audit::record(
+        ctx,
+        "strategy",
+        "set_exit_policy",
+        Some(id),
+        None,
+        outcome,
+        started.elapsed().as_millis() as i64,
+    )
+    .await;
+    if result.is_ok() {
+        index_strategy_after_mutation(ctx, &store, id).await;
+    }
+    result
+}
+
+/// Set or clear a strategy's execution policy (`execution_policy` option).
+pub async fn set_execution_policy(
+    ctx: &ApiContext,
+    id: &str,
+    execution_policy: Option<crate::strategies::ExecutionPolicyConfig>,
+) -> ApiResult<Strategy> {
+    let started = Instant::now();
+    let store = FilesystemStore::new(strategy_store_dir(&ctx.xvn_home));
+    let result: ApiResult<Strategy> = async {
+        if let Some(ep) = &execution_policy {
+            crate::strategies::validate_execution_policy(ep).map_err(ApiError::Validation)?;
+        }
+        let mut s = store.load(id).await.map_err(|_| ApiError::NotFound(id.into()))?;
+        s.execution_policy = execution_policy;
+        store
+            .save(&s)
+            .await
+            .map_err(|e| ApiError::Internal(format!("save strategy {id}: {e}")))?;
+        Ok(s)
+    }
+    .await;
+
+    let outcome = match &result {
+        Ok(_) => Outcome::Ok,
+        Err(e) => Outcome::Error(e.to_string()),
+    };
+    let _ = audit::record(
+        ctx,
+        "strategy",
+        "set_execution_policy",
+        Some(id),
+        None,
+        outcome,
+        started.elapsed().as_millis() as i64,
+    )
+    .await;
+    if result.is_ok() {
+        index_strategy_after_mutation(ctx, &store, id).await;
+    }
+    result
+}
+
 // ── set_agent_checkpoint (s3ph.27) ───────────────────────────────────────────
 
 /// Request body for `PUT /api/strategy/:id/agents/:role/checkpoint`.

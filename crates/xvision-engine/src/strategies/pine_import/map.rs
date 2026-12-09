@@ -1237,6 +1237,8 @@ pub fn map_script(script: &PineScript) -> MapOutcome {
         mechanistic_config,
         briefing_indicators,
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
 
     // ── Validation safety net ──────────────────────────────────────────────
@@ -1277,6 +1279,8 @@ pub fn map_script(script: &PineScript) -> MapOutcome {
                 mechanistic_config: None,
                 briefing_indicators: Vec::new(),
                 tunable_bounds: Vec::new(),
+                exit_policy: None,
+                execution_policy: None,
             };
             // On fallback demote, input_bindings become meaningless (no mechanistic config).
             MapOutcome {

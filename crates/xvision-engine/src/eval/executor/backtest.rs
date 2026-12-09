@@ -946,6 +946,11 @@ impl Executor {
             xvision_core::trading::AssetSymbol,
             crate::eval::executor::sltp::PositionRiskState,
         > = BTreeMap::new();
+        let mut exit_engine_state: BTreeMap<
+            xvision_core::trading::AssetSymbol,
+            crate::eval::executor::exit_engine::ExitEngineState,
+        > = BTreeMap::new();
+        let effective_features = effective_features_for_run();
         // Run-local episodic memory store — accumulates structured decision
         // observations across bars for within-run recall. Scoped to this run;
         // dropped when the run completes. Not persisted to SQLite (R3).
@@ -1470,6 +1475,173 @@ impl Executor {
                         };
                         if let Some(obj) = seed.as_object_mut() {
                             obj.insert("prior_episodes".to_string(), sanitized);
+                        }
+                    }
+                }
+
+                // Decoupled Exit Engine check (when feature flag + strategy.exit_policy enabled).
+                if effective_features.decoupled_exit_engine && book.position(asset_sym).abs() > f64::EPSILON {
+                    if let Some(ex) = exit_engine_state.get_mut(&asset_sym) {
+                        use crate::eval::executor::exit_engine::{
+                            compute_atr_period, compute_rolling_vol_pct, ExitSignal,
+                        };
+                        let atr_period = ex
+                            .policy
+                            .atr_trailing_stop
+                            .as_ref()
+                            .map(|a| a.atr_period)
+                            .unwrap_or(14);
+                        let current_atr = compute_atr_period(history_slice, atr_period);
+                        let current_vol_pct = compute_rolling_vol_pct(history_slice, 20);
+                        let ex_pos = book.position(asset_sym);
+                        let ex_entry = book.entry_price(asset_sym);
+                        let fill_bar = bars.get(i + 1);
+                        if let Some(sig) = ex.evaluate_bar(bar, current_atr, current_vol_pct) {
+                            let ex_costs = resolve_bar_costs(
+                                cost_table_for(asset_sym),
+                                &scenario.venue,
+                                &asset,
+                                &bar.timestamp,
+                                default_slip_bps,
+                                default_taker_bps,
+                            );
+                            match sig {
+                                ExitSignal::FullExit {
+                                    reason,
+                                    urgency,
+                                    ..
+                                } => {
+                                    let (eff_open, eff_slip, eff_spread, eff_fee_bps) =
+                                        resolve_exit_execution_costs(
+                                            effective_features.execution_policy,
+                                            strategy.execution_policy.as_ref(),
+                                            &ex_costs,
+                                            urgency,
+                                            ex_pos < 0.0,
+                                            next_bar_open,
+                                            fill_bar,
+                                        );
+                                    let (ex_pnl, ex_fee, fill_price) = apply_sltp_full_exit(
+                                        ex_pos,
+                                        ex_entry,
+                                        eff_open,
+                                        eff_slip,
+                                        eff_spread,
+                                        eff_fee_bps,
+                                    );
+                                    let borrow_cost = if ex_pos < -f64::EPSILON {
+                                        let held = short_bars_held.remove(&asset_sym).unwrap_or(0);
+                                        let borrow_bps = resolve_asset_override(&scenario.venue.overrides, &asset)
+                                            .and_then(|o| o.borrow_bps_per_day)
+                                            .unwrap_or(scenario.venue.borrow_bps_per_day);
+                                        compute_borrow_cost(
+                                            ex_pos.abs(),
+                                            ex_entry,
+                                            borrow_bps,
+                                            held,
+                                            bar_secs,
+                                        )
+                                    } else {
+                                        0.0
+                                    };
+                                    let net_pnl = ex_pnl - borrow_cost;
+                                    book.add_realized(net_pnl);
+                                    if net_pnl > 0.0 {
+                                        wins += 1;
+                                    }
+                                    realized_count += 1;
+                                    book.set_position(asset_sym, 0.0, 0.0);
+                                    exit_engine_state.remove(&asset_sym);
+                                    last_open_direction.remove(&asset_sym);
+                                    n_trades += 1;
+                                    let ex_row = crate::eval::store::DecisionRow {
+                                        run_id: run.id.clone(),
+                                        decision_index: decision_idx,
+                                        timestamp: bar.timestamp,
+                                        asset: asset.clone(),
+                                        action: reason.to_string(),
+                                        conviction: Some(1.0),
+                                        justification: Some(format!("exit_engine: {reason}")),
+                                        reasoning: None,
+                                        order_size: Some(ex_pos.abs()),
+                                        fill_price: Some(fill_price),
+                                        fill_size: Some(ex_pos.abs()),
+                                        fee: Some(ex_fee),
+                                        pnl_realized: Some(net_pnl),
+                                        delayed: Some(false),
+                                    };
+                                    store.record_decision(&ex_row).await?;
+                                    self.emit_chart(
+                                        &run.id,
+                                        RunChartEvent::Decision(LiveDecisionRow::from(&ex_row)),
+                                    )
+                                    .await;
+                                    self.emit(ProgressEvent::FillRecorded {
+                                        run_id: run.id.clone(),
+                                        side: fill_side_for_action(reason, ex_pos).into(),
+                                        price: fill_price,
+                                        qty: ex_pos.abs(),
+                                        fee: ex_fee,
+                                    });
+                                    decision_idx += 1;
+                                    continue 'asset;
+                                }
+                                ExitSignal::PartialExit {
+                                    label,
+                                    close_fraction_of_remaining,
+                                    urgency,
+                                    ..
+                                } => {
+                                    let (eff_open, eff_slip, eff_spread, eff_fee_bps) =
+                                        resolve_exit_execution_costs(
+                                            effective_features.execution_policy,
+                                            strategy.execution_policy.as_ref(),
+                                            &ex_costs,
+                                            urgency,
+                                            ex_pos < 0.0,
+                                            next_bar_open,
+                                            fill_bar,
+                                        );
+                                    let close_units = ex_pos.abs() * close_fraction_of_remaining;
+                                    let direction_sign = if ex_pos > 0.0 { 1.0_f64 } else { -1.0 };
+                                    let adverse_frac = (eff_slip / 10_000.0)
+                                        + (eff_spread / 10_000.0 / 2.0);
+                                    let fill_price = eff_open * (1.0 - adverse_frac * direction_sign);
+                                    let fee = close_units * fill_price * (eff_fee_bps / 10_000.0);
+                                    let pnl = ex_pos * close_fraction_of_remaining * (fill_price - ex_entry) - fee;
+                                    let remaining = ex_pos * (1.0 - close_fraction_of_remaining);
+                                    book.add_realized(pnl);
+                                    book.set_position(asset_sym, remaining, ex_entry);
+                                    n_trades += 1;
+                                    let pt_row = crate::eval::store::DecisionRow {
+                                        run_id: run.id.clone(),
+                                        decision_index: decision_idx,
+                                        timestamp: bar.timestamp,
+                                        asset: asset.clone(),
+                                        action: format!("partial_{}", label.to_ascii_lowercase()),
+                                        conviction: Some(1.0),
+                                        justification: Some(format!(
+                                            "exit_engine: partial {label} ({:.0}%)",
+                                            close_fraction_of_remaining * 100.0
+                                        )),
+                                        reasoning: None,
+                                        order_size: Some(close_units),
+                                        fill_price: Some(fill_price),
+                                        fill_size: Some(close_units),
+                                        fee: Some(fee),
+                                        pnl_realized: Some(pnl),
+                                        delayed: Some(false),
+                                    };
+                                    store.record_decision(&pt_row).await?;
+                                    self.emit_chart(
+                                        &run.id,
+                                        RunChartEvent::Decision(LiveDecisionRow::from(&pt_row)),
+                                    )
+                                    .await;
+                                    decision_idx += 1;
+                                    continue 'asset;
+                                }
+                            }
                         }
                     }
                 }
@@ -2824,6 +2996,69 @@ impl Executor {
                         .map(|b| (b.open, b.high, b.low, b.close))
                         .unwrap_or((bar.close, bar.close, bar.close, bar.close));
 
+                    let (req_next_open, req_slip_bps, req_spread_bps, req_taker_bps) =
+                        if effective_features.execution_policy {
+                            if let Some(ep) = strategy.execution_policy.as_ref().filter(|p| p.enabled)
+                            {
+                                let urgency = if applied_action == "flat" {
+                                    ep.tp_urgency
+                                } else {
+                                    ep.entry_urgency
+                                };
+                                let side_is_buy = applied_action == "long_open"
+                                    || (applied_action == "flat" && pre_fill_position < 0.0);
+                                let dec = crate::strategies::resolve_execution_decision(
+                                    ep,
+                                    effective_spread_bps,
+                                    urgency,
+                                    side_is_buy,
+                                    next_bar_open,
+                                );
+                                match (dec.order_kind, dec.limit_price) {
+                                    (
+                                        crate::strategies::ExecutionOrderKind::MakerLimit,
+                                        Some(limit_px),
+                                    ) => {
+                                        let touched = if side_is_buy {
+                                            fill_bar_low <= limit_px
+                                        } else {
+                                            fill_bar_high >= limit_px
+                                        };
+                                        if touched || !ep.fallback_to_taker {
+                                            (limit_px, 0.0, 0.0, effective_maker_bps)
+                                        } else {
+                                            (
+                                                next_bar_open,
+                                                effective_slip_bps,
+                                                effective_spread_bps,
+                                                effective_taker_bps,
+                                            )
+                                        }
+                                    }
+                                    _ => (
+                                        next_bar_open,
+                                        effective_slip_bps,
+                                        effective_spread_bps,
+                                        effective_taker_bps,
+                                    ),
+                                }
+                            } else {
+                                (
+                                    next_bar_open,
+                                    effective_slip_bps,
+                                    effective_spread_bps,
+                                    effective_taker_bps,
+                                )
+                            }
+                        } else {
+                            (
+                                next_bar_open,
+                                effective_slip_bps,
+                                effective_spread_bps,
+                                effective_taker_bps,
+                            )
+                        };
+
                     // executor-trait-extraction: fill production now routes
                     // through the FillSink trait. SimulatedFills::submit
                     // runs the verbatim pre-refactor `simulate_fill` body;
@@ -2837,11 +3072,11 @@ impl Executor {
                             pos: pre_fill_position,
                             entry: pre_fill_entry,
                             action: applied_action.clone(),
-                            next_open: next_bar_open,
+                            next_open: req_next_open,
                             bar_volume: bar.volume,
-                            slip_bps: effective_slip_bps,
-                            spread_bps: effective_spread_bps,
-                            taker_bps: effective_taker_bps,
+                            slip_bps: req_slip_bps,
+                            spread_bps: req_spread_bps,
+                            taker_bps: req_taker_bps,
                             maker_bps: effective_maker_bps,
                             equity,
                             risk_pct: strategy.risk.risk_pct_per_trade * veto_size_mult,
@@ -2959,30 +3194,59 @@ impl Executor {
                                 parsed.tp2_pct,
                             )
                         };
-                        sltp_state.insert(
-                            asset_sym,
-                            crate::eval::executor::sltp::PositionRiskState::new(
-                                direction,
-                                fill.new_entry,
-                                sl_pct,
-                                tp_pct,
-                                entry_atr,
-                                trailing_stop_pct,
-                                breakeven_trigger_pct,
-                                breakeven_offset_pct,
-                                fade_sl_bars,
-                                fade_sl_start_pct,
-                                fade_sl_end_pct,
-                                max_bars_held,
-                                effective_sl_atr_mult,
-                                model_tp_atr_mult,
-                                tp1_pct,
-                                tp1_close_fraction,
-                                tp2_pct,
-                            ),
-                        );
+                        let use_decoupled_exit = effective_features.decoupled_exit_engine
+                            && strategy
+                                .exit_policy
+                                .as_ref()
+                                .is_some_and(|p| p.enabled);
+                        if use_decoupled_exit {
+                            let ep = strategy.exit_policy.as_ref().expect("checked");
+                            let atr_period = ep
+                                .atr_trailing_stop
+                                .as_ref()
+                                .map(|a| a.atr_period)
+                                .unwrap_or(14);
+                            let ex_atr = crate::eval::executor::exit_engine::compute_atr_period(
+                                history_slice,
+                                atr_period,
+                            );
+                            exit_engine_state.insert(
+                                asset_sym,
+                                crate::eval::executor::exit_engine::ExitEngineState::new(
+                                    direction,
+                                    fill.new_entry,
+                                    ex_atr,
+                                    ep.clone(),
+                                ),
+                            );
+                            sltp_state.remove(&asset_sym);
+                        } else {
+                            sltp_state.insert(
+                                asset_sym,
+                                crate::eval::executor::sltp::PositionRiskState::new(
+                                    direction,
+                                    fill.new_entry,
+                                    sl_pct,
+                                    tp_pct,
+                                    entry_atr,
+                                    trailing_stop_pct,
+                                    breakeven_trigger_pct,
+                                    breakeven_offset_pct,
+                                    fade_sl_bars,
+                                    fade_sl_start_pct,
+                                    fade_sl_end_pct,
+                                    max_bars_held,
+                                    effective_sl_atr_mult,
+                                    model_tp_atr_mult,
+                                    tp1_pct,
+                                    tp1_close_fraction,
+                                    tp2_pct,
+                                ),
+                            );
+                        }
                     } else if fill.new_pos.abs() <= f64::EPSILON {
                         sltp_state.remove(&asset_sym);
+                        exit_engine_state.remove(&asset_sym);
                     }
                 }
 
@@ -7556,6 +7820,80 @@ fn resolve_bar_costs(
 /// Returns `(pnl, fee, fill_price)`. Slippage and half-spread are adverse to
 /// the exiting side: long exits fill slightly below `next_open`, short exits
 /// slightly above.
+fn effective_features_for_run() -> xvision_core::config::FeatureFlagsConfig {
+    let cfg_path = std::env::var(xvision_core::config::XVN_CONFIG_PATH_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var(xvision_core::config::XVN_CONFIG_ENV)
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let p = std::path::PathBuf::from("config/default.toml");
+            p.is_file().then_some(p)
+        });
+    xvision_core::config::load_effective_features(cfg_path.as_deref())
+}
+
+fn resolve_exit_execution_costs(
+    exec_feature_enabled: bool,
+    policy: Option<&crate::strategies::ExecutionPolicyConfig>,
+    costs: &ResolvedBarCosts,
+    urgency: crate::strategies::OrderUrgency,
+    side_is_buy: bool,
+    next_bar_open: f64,
+    fill_bar: Option<&Ohlcv>,
+) -> (f64, f64, f64, f64) {
+    if !exec_feature_enabled {
+        return (
+            next_bar_open,
+            costs.effective_slip_bps,
+            costs.effective_spread_bps,
+            costs.effective_taker_bps,
+        );
+    }
+    let Some(ep) = policy.filter(|p| p.enabled) else {
+        return (
+            next_bar_open,
+            costs.effective_slip_bps,
+            costs.effective_spread_bps,
+            costs.effective_taker_bps,
+        );
+    };
+    let dec = crate::strategies::resolve_execution_decision(
+        ep,
+        costs.effective_spread_bps,
+        urgency,
+        side_is_buy,
+        next_bar_open,
+    );
+    if let (crate::strategies::ExecutionOrderKind::MakerLimit, Some(limit_px)) =
+        (dec.order_kind, dec.limit_price)
+    {
+        let touched = fill_bar
+            .map(|b| {
+                if side_is_buy {
+                    b.low <= limit_px
+                } else {
+                    b.high >= limit_px
+                }
+            })
+            .unwrap_or(true);
+        if touched || !ep.fallback_to_taker {
+            return (limit_px, 0.0, 0.0, costs.effective_maker_bps);
+        }
+    }
+    (
+        next_bar_open,
+        costs.effective_slip_bps,
+        costs.effective_spread_bps,
+        costs.effective_taker_bps,
+    )
+}
+
 fn apply_sltp_full_exit(
     position: f64,
     entry_price: f64,
@@ -8606,6 +8944,8 @@ mod tests {
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         }
     }
 

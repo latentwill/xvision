@@ -138,6 +138,7 @@ mod tests {
             stop_loss_pct: None,
             take_profit_pct: None,
             idempotency_key: "cycle-hl-test".into(),
+            execution_hint: None,
         }
     }
 

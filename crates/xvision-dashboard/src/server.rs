@@ -35,6 +35,8 @@
 // 17c. PUT    /api/strategy/:id/filter                 strategies::put_filter
 // 17d. DELETE /api/strategy/:id/filter                 strategies::delete_filter
 // 17e. PUT    /api/strategy/:id/mechanistic            strategies::put_mechanistic
+// 17e2. PUT/DELETE /api/strategy/:id/exit-policy     strategies::put_exit_policy / delete_exit_policy
+// 17e3. PUT/DELETE /api/strategy/:id/execution-policy strategies::put_execution_policy / delete_execution_policy
 // 17f. PUT    /api/strategy/:id/agents/:role/checkpoint strategies::put_agent_checkpoint
 // 18. POST   /api/strategy/:id/validate               strategies::post_validate
 // 18b. GET   /api/strategy/:id/validate               strategies::validate_get_hint (F4 hint → 405)
@@ -75,6 +77,7 @@
 // 36b. PUT   /api/settings/data-tools                settings::data_tools::put
 // 36c. PUT   /api/settings/decision-models           settings::decision_models::put
 // 36d. POST  /api/settings/decision-models/test-vertex settings::decision_models::test_vertex
+// 36e. PUT   /api/settings/features                  settings::features::put
 // 37. POST   /api/settings/providers                  settings::providers::add
 // 38. PUT    /api/settings/providers/:name            settings::providers::update
 // 39. DELETE /api/settings/providers/:name            settings::providers::remove
@@ -108,6 +111,8 @@
 // 61. POST  /api/assets/refresh               assets_refresh::refresh
 // 62. POST  /api/live/deploy/degen-arena      settings::brokers::set_degen_arena
 // 62b. DELETE /api/live/deploy/degen-arena    settings::brokers::delete_degen_arena
+// 63. PUT    /api/regime-router               regime_router::put
+// 64. POST   /api/regime-router/evaluate      regime_router::evaluate
 //
 // READ-ONLY routes (GET, GET SSE) — no require_auth layer:
 //
@@ -161,6 +166,7 @@
 //  R45. GET  /api/settings/observability
 //  R45b. GET /api/settings/data-tools
 //  R45c. GET /api/settings/decision-models
+//  R45d. GET /api/settings/features
 //  R46. GET  /api/settings/providers
 //  R47. GET  /api/settings/providers/:name
 //  R48. GET  /api/settings/providers/:name/models
@@ -223,7 +229,7 @@ use crate::routes::{
     health::health,
     live_broker as live_broker_route, live_deployments as live_deployments_route,
     marketplace as marketplace_route, marketplace_read as marketplace_read_route, memory as memory_route,
-    nanochat, optimizations as optimizations_route, safety as safety_route, scenarios,
+    nanochat, optimizations as optimizations_route, regime_router, safety as safety_route, scenarios,
     search as search_route, settings, settings_autoresearch as settings_autoresearch_route, skills,
     static_files, strategies, strategies_folder as strategies_folder_route, tools as tools_route,
     version::version,
@@ -515,6 +521,8 @@ fn readonly_router(state: AppState) -> Router {
         .route("/api/settings/observability", get(settings::observability::get))
         .route("/api/settings/data-tools", get(settings::data_tools::get))
         .route("/api/settings/decision-models", get(settings::decision_models::get))
+        .route("/api/settings/features", get(settings::features::get))
+        .route("/api/regime-router", get(regime_router::get))
         .route("/api/settings/memory", get(settings::memory::get))
         .route("/api/settings/memory/status", get(settings::memory::status))
         .route(
@@ -692,6 +700,14 @@ fn mutating_router(state: AppState) -> Router {
             put(strategies::put_filter).delete(strategies::delete_filter),
         )
         .route("/api/strategy/:id/mechanistic", put(strategies::put_mechanistic))
+        .route(
+            "/api/strategy/:id/exit-policy",
+            put(strategies::put_exit_policy).delete(strategies::delete_exit_policy),
+        )
+        .route(
+            "/api/strategy/:id/execution-policy",
+            put(strategies::put_execution_policy).delete(strategies::delete_execution_policy),
+        )
         .route(
             "/api/strategy/:id/agents/:role/checkpoint",
             put(strategies::put_agent_checkpoint),
@@ -928,6 +944,10 @@ fn mutating_router(state: AppState) -> Router {
             "/api/settings/decision-models/test-vertex",
             post(settings::decision_models::test_vertex),
         )
+        .route("/api/settings/features", put(settings::features::put))
+        // ── Portfolio Regime Router ───────────────────────────────────────
+        .route("/api/regime-router", put(regime_router::put))
+        .route("/api/regime-router/evaluate", post(regime_router::evaluate))
         // ── Settings: providers ───────────────────────────────────────────
         .route("/api/settings/providers", post(settings::providers::add))
         .route(

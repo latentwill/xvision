@@ -292,6 +292,8 @@ async fn list_returns_summaries_for_existing_strategys() {
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
     store.save(&strategy).await.unwrap();
 

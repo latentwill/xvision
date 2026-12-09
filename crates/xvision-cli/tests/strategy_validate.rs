@@ -140,6 +140,8 @@ fn seed_strategy_with_trader(
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         };
 
         let store = FilesystemStore::new(strategy_store_dir(&home));
@@ -196,6 +198,8 @@ fn seed_strategy_with_missing_agent(home: &Path, strategy_name: &str) -> String 
         mechanistic_config: None,
         briefing_indicators: Vec::new(),
         tunable_bounds: Vec::new(),
+        exit_policy: None,
+        execution_policy: None,
     };
 
     let rt = tokio::runtime::Builder::new_current_thread()

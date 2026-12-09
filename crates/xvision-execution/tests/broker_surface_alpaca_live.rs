@@ -104,6 +104,7 @@ async fn alpaca_paper_crypto_submit_simple_market() {
         stop_loss_pct: Some(2.0),
         take_profit_pct: Some(5.0),
         idempotency_key: key.clone(),
+        execution_hint: None,
     };
 
     let conf = surface

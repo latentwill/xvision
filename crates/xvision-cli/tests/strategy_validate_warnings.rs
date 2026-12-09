@@ -126,6 +126,8 @@ fn seed_unfiltered_trader_strategy(home: &Path, display_name: &str, acknowledge_
             mechanistic_config: None,
             briefing_indicators: Vec::new(),
             tunable_bounds: Vec::new(),
+            exit_policy: None,
+            execution_policy: None,
         };
         let store = FilesystemStore::new(strategy_store_dir(&home));
         store.save(&strategy).await.unwrap();

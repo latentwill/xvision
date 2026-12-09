@@ -925,6 +925,7 @@ mod tests {
             stop_loss_pct: Some(2.0),
             take_profit_pct: Some(4.0),
             idempotency_key: "cycle-xyz".into(),
+            execution_hint: None,
         }
     }
 

@@ -248,6 +248,7 @@
         "--from",
         "--granularity",
         "--help",
+        "--source",
         "--to"
       ],
       "mutates": true,
@@ -513,6 +514,217 @@
       "path": [
         "dashboard",
         "serve"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [
+        "--help"
+      ],
+      "mutates": false,
+      "path": [
+        "decision-model"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--accept",
+        "--help",
+        "--json",
+        "--max-size-mult",
+        "--min-size-mult",
+        "--model",
+        "--p-max",
+        "--sizing-curve",
+        "--strategy",
+        "--threshold",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "apply"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--backend",
+        "--disable",
+        "--enable",
+        "--help",
+        "--json",
+        "--onnx-models-dir",
+        "--register-provider",
+        "--sizing-curve",
+        "--threshold",
+        "--vertex-account",
+        "--vertex-location",
+        "--vertex-model",
+        "--vertex-project",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "configure"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "help"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "help",
+        "apply"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "help",
+        "configure"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "help",
+        "help"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "help",
+        "list-models"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "help",
+        "status"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "help",
+        "test-vertex"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "help",
+        "train"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--dir",
+        "--help",
+        "--json",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "list-models"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--help",
+        "--json",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "status"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--account",
+        "--help",
+        "--json",
+        "--location",
+        "--model",
+        "--project",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "test-vertex"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--backend",
+        "--cadence-minutes",
+        "--cohort-dir",
+        "--embargo-hours",
+        "--help",
+        "--json",
+        "--out",
+        "--splits"
+      ],
+      "mutates": false,
+      "path": [
+        "decision-model",
+        "train"
       ]
     },
     {
@@ -1034,6 +1246,7 @@
         "--profile",
         "--provider",
         "--record-trajectory",
+        "--replay-trajectory",
         "--review-model",
         "--review-provider",
         "--scenario",
@@ -1402,6 +1615,113 @@
     },
     {
       "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [
+        "--help"
+      ],
+      "mutates": false,
+      "path": [
+        "features"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--help",
+        "--json",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "features",
+        "get"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "features",
+        "help"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "features",
+        "help",
+        "get"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "features",
+        "help",
+        "help"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "features",
+        "help",
+        "list"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "features",
+        "help",
+        "set"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--help",
+        "--json",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "features",
+        "list"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--help",
+        "--json",
+        "--xvn-home"
+      ],
+      "mutates": true,
+      "path": [
+        "features",
+        "set"
+      ]
+    },
+    {
+      "aliases": [],
       "has_subcommands": false,
       "long_flags": [
         "--asset",
@@ -1749,6 +2069,82 @@
     },
     {
       "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "decision-model"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "decision-model",
+        "apply"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "decision-model",
+        "configure"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "decision-model",
+        "list-models"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "decision-model",
+        "status"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "decision-model",
+        "test-vertex"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "decision-model",
+        "train"
+      ]
+    },
+    {
+      "aliases": [],
       "has_subcommands": false,
       "long_flags": [],
       "mutates": false,
@@ -2061,6 +2457,49 @@
         "help",
         "experiment",
         "update"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "features"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "features",
+        "get"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "features",
+        "list"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "help",
+        "features",
+        "set"
       ]
     },
     {
@@ -2602,6 +3041,28 @@
       "path": [
         "help",
         "optimize",
+        "accept"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "optimize",
+        "apply-dspy"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "optimize",
         "cancel"
       ]
     },
@@ -2657,6 +3118,28 @@
       "path": [
         "help",
         "optimize",
+        "export-wakeups"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "optimize",
+        "grid"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "optimize",
         "inspect"
       ]
     },
@@ -2693,6 +3176,17 @@
         "optimize",
         "lineage",
         "show"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "optimize",
+        "log"
       ]
     },
     {
@@ -2833,6 +3327,60 @@
       "path": [
         "help",
         "provider",
+        "show"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "regime-router"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "regime-router",
+        "evaluate"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "help",
+        "regime-router",
+        "set-route"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "help",
+        "regime-router",
+        "set-thresholds"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "help",
+        "regime-router",
         "show"
       ]
     },
@@ -3346,6 +3894,28 @@
         "help",
         "strategy",
         "run"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "help",
+        "strategy",
+        "set-execution-policy"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "help",
+        "strategy",
+        "set-exit-policy"
       ]
     },
     {
@@ -4764,6 +5334,46 @@
       "aliases": [],
       "has_subcommands": false,
       "long_flags": [
+        "--accepted-by",
+        "--db",
+        "--display-name",
+        "--help",
+        "--json",
+        "--strategy-id",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "accept"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--accept",
+        "--artifact",
+        "--help",
+        "--holdout-end",
+        "--holdout-start",
+        "--json",
+        "--max-size-mult",
+        "--model",
+        "--provider",
+        "--strategy",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "apply-dspy"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
         "--db",
         "--help",
         "--session",
@@ -4835,12 +5445,73 @@
     },
     {
       "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--fee-bps",
+        "--help",
+        "--holdout-end",
+        "--holdout-start",
+        "--json",
+        "--out",
+        "--strategy",
+        "--train-end",
+        "--train-start",
+        "--val-end",
+        "--val-start",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "export-wakeups"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--evaluate",
+        "--help",
+        "--json",
+        "--max-combos",
+        "--strategy"
+      ],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "grid"
+      ]
+    },
+    {
+      "aliases": [],
       "has_subcommands": true,
       "long_flags": [],
       "mutates": false,
       "path": [
         "optimize",
         "help"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "help",
+        "accept"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "help",
+        "apply-dspy"
       ]
     },
     {
@@ -4906,6 +5577,28 @@
       "path": [
         "optimize",
         "help",
+        "export-wakeups"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "help",
+        "grid"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "help",
         "help"
       ]
     },
@@ -4953,6 +5646,17 @@
         "help",
         "lineage",
         "show"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "help",
+        "log"
       ]
     },
     {
@@ -5109,6 +5813,19 @@
       "has_subcommands": false,
       "long_flags": [
         "--db",
+        "--help"
+      ],
+      "mutates": false,
+      "path": [
+        "optimize",
+        "log"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--db",
         "--help",
         "--json",
         "--limit",
@@ -5128,6 +5845,7 @@
         "--baseline-start",
         "--budget",
         "--config",
+        "--cycles",
         "--day-end",
         "--day-start",
         "--db",
@@ -5139,7 +5857,6 @@
         "--judge-provider",
         "--max-consecutive-errors",
         "--max-consecutive-zero-keep",
-        "--max-cycles",
         "--max-output-tokens",
         "--mock",
         "--model",
@@ -5148,6 +5865,7 @@
         "--objective",
         "--provider",
         "--session-id",
+        "--sleep-secs",
         "--strategy"
       ],
       "mutates": true,
@@ -5420,6 +6138,158 @@
       ],
       "mutates": false,
       "path": [
+        "regime-router"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--asset",
+        "--capital",
+        "--help",
+        "--json",
+        "--scenario",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "regime-router",
+        "evaluate"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "regime-router",
+        "help"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "regime-router",
+        "help",
+        "evaluate"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "regime-router",
+        "help",
+        "help"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "regime-router",
+        "help",
+        "set-route"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "regime-router",
+        "help",
+        "set-thresholds"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": false,
+      "path": [
+        "regime-router",
+        "help",
+        "show"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--cash",
+        "--enabled",
+        "--help",
+        "--json",
+        "--notes",
+        "--strategy",
+        "--weight",
+        "--xvn-home"
+      ],
+      "mutates": true,
+      "path": [
+        "regime-router",
+        "set-route"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--adx-period",
+        "--cash-reserve-pct",
+        "--crash-cash-floor-pct",
+        "--crash-drawdown-pct",
+        "--crash-vol-pct",
+        "--expansion-vol-pct",
+        "--help",
+        "--htf-bars",
+        "--json",
+        "--min-dwell-bars",
+        "--transition-policy",
+        "--trend-adx",
+        "--vol-pct-window",
+        "--vol-window",
+        "--xvn-home"
+      ],
+      "mutates": true,
+      "path": [
+        "regime-router",
+        "set-thresholds"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--help",
+        "--json",
+        "--xvn-home"
+      ],
+      "mutates": false,
+      "path": [
+        "regime-router",
+        "show"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": true,
+      "long_flags": [
+        "--help"
+      ],
+      "mutates": false,
+      "path": [
         "run"
       ]
     },
@@ -5574,18 +6444,19 @@
       "aliases": [],
       "has_subcommands": false,
       "long_flags": [
+        "--data-source",
         "--dry-run",
-        "--fees-maker",
-        "--fees-taker",
         "--from",
         "--from-file",
         "--help",
         "--json",
         "--latency-ms",
+        "--maker-bps",
         "--name",
         "--notes",
         "--slippage",
         "--tag",
+        "--taker-bps",
         "--to",
         "--venue",
         "--warmup-bars"
@@ -6472,6 +7343,28 @@
       "aliases": [],
       "has_subcommands": false,
       "long_flags": [],
+      "mutates": true,
+      "path": [
+        "strategy",
+        "help",
+        "set-execution-policy"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
+      "mutates": true,
+      "path": [
+        "strategy",
+        "help",
+        "set-exit-policy"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [],
       "mutates": false,
       "path": [
         "strategy",
@@ -6538,6 +7431,7 @@
       "aliases": [],
       "has_subcommands": false,
       "long_flags": [
+        "--allow-degenerate",
         "--help",
         "--name"
       ],
@@ -6553,6 +7447,7 @@
       "long_flags": [
         "--help",
         "--json",
+        "--require-review",
         "--since-days",
         "--sort",
         "--top"
@@ -6771,6 +7666,51 @@
       "path": [
         "strategy",
         "run"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--clear",
+        "--enabled",
+        "--fallback-to-taker",
+        "--from-json",
+        "--help",
+        "--json",
+        "--maker-offset-bps",
+        "--max-spread-bps-taker",
+        "--min-spread-bps-maker",
+        "--mode",
+        "--post-only"
+      ],
+      "mutates": true,
+      "path": [
+        "strategy",
+        "set-execution-policy"
+      ]
+    },
+    {
+      "aliases": [],
+      "has_subcommands": false,
+      "long_flags": [
+        "--atr-period",
+        "--atr-trail-mult",
+        "--base-time-bars",
+        "--clear",
+        "--enabled",
+        "--from-json",
+        "--hard-sl-pct",
+        "--help",
+        "--json",
+        "--vol-max-bars",
+        "--vol-min-bars",
+        "--vol-strength"
+      ],
+      "mutates": true,
+      "path": [
+        "strategy",
+        "set-exit-policy"
       ]
     },
     {

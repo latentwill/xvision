@@ -456,6 +456,232 @@ impl DonchianState {
     }
 }
 
+/// Output of [`AdxState`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdxOutput {
+    pub adx: f64,
+    pub di_plus: f64,
+    pub di_minus: f64,
+}
+
+/// Incremental Wilder-smoothed Average Directional Index (ADX, +DI, -DI).
+#[derive(Debug, Clone)]
+pub struct AdxState {
+    period: usize,
+    prev_high: Option<f64>,
+    prev_low: Option<f64>,
+    prev_close: Option<f64>,
+    tr_sum: f64,
+    dm_plus_sum: f64,
+    dm_minus_sum: f64,
+    dm_count: usize,
+    smoothed_tr: Option<f64>,
+    smoothed_dm_plus: Option<f64>,
+    smoothed_dm_minus: Option<f64>,
+    dx_sum: f64,
+    dx_count: usize,
+    adx: Option<f64>,
+    last_di_plus: f64,
+    last_di_minus: f64,
+}
+
+impl AdxState {
+    pub fn new(period: usize) -> Self {
+        assert!(period > 0, "period must be > 0");
+        Self {
+            period,
+            prev_high: None,
+            prev_low: None,
+            prev_close: None,
+            tr_sum: 0.0,
+            dm_plus_sum: 0.0,
+            dm_minus_sum: 0.0,
+            dm_count: 0,
+            smoothed_tr: None,
+            smoothed_dm_plus: None,
+            smoothed_dm_minus: None,
+            dx_sum: 0.0,
+            dx_count: 0,
+            adx: None,
+            last_di_plus: 0.0,
+            last_di_minus: 0.0,
+        }
+    }
+
+    pub fn push(&mut self, high: f64, low: f64, close: f64) {
+        let (Some(ph), Some(pl), Some(pc)) = (self.prev_high, self.prev_low, self.prev_close)
+        else {
+            self.prev_high = Some(high);
+            self.prev_low = Some(low);
+            self.prev_close = Some(close);
+            return;
+        };
+        self.prev_high = Some(high);
+        self.prev_low = Some(low);
+        self.prev_close = Some(close);
+
+        let tr = true_range(high, low, pc);
+        let up_move = high - ph;
+        let down_move = pl - low;
+        let dm_plus = if up_move > down_move && up_move > 0.0 {
+            up_move
+        } else {
+            0.0
+        };
+        let dm_minus = if down_move > up_move && down_move > 0.0 {
+            down_move
+        } else {
+            0.0
+        };
+
+        let p = self.period as f64;
+        if let (Some(str_v), Some(sdp_v), Some(sdm_v)) = (
+            self.smoothed_tr,
+            self.smoothed_dm_plus,
+            self.smoothed_dm_minus,
+        ) {
+            self.smoothed_tr = Some(str_v - str_v / p + tr);
+            self.smoothed_dm_plus = Some(sdp_v - sdp_v / p + dm_plus);
+            self.smoothed_dm_minus = Some(sdm_v - sdm_v / p + dm_minus);
+        } else {
+            self.tr_sum += tr;
+            self.dm_plus_sum += dm_plus;
+            self.dm_minus_sum += dm_minus;
+            self.dm_count += 1;
+            if self.dm_count == self.period {
+                self.smoothed_tr = Some(self.tr_sum);
+                self.smoothed_dm_plus = Some(self.dm_plus_sum);
+                self.smoothed_dm_minus = Some(self.dm_minus_sum);
+            } else {
+                return;
+            }
+        }
+
+        let tr_s = self.smoothed_tr.unwrap_or(0.0);
+        let dp_s = self.smoothed_dm_plus.unwrap_or(0.0);
+        let dm_s = self.smoothed_dm_minus.unwrap_or(0.0);
+        let di_plus = if tr_s > 0.0 { 100.0 * dp_s / tr_s } else { 0.0 };
+        let di_minus = if tr_s > 0.0 { 100.0 * dm_s / tr_s } else { 0.0 };
+        self.last_di_plus = di_plus;
+        self.last_di_minus = di_minus;
+
+        let di_sum = di_plus + di_minus;
+        let dx = if di_sum > 0.0 {
+            100.0 * (di_plus - di_minus).abs() / di_sum
+        } else {
+            0.0
+        };
+
+        if let Some(prev_adx) = self.adx {
+            self.adx = Some((prev_adx * (p - 1.0) + dx) / p);
+        } else {
+            self.dx_sum += dx;
+            self.dx_count += 1;
+            if self.dx_count == self.period {
+                self.adx = Some(self.dx_sum / p);
+            }
+        }
+    }
+
+    pub fn value(&self) -> Option<AdxOutput> {
+        self.adx.map(|adx| AdxOutput {
+            adx,
+            di_plus: self.last_di_plus,
+            di_minus: self.last_di_minus,
+        })
+    }
+}
+
+/// Output of [`RealizedVolPercentileState`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RealizedVolOutput {
+    /// Per-bar log-return population standard deviation over `vol_window`.
+    pub realized_vol: f64,
+    /// Empirical percentile rank of `realized_vol` within the trailing
+    /// `percentile_window` observations, in `[0.0, 100.0]`.
+    pub percentile: f64,
+}
+
+/// Incremental realized volatility + trailing percentile state.
+#[derive(Debug, Clone)]
+pub struct RealizedVolPercentileState {
+    prev_close: Option<f64>,
+    returns_window: WindowState,
+    history: VecDeque<f64>,
+    percentile_window: usize,
+    latest: Option<RealizedVolOutput>,
+}
+
+impl RealizedVolPercentileState {
+    pub fn new(vol_window: usize, percentile_window: usize) -> Self {
+        assert!(vol_window >= 2, "vol_window must be >= 2");
+        assert!(percentile_window >= 1, "percentile_window must be >= 1");
+        Self {
+            prev_close: None,
+            returns_window: WindowState::new(vol_window),
+            history: VecDeque::with_capacity(percentile_window),
+            percentile_window,
+            latest: None,
+        }
+    }
+
+    pub fn push(&mut self, close: f64) {
+        if let Some(prev) = self.prev_close {
+            if prev > 0.0 && close > 0.0 && prev.is_finite() && close.is_finite() {
+                let ret = (close / prev).ln();
+                self.returns_window.push(ret);
+                if let Some(vol) = self.returns_window.stddev() {
+                    if self.history.len() == self.percentile_window {
+                        self.history.pop_front();
+                    }
+                    self.history.push_back(vol);
+                    let count_le = self.history.iter().filter(|&&v| v <= vol).count();
+                    let percentile = 100.0 * (count_le as f64) / (self.history.len() as f64);
+                    self.latest = Some(RealizedVolOutput {
+                        realized_vol: vol,
+                        percentile: percentile.clamp(0.0, 100.0),
+                    });
+                }
+            }
+        }
+        self.prev_close = Some(close);
+    }
+
+    pub fn value(&self) -> Option<RealizedVolOutput> {
+        self.latest
+    }
+}
+
+/// Ordinary-least-squares slope normalized by the first value in `values`.
+/// Returns `None` if fewer than 2 finite values or `values[0]` is zero.
+pub fn compute_normalized_slope(values: &[f64]) -> Option<f64> {
+    if values.len() < 2 {
+        return None;
+    }
+    let first = values[0];
+    if !first.is_finite() || first.abs() < f64::EPSILON {
+        return None;
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let n = values.len() as f64;
+    let sum_x: f64 = (0..values.len()).map(|i| i as f64).sum();
+    let sum_y: f64 = values.iter().sum();
+    let sum_xx: f64 = (0..values.len()).map(|i| (i as f64) * (i as f64)).sum();
+    let sum_xy: f64 = values
+        .iter()
+        .enumerate()
+        .map(|(i, &y)| (i as f64) * y)
+        .sum();
+    let denom = n * sum_xx - sum_x * sum_x;
+    if denom.abs() < f64::EPSILON {
+        return None;
+    }
+    let slope = (n * sum_xy - sum_x * sum_y) / denom;
+    Some(slope / first)
+}
+
 // ---------------------------------------------------------------------------
 // Batch slice helpers backed by the incremental state machines above
 // ---------------------------------------------------------------------------
@@ -559,6 +785,22 @@ pub fn compute_atr_ohlc(high: &[f64], low: &[f64], close: &[f64], period: usize)
     for i in 0..close.len() {
         state.push(high[i], low[i], close[i], prev_close);
         prev_close = Some(close[i]);
+    }
+    state.value()
+}
+
+/// Latest Wilder-smoothed ADX (+DI / -DI) over equal-length OHLC slices (`None` while warming up).
+pub fn compute_adx_ohlc(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    period: usize,
+) -> Option<AdxOutput> {
+    assert_eq!(high.len(), low.len());
+    assert_eq!(low.len(), close.len());
+    let mut state = AdxState::new(period);
+    for i in 0..close.len() {
+        state.push(high[i], low[i], close[i]);
     }
     state.value()
 }
@@ -689,5 +931,68 @@ mod tests {
         assert_eq!(d.lower(), Some(1.0));
         assert_eq!(d.current_upper(), Some(7.0));
         assert_eq!(d.current_lower(), Some(2.0));
+    }
+
+    #[test]
+    fn adx_distinguishes_strong_trend_from_flat_chop() {
+        // Strong persistent uptrend
+        let mut high = Vec::new();
+        let mut low = Vec::new();
+        let mut close = Vec::new();
+        for i in 0..60 {
+            let c = 100.0 + (i as f64) * 1.5;
+            high.push(c + 0.5);
+            low.push(c - 0.3);
+            close.push(c);
+        }
+        let trend = compute_adx_ohlc(&high, &low, &close, 14).expect("adx warm");
+        assert!(trend.adx > 40.0, "expected high ADX, got {}", trend.adx);
+        assert!(trend.di_plus > trend.di_minus);
+
+        // Flat chop
+        let mut ch_high = Vec::new();
+        let mut ch_low = Vec::new();
+        let mut ch_close = Vec::new();
+        for i in 0..60 {
+            let c = 100.0 + if i % 2 == 0 { 0.4 } else { -0.4 };
+            ch_high.push(101.0);
+            ch_low.push(99.0);
+            ch_close.push(c);
+        }
+        let chop = compute_adx_ohlc(&ch_high, &ch_low, &ch_close, 14).expect("adx warm");
+        assert!(chop.adx < 15.0, "expected low ADX in chop, got {}", chop.adx);
+    }
+
+    #[test]
+    fn realized_vol_percentile_tracks_regime_expansion() {
+        let mut state = RealizedVolPercentileState::new(5, 20);
+        // Calm period
+        for i in 0..30 {
+            state.push(100.0 + ((i % 2) as f64) * 0.05);
+        }
+        let calm = state.value().expect("vol warm");
+        assert!(calm.realized_vol < 0.002);
+
+        // Sudden vol spike
+        for i in 0..6 {
+            let px = if i % 2 == 0 { 100.0 } else { 108.0 };
+            state.push(px);
+        }
+        let spike = state.value().expect("spike warm");
+        assert!(spike.realized_vol > calm.realized_vol * 5.0);
+        assert!((0.0..=100.0).contains(&spike.percentile));
+        assert!(spike.percentile >= 90.0);
+    }
+
+    #[test]
+    fn normalized_slope_handles_up_down_flat_and_degenerate() {
+        assert_eq!(compute_normalized_slope(&[100.0]), None);
+        assert_eq!(compute_normalized_slope(&[0.0, 1.0]), None);
+        let up = compute_normalized_slope(&[100.0, 101.0, 102.0, 103.0]).unwrap();
+        assert!((up - 0.01).abs() < 1e-12);
+        let down = compute_normalized_slope(&[100.0, 99.0, 98.0, 97.0]).unwrap();
+        assert!((down + 0.01).abs() < 1e-12);
+        let flat = compute_normalized_slope(&[100.0, 100.0, 100.0]).unwrap();
+        assert!(flat.abs() < 1e-12);
     }
 }
