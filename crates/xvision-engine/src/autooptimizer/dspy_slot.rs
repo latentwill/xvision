@@ -147,15 +147,27 @@ pub fn parse_veto_response_text(raw: &str, max_size_mult: f64) -> VetoDecision {
     }
 }
 
+/// Detailed outcome from Stage-B LLM veto evaluation including token/latency telemetry.
+#[derive(Debug, Clone)]
+pub struct StageBVetoOutcome {
+    pub decision: VetoDecision,
+    pub model: String,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub latency_us: u128,
+    pub parse_fallback: bool,
+    pub response_text: String,
+}
+
 /// Evaluate a flat-entry signal through the compiled DSPy veto/sizing module using
-/// strictly causal features and deterministic `temperature = 0.0`.
-pub async fn evaluate_veto_slot(
+/// strictly causal features and deterministic `temperature = 0.0`, returning full telemetry.
+pub async fn evaluate_veto_slot_detailed(
     dispatch: &dyn LlmDispatch,
     slot: &VetoSlotConfig,
     direction: &str,
     signal_name: &str,
     features: &Value,
-) -> anyhow::Result<VetoDecision> {
+) -> anyhow::Result<StageBVetoOutcome> {
     if let Some(obj) = features.as_object() {
         validate_causal_features(obj)?;
     }
@@ -198,8 +210,35 @@ pub async fn evaluate_veto_slot(
         cache_control: None,
         force_json: true,
     };
+    let started = std::time::Instant::now();
     let resp = dispatch.complete(req).await?;
-    Ok(parse_veto_response_text(&resp.text(), slot.max_size_mult))
+    let latency_us = started.elapsed().as_micros();
+    let response_text = resp.text();
+    let decision = parse_veto_response_text(&response_text, slot.max_size_mult);
+    let parse_fallback = decision.rationale == "parse_fallback";
+    Ok(StageBVetoOutcome {
+        decision,
+        model: slot.model.clone(),
+        input_tokens: resp.input_tokens,
+        output_tokens: resp.output_tokens,
+        latency_us,
+        parse_fallback,
+        response_text,
+    })
+}
+
+/// Evaluate a flat-entry signal through the compiled DSPy veto/sizing module using
+/// strictly causal features and deterministic `temperature = 0.0`.
+pub async fn evaluate_veto_slot(
+    dispatch: &dyn LlmDispatch,
+    slot: &VetoSlotConfig,
+    direction: &str,
+    signal_name: &str,
+    features: &Value,
+) -> anyhow::Result<VetoDecision> {
+    evaluate_veto_slot_detailed(dispatch, slot, direction, signal_name, features)
+        .await
+        .map(|o| o.decision)
 }
 
 #[cfg(test)]

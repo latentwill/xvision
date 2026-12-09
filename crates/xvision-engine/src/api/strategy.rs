@@ -114,6 +114,20 @@ pub struct StrategySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub last_eval_completed_at: Option<String>,
+    /// Strategy decision architecture (`agentic` vs `mechanistic`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub decision_mode: Option<crate::strategies::mechanistic::DecisionMode>,
+    /// True when the strategy enables the Decoupled Exit Engine.
+    #[serde(default)]
+    pub has_exit_policy: bool,
+    /// True when the strategy enables an Execution Policy (maker/taker).
+    #[serde(default)]
+    pub has_execution_policy: bool,
+    /// Active Stage-B veto/sizing backend kind (`"onnx_meta_model"` | `"llm_slot"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub veto_backend_kind: Option<String>,
 }
 
 /// Where a strategy came from: hand-authored (`user`) or minted by the
@@ -477,6 +491,17 @@ async fn hydrate_strategy_summaries(ctx: &ApiContext, ids: &[String]) -> ApiResu
         let bundle_hash = serde_json::to_value(&strategy)
             .ok()
             .map(|v| crate::autooptimizer::ContentHash::of_json(&v).to_hex());
+        let veto_backend_kind = strategy
+            .mechanistic_config
+            .as_ref()
+            .and_then(|c| c.effective_veto_backend())
+            .filter(|b| b.is_enabled())
+            .map(|b| match b {
+                crate::strategies::mechanistic::VetoBackend::OnnxMetaModel { .. } => {
+                    "onnx_meta_model".to_string()
+                }
+                crate::strategies::mechanistic::VetoBackend::LlmSlot(_) => "llm_slot".to_string(),
+            });
         out.push(StrategySummary {
             agent_id: strategy.manifest.id.clone(),
             display_name: strategy.manifest.display_name.clone(),
@@ -499,6 +524,10 @@ async fn hydrate_strategy_summaries(ctx: &ApiContext, ids: &[String]) -> ApiResu
             origin: StrategyOrigin::User,
             evaluated: false,
             last_eval_completed_at: None,
+            decision_mode: Some(strategy.decision_mode),
+            has_exit_policy: strategy.exit_policy.as_ref().is_some_and(|p| p.enabled),
+            has_execution_policy: strategy.execution_policy.as_ref().is_some_and(|p| p.enabled),
+            veto_backend_kind,
         });
     }
     apply_eval_coverage(ctx, &mut out).await?;

@@ -5,8 +5,8 @@ use axum::{extract::State, Json};
 use std::path::PathBuf;
 
 use xvision_engine::api::settings::decision_models::{
-    self, DecisionModelsSnapshot, TestVertexDecisionModelReport, TestVertexDecisionModelRequest,
-    UpdateDecisionModelsRequest,
+    self, DecisionModelsSnapshot, TestOnnxRequest, TestOnnxResult, TestVertexDecisionModelReport,
+    TestVertexDecisionModelRequest, UpdateDecisionModelsRequest,
 };
 
 use crate::error::DashboardError;
@@ -48,5 +48,13 @@ pub async fn test_vertex(
     Json(req): Json<TestVertexDecisionModelRequest>,
 ) -> Result<Json<TestVertexDecisionModelReport>, DashboardError> {
     let report = decision_models::test_vertex(&state.api_context(), &config_path(), req).await?;
+    Ok(Json(report))
+}
+
+pub async fn test_onnx(
+    State(state): State<AppState>,
+    Json(req): Json<TestOnnxRequest>,
+) -> Result<Json<TestOnnxResult>, DashboardError> {
+    let report = decision_models::test_onnx(&state.api_context(), &config_path(), req).await?;
     Ok(Json(report))
 }

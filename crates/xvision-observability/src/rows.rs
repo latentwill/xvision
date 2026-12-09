@@ -43,6 +43,8 @@ pub struct SpanRow {
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_us: Option<i64>,
     pub attributes_json: Option<String>,
     pub error_json: Option<String>,
 }

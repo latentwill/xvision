@@ -127,6 +127,8 @@ pub struct DecisionExportRow {
     pub fee: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pnl_realized: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<crate::eval::store::DecisionTelemetry>,
 }
 
 impl From<&DecisionRow> for DecisionExportRow {
@@ -144,6 +146,7 @@ impl From<&DecisionRow> for DecisionExportRow {
             fill_size: row.fill_size,
             fee: row.fee,
             pnl_realized: row.pnl_realized,
+            telemetry: None,
         }
     }
 }
@@ -267,12 +270,20 @@ pub async fn build_export(ctx: &ApiContext, run_id: &str) -> ApiResult<EvalRunEx
         None => Vec::new(),
     };
 
+    let mut telemetry_by_idx = store
+        .list_decision_telemetry(&run.id)
+        .await
+        .unwrap_or_default();
     let decisions: Vec<DecisionExportRow> = store
         .read_decisions(&run.id)
         .await
         .map_err(|e| ApiError::Internal(format!("read_decisions: {e:#}")))?
         .iter()
-        .map(DecisionExportRow::from)
+        .map(|row| {
+            let mut out = DecisionExportRow::from(row);
+            out.telemetry = telemetry_by_idx.remove(&row.decision_index);
+            out
+        })
         .collect();
 
     let equity_samples: Vec<EquitySample> = store

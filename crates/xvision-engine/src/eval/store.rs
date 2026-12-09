@@ -68,6 +68,63 @@ pub struct ListFilter {
     pub since: Option<DateTime<Utc>>,
 }
 
+/// Structured 0.40 per-decision telemetry persisted in `eval_decisions.telemetry_json`.
+/// Captures fill provenance, execution-policy routing, ONNX/Stage-B veto outputs,
+/// and ExitEngine state without bloating legacy `DecisionRow` struct literals.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DecisionTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggressor_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slip_bps_applied: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_bps_applied: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_bps_applied: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_share: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_cap_bound: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_to_taker: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_p_win: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onnx_size_mult: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
+    pub onnx_latency_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_b_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_b_vetoed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_engine_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwm_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_stop_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakeven_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_label: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionRow {
     pub run_id: String,
@@ -1099,6 +1156,59 @@ impl RunStore {
     }
 
     pub async fn record_decision(&self, row: &DecisionRow) -> Result<()> {
+        self.record_decision_with_telemetry(row, None).await
+    }
+
+    pub async fn record_decision_with_telemetry(
+        &self,
+        row: &DecisionRow,
+        telemetry: Option<&DecisionTelemetry>,
+    ) -> Result<()> {
+        let telemetry_json = telemetry
+            .map(serde_json::to_string)
+            .transpose()
+            .context("serialize decision telemetry")?;
+
+        if let Some(ref tj) = telemetry_json {
+            match sqlx::query(
+                "INSERT INTO eval_decisions \
+                 (run_id, decision_index, timestamp, asset, action, conviction, justification, reasoning, \
+                  order_size, fill_price, fill_size, fee, pnl_realized, delayed, telemetry_json) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&row.run_id)
+            .bind(row.decision_index as i64)
+            .bind(row.timestamp.to_rfc3339())
+            .bind(&row.asset)
+            .bind(&row.action)
+            .bind(row.conviction)
+            .bind(&row.justification)
+            .bind(&row.reasoning)
+            .bind(row.order_size)
+            .bind(row.fill_price)
+            .bind(row.fill_size)
+            .bind(row.fee)
+            .bind(row.pnl_realized)
+            .bind(row.delayed.unwrap_or(false))
+            .bind(tj)
+            .execute(&self.pool)
+            .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if is_missing_column_error(&e) => {
+                    // Pre-079 test DB: fall through to legacy 14-column INSERT.
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "insert eval_decisions run_id={} idx={}",
+                            row.run_id, row.decision_index
+                        )
+                    });
+                }
+            }
+        }
+
         sqlx::query(
             "INSERT INTO eval_decisions \
              (run_id, decision_index, timestamp, asset, action, conviction, justification, reasoning, \
@@ -1128,6 +1238,38 @@ impl RunStore {
             )
         })?;
         Ok(())
+    }
+
+    pub async fn list_decision_telemetry(
+        &self,
+        run_id: &str,
+    ) -> Result<std::collections::HashMap<u32, DecisionTelemetry>> {
+        let rows = match sqlx::query(
+            "SELECT decision_index, telemetry_json FROM eval_decisions \
+             WHERE run_id = ? AND telemetry_json IS NOT NULL",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) if is_missing_column_error(&e) => return Ok(std::collections::HashMap::new()),
+            Err(e) => return Err(e).context("list decision telemetry"),
+        };
+
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let idx: i64 = row.try_get("decision_index").unwrap_or(-1);
+            let raw: Option<String> = row.try_get("telemetry_json").unwrap_or(None);
+            if idx >= 0 {
+                if let Some(json) = raw {
+                    if let Ok(parsed) = serde_json::from_str::<DecisionTelemetry>(&json) {
+                        map.insert(idx as u32, parsed);
+                    }
+                }
+            }
+        }
+        Ok(map)
     }
 
     /// Ensure a baseline `agent_runs` row exists for an eval run, so

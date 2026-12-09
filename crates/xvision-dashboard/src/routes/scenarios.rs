@@ -15,11 +15,12 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use xvision_engine::api::chart::{self as chart_api, ScenarioChartPayload};
 use xvision_engine::api::scenario::{
-    self as api_scenario, CreateScenarioRequest, ListScenariosFilter, ScenarioMutations,
+    self as api_scenario, ClassifyResult, CreateScenarioRequest, ListScenariosFilter,
+    ScenarioMutations,
 };
 use xvision_engine::eval::scenario::{Scenario, ScenarioSource};
 
@@ -181,6 +182,50 @@ pub async fn delete(
 ) -> Result<StatusCode, DashboardError> {
     api_scenario::delete(&state.api_context(), &id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ClassifyRegimeBody {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// `POST /api/scenarios/:id/classify-regime` — auto-derive regime labels from cached bars.
+pub async fn classify_regime(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ClassifyRegimeBody>>,
+) -> Result<Json<ClassifyResult>, DashboardError> {
+    let force = body.map(|b| b.0.force).unwrap_or(false);
+    let res = api_scenario::classify(&state.api_context(), &id, force).await?;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SetRegimeBody {
+    #[serde(default)]
+    pub regime_label: Option<String>,
+    #[serde(default)]
+    pub volatility_label: Option<String>,
+    #[serde(default)]
+    pub trend_direction: Option<String>,
+}
+
+/// `PUT /api/scenarios/:id/regime` — override operator regime/volatility/trend labels.
+pub async fn set_regime(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SetRegimeBody>,
+) -> Result<Json<Scenario>, DashboardError> {
+    let updated = api_scenario::set_regime(
+        &state.api_context(),
+        &id,
+        body.regime_label.as_deref(),
+        body.volatility_label.as_deref(),
+        body.trend_direction.as_deref(),
+    )
+    .await?;
+    Ok(Json(updated))
 }
 
 /// `GET /api/scenarios/:id/chart` — scenario chart payload.

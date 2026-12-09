@@ -1575,6 +1575,206 @@ pub(super) async fn table_exists(pool: &sqlx::SqlitePool, table: &str) -> Result
     Ok(found.is_some())
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct MapElitesQuery {
+    pub root_bundle_hash: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MapElitesCellDto {
+    pub trade_frequency: String,
+    pub regime_profile: String,
+    pub bundle_hash: Option<String>,
+    pub root_bundle_hash: Option<String>,
+    pub fitness: Option<f64>,
+    pub trimmed_mean_net_return_pct: Option<f64>,
+    pub sortino: Option<f64>,
+    pub calmar: Option<f64>,
+    pub profitable_fraction: Option<f64>,
+    pub mean_trades_per_window: Option<f64>,
+    pub window_count: usize,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MapElitesArchiveResponse {
+    pub total_cells: usize,
+    pub occupied_cells: usize,
+    pub trade_frequencies: Vec<&'static str>,
+    pub regime_profiles: Vec<&'static str>,
+    pub cells: Vec<MapElitesCellDto>,
+}
+
+/// `GET /api/autooptimizer/map-elites` — 12-cell MAP-Elites grid across `(trade_frequency × regime_profile)`.
+pub async fn get_map_elites(
+    State(state): State<AppState>,
+    Query(q): Query<MapElitesQuery>,
+) -> Result<Json<MapElitesArchiveResponse>, DashboardError> {
+    use xvision_engine::autooptimizer::map_elites::{
+        load_archive, MapElitesArchive, MapElitesCell, RegimeProfileBucket, TradeFrequencyBucket,
+        MAP_ELITES_CELL_COUNT,
+    };
+    use xvision_engine::autooptimizer::ContentHash;
+
+    let root_hash = q
+        .root_bundle_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ContentHash::from_hex)
+        .transpose()
+        .map_err(|e| DashboardError::BadRequest(format!("invalid root_bundle_hash: {e}")))?;
+
+    let archive = if table_exists(&state.pool, "autooptimizer_map_elites").await? {
+        load_archive(&state.pool, root_hash.as_ref())
+            .await
+            .map_err(DashboardError::Internal)?
+    } else {
+        MapElitesArchive::new()
+    };
+
+    let trade_freqs = [
+        TradeFrequencyBucket::Low,
+        TradeFrequencyBucket::Medium,
+        TradeFrequencyBucket::High,
+    ];
+    let regime_profs = [
+        RegimeProfileBucket::AllWeather,
+        RegimeProfileBucket::TrendCapture,
+        RegimeProfileBucket::Defensive,
+        RegimeProfileBucket::Opportunistic,
+    ];
+
+    let mut cells = Vec::with_capacity(MAP_ELITES_CELL_COUNT);
+    let mut occupied_cells = 0usize;
+    for tf in trade_freqs {
+        for rp in regime_profs {
+            let key = MapElitesCell {
+                trade_frequency: tf,
+                regime_profile: rp,
+            };
+            if let Some(elite) = archive.get(&key) {
+                occupied_cells += 1;
+                cells.push(MapElitesCellDto {
+                    trade_frequency: tf.as_str().to_string(),
+                    regime_profile: rp.as_str().to_string(),
+                    bundle_hash: Some(elite.bundle_hash.to_hex()),
+                    root_bundle_hash: elite.root_bundle_hash.map(|h| h.to_hex()),
+                    fitness: Some(elite.fitness),
+                    trimmed_mean_net_return_pct: Some(elite.trimmed_mean_net_return_pct),
+                    sortino: Some(elite.sortino),
+                    calmar: Some(elite.calmar),
+                    profitable_fraction: Some(elite.profitable_fraction),
+                    mean_trades_per_window: Some(elite.mean_trades_per_window),
+                    window_count: elite.window_count,
+                    updated_at: Some(elite.updated_at.to_rfc3339()),
+                });
+            } else {
+                cells.push(MapElitesCellDto {
+                    trade_frequency: tf.as_str().to_string(),
+                    regime_profile: rp.as_str().to_string(),
+                    bundle_hash: None,
+                    root_bundle_hash: None,
+                    fitness: None,
+                    trimmed_mean_net_return_pct: None,
+                    sortino: None,
+                    calmar: None,
+                    profitable_fraction: None,
+                    mean_trades_per_window: None,
+                    window_count: 0,
+                    updated_at: None,
+                });
+            }
+        }
+    }
+
+    Ok(Json(MapElitesArchiveResponse {
+        total_cells: MAP_ELITES_CELL_COUNT,
+        occupied_cells,
+        trade_frequencies: vec!["low", "medium", "high"],
+        regime_profiles: vec!["all_weather", "trend_capture", "defensive", "opportunistic"],
+        cells,
+    }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct TournamentsQuery {
+    pub cycle_id: Option<String>,
+    pub limit: Option<i64>,
+}
+
+/// `GET /api/autooptimizer/tournaments` — recent 3-lens tournament contrast snapshots.
+pub async fn list_tournaments(
+    State(state): State<AppState>,
+    Query(q): Query<TournamentsQuery>,
+) -> Result<Json<Vec<xvision_engine::autooptimizer::dpo_factory::TournamentContrastSnapshot>>, DashboardError> {
+    use sqlx::Row;
+    use xvision_engine::autooptimizer::dpo_factory::{
+        ContrastCandidate, LensVoteRecord, TournamentContrastSnapshot,
+    };
+
+    if !table_exists(&state.pool, "autooptimizer_tournament_contrasts").await? {
+        return Ok(Json(Vec::new()));
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let rows = if let Some(ref cycle_id) = q.cycle_id {
+        sqlx::query(
+            "SELECT cycle_id, parent_hash, winner_hash, winner_index, candidates_json, \
+                    lens_votes_json, map_elites_cell, gate_verdict, gate_reason, \
+                    delta_day, delta_holdout, judge_mismatch, created_at \
+             FROM autooptimizer_tournament_contrasts \
+             WHERE cycle_id = ? \
+             ORDER BY id DESC LIMIT ?",
+        )
+        .bind(cycle_id)
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        sqlx::query(
+            "SELECT cycle_id, parent_hash, winner_hash, winner_index, candidates_json, \
+                    lens_votes_json, map_elites_cell, gate_verdict, gate_reason, \
+                    delta_day, delta_holdout, judge_mismatch, created_at \
+             FROM autooptimizer_tournament_contrasts \
+             ORDER BY id DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&state.pool)
+        .await
+    }
+    .map_err(|e| DashboardError::Internal(e.into()))?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let candidates_json: String = row.try_get("candidates_json").unwrap_or_default();
+        let lens_votes_json: String = row.try_get("lens_votes_json").unwrap_or_default();
+        let winner_index_i64: i64 = row.try_get("winner_index").unwrap_or(0);
+        let judge_mismatch_i64: i64 = row.try_get("judge_mismatch").unwrap_or(0);
+        let created_raw: String = row.try_get("created_at").unwrap_or_default();
+        let created_at = DateTime::parse_from_rfc3339(&created_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        out.push(TournamentContrastSnapshot {
+            cycle_id: row.try_get("cycle_id").unwrap_or_default(),
+            parent_hash: row.try_get("parent_hash").unwrap_or_default(),
+            winner_hash: row.try_get("winner_hash").unwrap_or_default(),
+            winner_index: usize::try_from(winner_index_i64.max(0)).unwrap_or(0),
+            candidates: serde_json::from_str::<Vec<ContrastCandidate>>(&candidates_json)
+                .unwrap_or_default(),
+            lens_votes: serde_json::from_str::<Vec<LensVoteRecord>>(&lens_votes_json)
+                .unwrap_or_default(),
+            map_elites_cell: row.try_get("map_elites_cell").ok(),
+            gate_verdict: row.try_get("gate_verdict").unwrap_or_default(),
+            gate_reason: row.try_get("gate_reason").ok(),
+            delta_day: row.try_get("delta_day").ok(),
+            delta_holdout: row.try_get("delta_holdout").ok(),
+            judge_mismatch: judge_mismatch_i64 != 0,
+            created_at,
+        });
+    }
+    Ok(Json(out))
+}
+
 fn row_to_lineage_node(row: sqlx::sqlite::SqliteRow) -> Result<LineageNode, DashboardError> {
     use sqlx::Row;
     use xvision_engine::autooptimizer::{gate::GateVerdict, ContentHash};

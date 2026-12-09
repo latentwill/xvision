@@ -42,8 +42,8 @@ use tokio_stream::Stream;
 use serde_json::json;
 
 use xvision_observability::{
-    build_export, build_export_with_blobs, find_blob_owner, render_report, AgentRunExport, BlobRef,
-    BlobStore, BlobStoreError, ExportError, MemoryRecallEvent,
+    build_export_with_blobs, find_blob_owner, render_report, AgentRunExport, BlobRef, BlobStore,
+    BlobStoreError, ExportError, MemoryRecallEvent,
 };
 
 use xvision_engine::eval::run::{RunMode, RunStatus as EvalRunStatus};
@@ -398,7 +398,8 @@ pub async fn stream(
     // snapshot so events committed during the export query are still
     // delivered by the live tail.
     let rx = state.obs_broadcast.subscribe_run(&id).await;
-    let snapshot = match build_export(&state.pool, &id).await {
+    let blob_store = run_blob_store(&state);
+    let snapshot = match build_export_with_blobs(&state.pool, &id, Some(&blob_store)).await {
         Ok(snapshot) => snapshot,
         Err(e) => {
             state.obs_broadcast.drop_channel(&id).await;

@@ -989,24 +989,49 @@ fn is_nonterminal_agent_status(status: &str) -> bool {
     matches!(status, "queued" | "running")
 }
 
+async fn span_has_duration_us(pool: &SqlitePool) -> Result<bool, ExportError> {
+    let rows = sqlx::query("PRAGMA table_info(spans)")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .any(|r| r.try_get::<String, _>("name").ok().as_deref() == Some("duration_us")))
+}
+
 async fn load_spans(pool: &SqlitePool, run_id: &str) -> Result<Vec<SpanRow>, ExportError> {
-    // Ordered for deterministic golden output. `started_at` is the
-    // primary key; ids tie-break when two spans share a timestamp.
-    let rows: Vec<SqliteRow> = sqlx::query(
+    let has_duration_us = span_has_duration_us(pool).await?;
+    let sql = if has_duration_us {
+        "SELECT id, run_id, parent_span_id, otel_trace_id, otel_span_id, \
+                kind, name, status, started_at, ended_at, duration_ms, duration_us, \
+                attributes_json, error_json \
+         FROM spans WHERE run_id = ? \
+         ORDER BY started_at ASC, id ASC"
+    } else {
         "SELECT id, run_id, parent_span_id, otel_trace_id, otel_span_id, \
                 kind, name, status, started_at, ended_at, duration_ms, \
                 attributes_json, error_json \
          FROM spans WHERE run_id = ? \
-         ORDER BY started_at ASC, id ASC",
-    )
-    .bind(run_id)
-    .fetch_all(pool)
-    .await?;
+         ORDER BY started_at ASC, id ASC"
+    };
+    let rows: Vec<SqliteRow> = sqlx::query(sql)
+        .bind(run_id)
+        .fetch_all(pool)
+        .await?;
 
     rows.into_iter()
         .map(|r| {
-            let started_at: String = r.try_get("started_at")?;
-            let ended_at: Option<String> = r.try_get("ended_at")?;
+            let started_at_str: String = r.try_get("started_at")?;
+            let ended_at_str: Option<String> = r.try_get("ended_at")?;
+            let started_at = parse_ts(&started_at_str)?;
+            let ended_at = ended_at_str.as_deref().map(parse_ts).transpose()?;
+            let duration_us = if has_duration_us {
+                let stored: Option<i64> = r.try_get("duration_us")?;
+                stored.or_else(|| {
+                    ended_at.and_then(|e| (e - started_at).num_microseconds().map(|u| u.max(0)))
+                })
+            } else {
+                None
+            };
             Ok(SpanRow {
                 id: r.try_get("id")?,
                 run_id: r.try_get("run_id")?,
@@ -1016,9 +1041,10 @@ async fn load_spans(pool: &SqlitePool, run_id: &str) -> Result<Vec<SpanRow>, Exp
                 kind: r.try_get("kind")?,
                 name: r.try_get("name")?,
                 status: r.try_get("status")?,
-                started_at: parse_ts(&started_at)?,
-                ended_at: ended_at.as_deref().map(parse_ts).transpose()?,
+                started_at,
+                ended_at,
                 duration_ms: r.try_get("duration_ms")?,
+                duration_us,
                 attributes_json: r.try_get("attributes_json")?,
                 error_json: r.try_get("error_json")?,
             })

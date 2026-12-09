@@ -254,6 +254,11 @@ pub struct RunSummary {
     /// has no metrics yet — surfaced as "—", never a faked 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n_bars: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realized_pnl_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(type = "unknown | null"))]
+    pub baselines: Option<serde_json::Value>,
 }
 
 /// Full run detail — `RunSummary` plus the decision rows and equity samples.
@@ -302,6 +307,8 @@ pub struct DecisionRowDto {
     pub fee: Option<f64>,
     pub pnl_realized: Option<f64>,
     pub delayed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<crate::eval::store::DecisionTelemetry>,
 }
 
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
@@ -1221,6 +1228,10 @@ async fn get_run_inner(ctx: &ApiContext, id: &str) -> ApiResult<RunDetail> {
         }
     })?;
 
+    let mut telemetry_by_idx = store
+        .list_decision_telemetry(id)
+        .await
+        .unwrap_or_default();
     let decisions = store
         .read_decisions(id)
         .await
@@ -1240,6 +1251,7 @@ async fn get_run_inner(ctx: &ApiContext, id: &str) -> ApiResult<RunDetail> {
             fee: d.fee,
             pnl_realized: d.pnl_realized,
             delayed: d.delayed.unwrap_or(false),
+            telemetry: telemetry_by_idx.remove(&d.decision_index),
         })
         .collect();
 
@@ -6065,20 +6077,18 @@ fn summarise(run: Run) -> RunSummary {
         Some(m) => (m.skipped_dispatches, m.delayed_decisions, m.forced_cancels),
         None => (0, 0, 0),
     };
-    let (n_decisions, n_trades, win_rate, n_bars) = match &run.metrics {
+    let (n_decisions, n_trades, win_rate, n_bars, realized_pnl_pct, baselines) = match &run.metrics {
         Some(m) => (
             Some(m.n_decisions),
             Some(m.n_trades),
-            // Gate on trade activity, not the rate: an all-loss run has
-            // win_rate == 0.0 with real closed round-trips, and "0.0%" is the
-            // honest cell. Only "no metrics / no closed trips" stays None.
-            // n_trades counts FILL LEGS (an open+close trip is 2), so a run
-            // still holding its first position has n_trades == 1 and zero
-            // closed round-trips — win_rate would be a fake 0.0 there.
             if m.n_trades >= 2 { Some(m.win_rate) } else { None },
             if m.n_bars > 0 { Some(m.n_bars) } else { None },
+            Some(m.realized_pnl_pct),
+            m.baselines
+                .as_ref()
+                .and_then(|b| serde_json::to_value(b).ok()),
         ),
-        None => (None, None, None, None),
+        None => (None, None, None, None, None, None),
     };
     RunSummary {
         id: run.id,
@@ -6115,6 +6125,8 @@ fn summarise(run: Run) -> RunSummary {
         n_trades,
         win_rate,
         n_bars,
+        realized_pnl_pct,
+        baselines,
     }
 }
 

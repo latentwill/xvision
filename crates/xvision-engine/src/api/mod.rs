@@ -155,6 +155,8 @@ const MIGRATION_076_AUTOOPTIMIZER_GATE_REALIZED_RETURN: &str =
     include_str!("../../migrations/076_autooptimizer_gate_realized_return.sql");
 const MIGRATION_078_AUTOOPTIMIZER_LINEAGE_PROVENANCE: &str =
     include_str!("../../migrations/078_autooptimizer_lineage_provenance.sql");
+const MIGRATION_079_DECISION_AND_SPAN_TELEMETRY: &str =
+    include_str!("../../migrations/079_decision_and_span_telemetry.sql");
 /// Migration 062: per-run (per-run) pause flag on `eval_runs`.
 /// Adds `paused` (BOOLEAN NOT NULL DEFAULT 0) and `paused_at` (nullable
 /// RFC3339 timestamp). The live executor honors `paused` as an ADDITIVE
@@ -554,6 +556,7 @@ impl ApiContext {
         // DDL uses CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS,
         // so re-applying on an already-migrated DB is a no-op.
         migrate_eval_run_bars(&pool).await?;
+        migrate_decision_and_span_telemetry(&pool).await?;
         // V2D Phase 3.3: open the memory store + (optionally) the
         // default OpenAI embedder. Failures here are NON-fatal — the
         // engine continues without a recorder so existing CLI / dash
@@ -1420,6 +1423,25 @@ async fn migrate_eval_runs_venue_label(pool: &SqlitePool) -> ApiResult<()> {
 /// columns to `eval_runs`. Gated on the `paused` column's absence so a
 /// re-open is a no-op. Both columns are added in a single multi-statement
 /// query, so guarding on `paused` alone covers `paused_at` too.
+async fn migrate_decision_and_span_telemetry(pool: &SqlitePool) -> ApiResult<()> {
+    let _ = MIGRATION_079_DECISION_AND_SPAN_TELEMETRY;
+    if table_exists(pool, "eval_decisions").await?
+        && !table_has_column(pool, "eval_decisions", "telemetry_json").await?
+    {
+        sqlx::query("ALTER TABLE eval_decisions ADD COLUMN telemetry_json TEXT")
+            .execute(pool)
+            .await?;
+    }
+    if table_exists(pool, "spans").await?
+        && !table_has_column(pool, "spans", "duration_us").await?
+    {
+        sqlx::query("ALTER TABLE spans ADD COLUMN duration_us INTEGER")
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn migrate_eval_run_paused(pool: &SqlitePool) -> ApiResult<()> {
     // Partial-apply-safe: migration 061 adds two columns via two
     // non-atomic ALTER TABLEs. A crash between them would strand the DB

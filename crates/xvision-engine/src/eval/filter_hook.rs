@@ -427,26 +427,33 @@ impl FilterHook {
         // bar-level engine events the executor emits (early_stop_triggered,
         // risk_veto, …). No-op when no emitter is wired.
         if outcome.decision.is_trip() {
-            if let Some(obs) = self.obs.as_ref() {
-                let reason = self
-                    .filter
-                    .fire
-                    .as_ref()
-                    .map(|f| serde_json::Value::String(f.reason.clone()))
-                    .unwrap_or(serde_json::Value::Null);
-                let payload = serde_json::json!({
-                    "filter_id": self.filter.id.as_str(),
-                    "rule": self.display_name,
-                    "decision_index": bar_index_i,
-                    "outcome": outcome.decision.tag(),
-                    "reason": reason,
-                });
-                obs.emit_engine_event("filter_fired", None, Some(payload.to_string()))
-                    .await;
-            }
+            self.emit_bus_trip(bar_index_i, outcome.decision.tag()).await;
         }
 
         Ok(())
+    }
+
+    /// Emit `filter_fired` onto the observability bus for a tripped bar without
+    /// writing a duplicate `eval_filter_evaluations` row (used for secondary
+    /// assets in multi-asset runs).
+    pub async fn emit_bus_trip(&self, bar_index_i: i64, outcome_tag: &str) {
+        if let Some(obs) = self.obs.as_ref() {
+            let reason = self
+                .filter
+                .fire
+                .as_ref()
+                .map(|f| serde_json::Value::String(f.reason.clone()))
+                .unwrap_or(serde_json::Value::Null);
+            let payload = serde_json::json!({
+                "filter_id": self.filter.id.as_str(),
+                "rule": self.display_name,
+                "decision_index": bar_index_i,
+                "outcome": outcome_tag,
+                "reason": reason,
+            });
+            obs.emit_engine_event("filter_fired", None, Some(payload.to_string()))
+                .await;
+        }
     }
 }
 

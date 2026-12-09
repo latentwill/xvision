@@ -167,6 +167,24 @@ pub enum SpanKind {
     /// `{verdict: "approved"|"modified"|"vetoed", veto_reason?}`.
     #[serde(rename = "risk.gate")]
     RiskGate,
+    /// 5-component portfolio RegimeRouter evaluation.
+    #[serde(rename = "regime.eval")]
+    RegimeEval,
+    /// Deterministic filter or mechanistic entry-rule evaluation.
+    #[serde(rename = "filter.deterministic")]
+    FilterDeterministic,
+    /// Sub-ms in-process ONNX meta-labeling evaluation (`P(win)` + sizing curve).
+    #[serde(rename = "meta.onnx")]
+    MetaOnnx,
+    /// Stage-B boundary escalation / DSPy / Vertex AI veto slot evaluation.
+    #[serde(rename = "stage_b.veto")]
+    StageBVeto,
+    /// Maker vs taker execution policy resolution.
+    #[serde(rename = "execution.policy")]
+    ExecutionPolicy,
+    /// Decoupled ExitEngine evaluation (ATR trailing stop, TP ladders, vol time exit, opp cost).
+    #[serde(rename = "exit.engine")]
+    ExitEngine,
 }
 
 impl SpanKind {
@@ -193,6 +211,12 @@ impl SpanKind {
             Self::AgentDecision => "agent.decision",
             Self::FilterEval => "filter.eval",
             Self::RiskGate => "risk.gate",
+            Self::RegimeEval => "regime.eval",
+            Self::FilterDeterministic => "filter.deterministic",
+            Self::MetaOnnx => "meta.onnx",
+            Self::StageBVeto => "stage_b.veto",
+            Self::ExecutionPolicy => "execution.policy",
+            Self::ExitEngine => "exit.engine",
         }
     }
 }

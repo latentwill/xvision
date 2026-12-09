@@ -292,6 +292,54 @@ pub fn predict_onnx_p_win(
     Ok(p_win)
 }
 
+/// Detailed outcome from in-process ONNX meta-labeling inference, including
+/// calibrated `P(win)` and measured sub-millisecond latency.
+#[derive(Debug, Clone)]
+pub struct OnnxEvalOutcome {
+    pub decision: VetoDecision,
+    pub p_win: f64,
+    pub latency_us: u128,
+}
+
+/// Run sub-millisecond in-process ONNX meta-labeling inference on causal
+/// closed-bar features and map `P(win)` through `sizing_curve`, returning full
+/// telemetry alongside the decision.
+pub fn evaluate_onnx_meta_model_detailed(
+    path: &Path,
+    threshold: f64,
+    sizing_curve: &SizingCurve,
+    feature_names_override: Option<&[String]>,
+    direction: &str,
+    features: &Value,
+) -> anyhow::Result<OnnxEvalOutcome> {
+    let (p_win, latency_us) =
+        run_onnx_p_win_timed(path, feature_names_override, direction, features)?;
+
+    let decision = match sizing_curve.size_mult(p_win, threshold) {
+        Some(mult) => VetoDecision {
+            action: "take".to_string(),
+            size_mult: mult,
+            rationale: format!(
+                "onnx_meta p_win={p_win:.4} threshold={threshold:.2} size_mult={mult:.3} latency_us={latency_us}"
+            ),
+            vetoed: false,
+        },
+        None => VetoDecision {
+            action: "veto".to_string(),
+            size_mult: 0.0,
+            rationale: format!(
+                "onnx_meta p_win={p_win:.4} < threshold={threshold:.2} latency_us={latency_us}"
+            ),
+            vetoed: true,
+        },
+    };
+    Ok(OnnxEvalOutcome {
+        decision,
+        p_win,
+        latency_us,
+    })
+}
+
 /// Run sub-millisecond in-process ONNX meta-labeling inference on causal
 /// closed-bar features and map `P(win)` through `sizing_curve`.
 pub fn evaluate_onnx_meta_model(
@@ -302,27 +350,15 @@ pub fn evaluate_onnx_meta_model(
     direction: &str,
     features: &Value,
 ) -> anyhow::Result<VetoDecision> {
-    let (p_win, latency_us) =
-        run_onnx_p_win_timed(path, feature_names_override, direction, features)?;
-
-    match sizing_curve.size_mult(p_win, threshold) {
-        Some(mult) => Ok(VetoDecision {
-            action: "take".to_string(),
-            size_mult: mult,
-            rationale: format!(
-                "onnx_meta p_win={p_win:.4} threshold={threshold:.2} size_mult={mult:.3} latency_us={latency_us}"
-            ),
-            vetoed: false,
-        }),
-        None => Ok(VetoDecision {
-            action: "veto".to_string(),
-            size_mult: 0.0,
-            rationale: format!(
-                "onnx_meta p_win={p_win:.4} < threshold={threshold:.2} latency_us={latency_us}"
-            ),
-            vetoed: true,
-        }),
-    }
+    evaluate_onnx_meta_model_detailed(
+        path,
+        threshold,
+        sizing_curve,
+        feature_names_override,
+        direction,
+        features,
+    )
+    .map(|o| o.decision)
 }
 
 /// Scan `models_dir` for `*.onnx` meta-labeling artifacts and their `.meta.json` sidecars.

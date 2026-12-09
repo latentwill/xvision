@@ -498,6 +498,15 @@ fn readonly_router(state: AppState) -> Router {
             "/api/autooptimizer/flywheel",
             get(autooptimizer_route::get_flywheel),
         )
+        // v0.40 MAP-Elites grid & 3-lens tournament contrasts. Registered before /:id.
+        .route(
+            "/api/autooptimizer/map-elites",
+            get(autooptimizer_route::get_map_elites),
+        )
+        .route(
+            "/api/autooptimizer/tournaments",
+            get(autooptimizer_route::list_tournaments),
+        )
         // Flywheel memory-distillation detail — catch-all after static AR-3 routes.
         .route("/api/autooptimizer/:id", get(flywheel::autooptimizer_get))
         // AR-3: live cycle progress stream for the dashboard autooptimizer surface.
@@ -777,6 +786,11 @@ fn mutating_router(state: AppState) -> Router {
         .route("/api/scenarios/:id", delete(scenarios::delete))
         .route("/api/scenarios/:id/clone", post(scenarios::clone))
         .route("/api/scenarios/:id/archive", post(scenarios::archive))
+        .route(
+            "/api/scenarios/:id/classify-regime",
+            post(scenarios::classify_regime),
+        )
+        .route("/api/scenarios/:id/regime", put(scenarios::set_regime))
         // ── Eval runs ─────────────────────────────────────────────────────
         .route("/api/eval/runs", post(eval_runs::post_start))
         .route("/api/eval/runs/:id", delete(eval_runs::delete_run))
@@ -943,6 +957,10 @@ fn mutating_router(state: AppState) -> Router {
         .route(
             "/api/settings/decision-models/test-vertex",
             post(settings::decision_models::test_vertex),
+        )
+        .route(
+            "/api/settings/decision-models/test-onnx",
+            post(settings::decision_models::test_onnx),
         )
         .route("/api/settings/features", put(settings::features::put))
         // ── Portfolio Regime Router ───────────────────────────────────────

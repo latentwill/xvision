@@ -1959,6 +1959,46 @@ impl ObsEmitter {
             }))
             .await;
     }
+
+    /// Emit a complete bracketed stage span (used by deterministic 0.40 stages
+    /// like `exit.engine`, `execution.policy`, `meta.onnx`, `stage_b.veto`,
+    /// `filter.deterministic`, and `regime.eval` with exact microsecond bounds).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn emit_stage_span(
+        &self,
+        kind: SpanKind,
+        name: &str,
+        parent_span_id: Option<String>,
+        attributes: serde_json::Value,
+        started_at: chrono::DateTime<Utc>,
+        ended_at: chrono::DateTime<Utc>,
+        status: SpanStatus,
+        error_json: Option<String>,
+    ) -> String {
+        let span_id = fresh_span_id();
+        self.bus
+            .publish(RunEvent::SpanStarted(SpanStartedEvent {
+                span_id: span_id.clone(),
+                run_id: self.run_id.clone(),
+                parent_span_id,
+                kind,
+                name: name.to_string(),
+                started_at,
+                otel_trace_id: None,
+                otel_span_id: None,
+                attributes_json: Some(attributes.to_string()),
+            }))
+            .await;
+        self.bus
+            .publish(RunEvent::SpanFinished(SpanFinishedEvent {
+                span_id: span_id.clone(),
+                ended_at,
+                status,
+                error_json,
+            }))
+            .await;
+        span_id
+    }
 }
 
 /// Emit a `tracing::debug!` line for an unpriced `(provider, model)`

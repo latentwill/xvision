@@ -842,6 +842,10 @@ mod tests {
             origin: crate::api::strategy::StrategyOrigin::User,
             evaluated: false,
             last_eval_completed_at: None,
+            decision_mode: None,
+            has_exit_policy: false,
+            has_execution_policy: false,
+            veto_backend_kind: None,
         };
 
         let block = inline_strategy_card_from_summary(&summary).expect("strategy card");
@@ -926,6 +930,8 @@ mod tests {
             n_trades: None,
             win_rate: None,
             n_bars: None,
+            realized_pnl_pct: None,
+            baselines: None,
         }
     }
 

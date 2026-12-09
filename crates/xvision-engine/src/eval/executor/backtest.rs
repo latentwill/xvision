@@ -1224,6 +1224,9 @@ impl Executor {
                         if record_gate_asset == Some(gate_asset_sym) {
                             hook.record(&pool, self.progress.as_ref(), &run.id, ts, &evaluation)
                                 .await?;
+                        } else if evaluation.outcome.decision.is_trip() {
+                            hook.emit_bus_trip(gate_idx as i64, evaluation.outcome.decision.tag())
+                                .await;
                         }
                         if !evaluation.outcome.decision.is_active() {
                             asset_gated = true;
@@ -1496,7 +1499,14 @@ impl Executor {
                         let ex_pos = book.position(asset_sym);
                         let ex_entry = book.entry_price(asset_sym);
                         let fill_bar = bars.get(i + 1);
+                        let regime_snap = {
+                            let regime_window = &combined_bars[history_start..=combined_idx];
+                            compute_regime_label(regime_window)
+                        };
                         if let Some(sig) = ex.evaluate_bar(bar, current_atr, current_vol_pct) {
+                            let hwm_now = ex.hwm;
+                            let breakeven_now = ex.breakeven_activated;
+                            let bars_held_now = ex.bars_held;
                             let ex_costs = resolve_bar_costs(
                                 cost_table_for(asset_sym),
                                 &scenario.venue,
@@ -1509,10 +1519,11 @@ impl Executor {
                                 ExitSignal::FullExit {
                                     reason,
                                     urgency,
-                                    ..
+                                    trigger_price,
                                 } => {
-                                    let (eff_open, eff_slip, eff_spread, eff_fee_bps) =
-                                        resolve_exit_execution_costs(
+                                    let exit_span_start = chrono::Utc::now();
+                                    let ((eff_open, eff_slip, eff_spread, eff_fee_bps), exec_trace) =
+                                        resolve_exit_execution_costs_traced(
                                             effective_features.execution_policy,
                                             strategy.execution_policy.as_ref(),
                                             &ex_costs,
@@ -1554,6 +1565,22 @@ impl Executor {
                                     exit_engine_state.remove(&asset_sym);
                                     last_open_direction.remove(&asset_sym);
                                     n_trades += 1;
+                                    let exit_trace = ExitEngineTrace {
+                                        rule: reason.to_string(),
+                                        hwm_price: Some(hwm_now),
+                                        trail_stop_price: trigger_price,
+                                        breakeven_active: Some(breakeven_now),
+                                    };
+                                    let telemetry = build_decision_telemetry(
+                                        None,
+                                        exec_trace.as_ref(),
+                                        None,
+                                        Some(&exit_trace),
+                                        regime_snap.as_deref(),
+                                        Some(eff_slip),
+                                        Some(eff_spread),
+                                        Some(eff_fee_bps),
+                                    );
                                     let ex_row = crate::eval::store::DecisionRow {
                                         run_id: run.id.clone(),
                                         decision_index: decision_idx,
@@ -1570,7 +1597,62 @@ impl Executor {
                                         pnl_realized: Some(net_pnl),
                                         delayed: Some(false),
                                     };
-                                    store.record_decision(&ex_row).await?;
+                                    store
+                                        .record_decision_with_telemetry(&ex_row, telemetry.as_ref())
+                                        .await?;
+                                    if let Some(obs) = self.obs_emitter.as_ref() {
+                                        let now = chrono::Utc::now();
+                                        let exit_span_id = obs
+                                            .emit_stage_span(
+                                                xvision_observability::SpanKind::ExitEngine,
+                                                reason,
+                                                None,
+                                                serde_json::json!({
+                                                    "asset": asset,
+                                                    "decision_index": decision_idx,
+                                                    "rule": reason,
+                                                    "signal_kind": "full_exit",
+                                                    "trigger_price": trigger_price,
+                                                    "fill_price": fill_price,
+                                                    "qty": ex_pos.abs(),
+                                                    "fee": ex_fee,
+                                                    "pnl": net_pnl,
+                                                    "hwm_price": hwm_now,
+                                                    "trail_stop_price": trigger_price,
+                                                    "breakeven_active": breakeven_now,
+                                                    "bars_held": bars_held_now,
+                                                    "urgency": format!("{urgency:?}"),
+                                                }),
+                                                exit_span_start,
+                                                now,
+                                                xvision_observability::SpanStatus::Ok,
+                                                None,
+                                            )
+                                            .await;
+                                        if let Some(ep) = exec_trace.as_ref() {
+                                            obs.emit_stage_span(
+                                                xvision_observability::SpanKind::ExecutionPolicy,
+                                                &ep.order_kind,
+                                                Some(exit_span_id),
+                                                serde_json::json!({
+                                                    "asset": asset,
+                                                    "decision_index": decision_idx,
+                                                    "order_kind": ep.order_kind,
+                                                    "post_only": ep.post_only,
+                                                    "fallback_to_taker": ep.fallback_to_taker,
+                                                    "limit_price": ep.limit_price,
+                                                    "touched": ep.touched,
+                                                    "urgency": ep.urgency,
+                                                    "fee_bps_applied": ep.fee_bps_applied,
+                                                }),
+                                                exit_span_start,
+                                                now,
+                                                xvision_observability::SpanStatus::Ok,
+                                                None,
+                                            )
+                                            .await;
+                                        }
+                                    }
                                     self.emit_chart(
                                         &run.id,
                                         RunChartEvent::Decision(LiveDecisionRow::from(&ex_row)),
@@ -1590,10 +1672,12 @@ impl Executor {
                                     label,
                                     close_fraction_of_remaining,
                                     urgency,
+                                    trigger_price,
                                     ..
                                 } => {
-                                    let (eff_open, eff_slip, eff_spread, eff_fee_bps) =
-                                        resolve_exit_execution_costs(
+                                    let exit_span_start = chrono::Utc::now();
+                                    let ((eff_open, eff_slip, eff_spread, eff_fee_bps), exec_trace) =
+                                        resolve_exit_execution_costs_traced(
                                             effective_features.execution_policy,
                                             strategy.execution_policy.as_ref(),
                                             &ex_costs,
@@ -1613,12 +1697,29 @@ impl Executor {
                                     book.add_realized(pnl);
                                     book.set_position(asset_sym, remaining, ex_entry);
                                     n_trades += 1;
+                                    let partial_action = format!("partial_{}", label.to_ascii_lowercase());
+                                    let exit_trace = ExitEngineTrace {
+                                        rule: partial_action.clone(),
+                                        hwm_price: Some(hwm_now),
+                                        trail_stop_price: trigger_price,
+                                        breakeven_active: Some(breakeven_now),
+                                    };
+                                    let telemetry = build_decision_telemetry(
+                                        None,
+                                        exec_trace.as_ref(),
+                                        None,
+                                        Some(&exit_trace),
+                                        regime_snap.as_deref(),
+                                        Some(eff_slip),
+                                        Some(eff_spread),
+                                        Some(eff_fee_bps),
+                                    );
                                     let pt_row = crate::eval::store::DecisionRow {
                                         run_id: run.id.clone(),
                                         decision_index: decision_idx,
                                         timestamp: bar.timestamp,
                                         asset: asset.clone(),
-                                        action: format!("partial_{}", label.to_ascii_lowercase()),
+                                        action: partial_action.clone(),
                                         conviction: Some(1.0),
                                         justification: Some(format!(
                                             "exit_engine: partial {label} ({:.0}%)",
@@ -1632,7 +1733,63 @@ impl Executor {
                                         pnl_realized: Some(pnl),
                                         delayed: Some(false),
                                     };
-                                    store.record_decision(&pt_row).await?;
+                                    store
+                                        .record_decision_with_telemetry(&pt_row, telemetry.as_ref())
+                                        .await?;
+                                    if let Some(obs) = self.obs_emitter.as_ref() {
+                                        let now = chrono::Utc::now();
+                                        let exit_span_id = obs
+                                            .emit_stage_span(
+                                                xvision_observability::SpanKind::ExitEngine,
+                                                &partial_action,
+                                                None,
+                                                serde_json::json!({
+                                                    "asset": asset,
+                                                    "decision_index": decision_idx,
+                                                    "rule": partial_action,
+                                                    "signal_kind": "partial_exit",
+                                                    "close_fraction": close_fraction_of_remaining,
+                                                    "trigger_price": trigger_price,
+                                                    "fill_price": fill_price,
+                                                    "qty": close_units,
+                                                    "fee": fee,
+                                                    "pnl": pnl,
+                                                    "hwm_price": hwm_now,
+                                                    "trail_stop_price": trigger_price,
+                                                    "breakeven_active": breakeven_now,
+                                                    "bars_held": bars_held_now,
+                                                    "urgency": format!("{urgency:?}"),
+                                                }),
+                                                exit_span_start,
+                                                now,
+                                                xvision_observability::SpanStatus::Ok,
+                                                None,
+                                            )
+                                            .await;
+                                        if let Some(ep) = exec_trace.as_ref() {
+                                            obs.emit_stage_span(
+                                                xvision_observability::SpanKind::ExecutionPolicy,
+                                                &ep.order_kind,
+                                                Some(exit_span_id),
+                                                serde_json::json!({
+                                                    "asset": asset,
+                                                    "decision_index": decision_idx,
+                                                    "order_kind": ep.order_kind,
+                                                    "post_only": ep.post_only,
+                                                    "fallback_to_taker": ep.fallback_to_taker,
+                                                    "limit_price": ep.limit_price,
+                                                    "touched": ep.touched,
+                                                    "urgency": ep.urgency,
+                                                    "fee_bps_applied": ep.fee_bps_applied,
+                                                }),
+                                                exit_span_start,
+                                                now,
+                                                xvision_observability::SpanStatus::Ok,
+                                                None,
+                                            )
+                                            .await;
+                                        }
+                                    }
                                     self.emit_chart(
                                         &run.id,
                                         RunChartEvent::Decision(LiveDecisionRow::from(&pt_row)),
@@ -1990,20 +2147,18 @@ impl Executor {
                 // _error on early bail). Also emits the `decision_started`
                 // engine event so the dashboard timeline shows a per-bar
                 // tick without diffing decision rows.
+                let regime_started_at = chrono::Utc::now();
+                let regime_window = &combined_bars[history_start..=combined_idx];
+                let curr_regime = compute_regime_label(regime_window);
+                let prev_regime = last_regime_label.get(&asset_sym).cloned();
+                let regime_transition_pair =
+                    regime_changed(prev_regime.as_deref(), curr_regime.as_deref());
+                if let Some(ref c) = curr_regime {
+                    last_regime_label.insert(asset_sym, c.clone());
+                }
+
                 let decision_span_id = crate::agent::observability::fresh_span_id();
                 if let Some(obs) = self.obs_emitter.as_ref() {
-                    // WS-10 (`trace-obs-decision-input`): capture the
-                    // structured market context the trader saw this bar
-                    // (indicator panel, current-bar OHLCV, regime,
-                    // briefing mode, bounded bar_history summary) from
-                    // the seed (briefing) already assembled above, and
-                    // attach it to the `agent.decision` span attributes
-                    // so it's queryable and lands in the export. The
-                    // backtest dispatch path sends the FULL briefing
-                    // (delta-briefing is a per-slot dispatch opt-in not
-                    // threaded through this executor), so `prev`/opt-in
-                    // are `None`/`false` here — the recorded mode is
-                    // truthfully "full".
                     let decision_input = build_decision_input(&seed, None, false);
                     obs.emit_decision_span_started(
                         &decision_span_id,
@@ -2028,27 +2183,7 @@ impl Executor {
                     )
                     .await;
 
-                    // WS-15 (`trace-obs` market-context): emit a
-                    // `regime_transition` engine event when the regime
-                    // label for THIS asset changed from the prior
-                    // decision. The label is COMPUTED here per decision
-                    // (deterministic + cheap, no LLM) by running the shared
-                    // `derive_regime_labels` heuristic over the executor's
-                    // OWN trailing bar-history window for this asset — the
-                    // last `history_window` bars plus the current bar
-                    // (`combined_bars[history_start..=combined_idx]`). The
-                    // empty `seed.regime` field the backtest emits is never
-                    // a usable source here, so reading it would make this
-                    // event dead in backtests. Purely observational: the
-                    // computed label feeds ONLY this trace event — it is
-                    // NEVER injected into the trader seed / briefing /
-                    // prompt, so regime/briefing/trading logic is untouched.
-                    // No event on the first observation (no prior) or when
-                    // the regime is stable.
-                    let regime_window = &combined_bars[history_start..=combined_idx];
-                    let curr_regime = compute_regime_label(regime_window);
-                    let prev_regime = last_regime_label.get(&asset_sym).cloned();
-                    if let Some((from, to)) = regime_changed(prev_regime.as_deref(), curr_regime.as_deref()) {
+                    if let Some((from, to)) = regime_transition_pair.as_ref() {
                         let payload = serde_json::json!({
                             "asset": asset,
                             "from": from,
@@ -2061,9 +2196,17 @@ impl Executor {
                             Some(payload.to_string()),
                         )
                         .await;
-                    }
-                    if let Some(c) = curr_regime {
-                        last_regime_label.insert(asset_sym, c);
+                        obs.emit_stage_span(
+                            xvision_observability::SpanKind::RegimeEval,
+                            &format!("{from}->{to}"),
+                            Some(decision_span_id.clone()),
+                            payload,
+                            regime_started_at,
+                            chrono::Utc::now(),
+                            xvision_observability::SpanStatus::Ok,
+                            None,
+                        )
+                        .await;
                     }
                 }
                 macro_rules! finish_decision_span_error {
@@ -2123,7 +2266,10 @@ impl Executor {
                 // `seed_inputs` by value; cloning here is cheap relative to
                 // the LLM dispatch and keeps the repair turn deterministic
                 // for the A/B-cache pairing acceptance criterion.
-                let mut veto_size_mult = 1.0_f64;
+                let mut veto_trace = StageBVetoTrace {
+                    size_mult: 1.0,
+                    ..Default::default()
+                };
                 let parsed: TraderOutput = if strategy.decision_mode == DecisionMode::Mechanistic {
                     if store.is_terminal(&run.id).await? {
                         // F36: capture partial metrics+tokens before bailing.
@@ -2155,6 +2301,7 @@ impl Executor {
                         .get(&asset_sym)
                         .map(|state| state.bars_held)
                         .unwrap_or(seed_bars_held);
+                    let det_started_at = chrono::Utc::now();
                     let mut mech_out = mechanistic_action_with_signals(
                         cfg,
                         book.position(asset_sym),
@@ -2170,6 +2317,40 @@ impl Executor {
                         bar.timestamp,
                         latest_rule_signals.as_ref(),
                     );
+                    let entry_sig_names: Vec<&str> = latest_rule_signals
+                        .as_ref()
+                        .map(|s| {
+                            s.entry_triggered
+                                .iter()
+                                .filter_map(|&idx| cfg.entry_rules.get(idx).map(|r| r.signal_name.as_str()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let exit_sig_triggered = latest_rule_signals
+                        .as_ref()
+                        .is_some_and(|s| !s.exit_triggered.is_empty());
+                    if let Some(obs) = self.obs_emitter.as_ref() {
+                        if mech_out.action != "hold" || !entry_sig_names.is_empty() || exit_sig_triggered {
+                            obs.emit_stage_span(
+                                xvision_observability::SpanKind::FilterDeterministic,
+                                &mech_out.action,
+                                Some(decision_span_id.clone()),
+                                serde_json::json!({
+                                    "asset": asset,
+                                    "decision_index": decision_idx,
+                                    "action": mech_out.action,
+                                    "entry_triggered": entry_sig_names,
+                                    "exit_triggered": exit_sig_triggered,
+                                    "justification": mech_out.justification,
+                                }),
+                                det_started_at,
+                                chrono::Utc::now(),
+                                xvision_observability::SpanStatus::Ok,
+                                None,
+                            )
+                            .await;
+                        }
+                    }
                     if (mech_out.action == "long_open" || mech_out.action == "short_open")
                         && book.position(asset_sym).abs() < f64::EPSILON
                     {
@@ -2180,7 +2361,7 @@ impl Executor {
                             .or_else(|| cfg.entry_rules.first())
                             .map(|r| r.signal_name.as_str())
                             .unwrap_or("entry");
-                        veto_size_mult = evaluate_mechanistic_veto(
+                        veto_trace = evaluate_mechanistic_veto(
                             cfg,
                             dispatch.as_ref(),
                             bar,
@@ -2188,6 +2369,10 @@ impl Executor {
                             filter_trigger_context.as_ref(),
                             signal_name,
                             &mut mech_out,
+                            self.obs_emitter.as_ref(),
+                            Some(&decision_span_id),
+                            decision_idx,
+                            &asset,
                         )
                         .await;
                     }
@@ -2758,7 +2943,7 @@ impl Executor {
                     // precision checks.
                     let estimated_qty = {
                         let usd_at_risk =
-                            equity * strategy.risk.risk_pct_per_trade * veto_size_mult;
+                            equity * strategy.risk.risk_pct_per_trade * veto_trace.size_mult;
                         (usd_at_risk / next_bar_open).max(0.0)
                     };
                     let pending = PendingOrder {
@@ -2937,110 +3122,146 @@ impl Executor {
                 // silently freezing a backtest. The LIVE path
                 // (`decide_one_live` → `RealBrokerFills`) fails CLOSED instead.
                 let run_paused = store.is_paused(&run.id).await.unwrap_or(false);
-                let fill: FillRecord = if applied_action == "hold" || broker_rejected || run_paused {
-                    FillRecord {
-                        new_pos: pre_fill_position,
-                        new_entry: pre_fill_entry,
-                        fill_price: None,
-                        fill_size: None,
-                        fee: None,
-                        realized_pnl: 0.0,
-                        provenance: FillProvenance::default(),
-                        fill_branch: None,
-                        aggressor_side: None,
-                        order_state: None,
-                        broker_error: None,
-                        volume_cap_hit: None,
-                    }
-                } else {
-                    // Resolve per-bar and per-asset cost overrides.
-                    let costs = resolve_bar_costs(
-                        cost_table_for(asset_sym),
-                        &scenario.venue,
-                        &asset,
-                        &bar.timestamp,
-                        default_slip_bps,
-                        default_taker_bps,
-                    );
-                    let asset_override = resolve_asset_override(&scenario.venue.overrides, &asset);
-
-                    let effective_slip_bps = costs.effective_slip_bps;
-                    let effective_taker_bps = costs.effective_taker_bps;
-                    let effective_maker_bps = costs.effective_maker_bps;
-                    let effective_spread_bps = costs.effective_spread_bps;
-
-                    // Determine the effective slippage model. When a per-bar
-                    // slip_bps column is present, treat it as a Linear model
-                    // (the value is in effective_slip_bps). Otherwise use the
-                    // asset override or scenario default.
-                    //
-                    // We store an owned fallback value so Rust doesn't reject
-                    // a reference to a temporary.
-                    let fallback_linear = SlippageModel::Linear { bps: 0 }; // bps ignored; value via effective_slip_bps
-                    let effective_slippage_model: &SlippageModel = if costs.per_bar_slip_present {
-                        &fallback_linear
+                let (fill, exec_trace): (FillRecord, Option<ExecutionPolicyTrace>) =
+                    if applied_action == "hold" || broker_rejected || run_paused {
+                        (
+                            FillRecord {
+                                new_pos: pre_fill_position,
+                                new_entry: pre_fill_entry,
+                                fill_price: None,
+                                fill_size: None,
+                                fee: None,
+                                realized_pnl: 0.0,
+                                provenance: FillProvenance::default(),
+                                fill_branch: None,
+                                aggressor_side: None,
+                                order_state: None,
+                                broker_error: None,
+                                volume_cap_hit: None,
+                            },
+                            None,
+                        )
                     } else {
-                        asset_override
-                            .and_then(|o| o.slippage.as_ref())
-                            .unwrap_or(&scenario.venue.slippage)
-                    };
+                        // Resolve per-bar and per-asset cost overrides.
+                        let costs = resolve_bar_costs(
+                            cost_table_for(asset_sym),
+                            &scenario.venue,
+                            &asset,
+                            &bar.timestamp,
+                            default_slip_bps,
+                            default_taker_bps,
+                        );
+                        let asset_override = resolve_asset_override(&scenario.venue.overrides, &asset);
 
-                    let fee_source = resolve_fee_source(costs.per_bar_fee_present, costs.per_asset_fee_present);
+                        let effective_slip_bps = costs.effective_slip_bps;
+                        let effective_taker_bps = costs.effective_taker_bps;
+                        let effective_maker_bps = costs.effective_maker_bps;
+                        let effective_spread_bps = costs.effective_spread_bps;
 
-                    // Fill bar is the next bar — `bars.get(i + 1)` if present,
-                    // else the current bar (terminal-bar fallback). We need its
-                    // O/H/L for intra-bar ordering. When bars[i+1] doesn't exist,
-                    // use current bar's close as a degenerate open and O==H==L.
-                    let fill_bar = bars.get(i + 1);
-                    let (fill_bar_open, fill_bar_high, fill_bar_low, fill_bar_close) = fill_bar
-                        .map(|b| (b.open, b.high, b.low, b.close))
-                        .unwrap_or((bar.close, bar.close, bar.close, bar.close));
+                        let fallback_linear = SlippageModel::Linear { bps: 0 };
+                        let effective_slippage_model: &SlippageModel = if costs.per_bar_slip_present {
+                            &fallback_linear
+                        } else {
+                            asset_override
+                                .and_then(|o| o.slippage.as_ref())
+                                .unwrap_or(&scenario.venue.slippage)
+                        };
 
-                    let (req_next_open, req_slip_bps, req_spread_bps, req_taker_bps) =
-                        if effective_features.execution_policy {
-                            if let Some(ep) = strategy.execution_policy.as_ref().filter(|p| p.enabled)
-                            {
-                                let urgency = if applied_action == "flat" {
-                                    ep.tp_urgency
-                                } else {
-                                    ep.entry_urgency
-                                };
-                                let side_is_buy = applied_action == "long_open"
-                                    || (applied_action == "flat" && pre_fill_position < 0.0);
-                                let dec = crate::strategies::resolve_execution_decision(
-                                    ep,
-                                    effective_spread_bps,
-                                    urgency,
-                                    side_is_buy,
-                                    next_bar_open,
-                                );
-                                match (dec.order_kind, dec.limit_price) {
-                                    (
-                                        crate::strategies::ExecutionOrderKind::MakerLimit,
-                                        Some(limit_px),
-                                    ) => {
-                                        let touched = if side_is_buy {
-                                            fill_bar_low <= limit_px
-                                        } else {
-                                            fill_bar_high >= limit_px
-                                        };
-                                        if touched || !ep.fallback_to_taker {
-                                            (limit_px, 0.0, 0.0, effective_maker_bps)
-                                        } else {
+                        let fee_source =
+                            resolve_fee_source(costs.per_bar_fee_present, costs.per_asset_fee_present);
+
+                        let fill_bar = bars.get(i + 1);
+                        let (fill_bar_open, fill_bar_high, fill_bar_low, fill_bar_close) = fill_bar
+                            .map(|b| (b.open, b.high, b.low, b.close))
+                            .unwrap_or((bar.close, bar.close, bar.close, bar.close));
+
+                        let exec_started_at = chrono::Utc::now();
+                        let (req_next_open, req_slip_bps, req_spread_bps, req_taker_bps, exec_trace) =
+                            if effective_features.execution_policy {
+                                if let Some(ep) =
+                                    strategy.execution_policy.as_ref().filter(|p| p.enabled)
+                                {
+                                    let urgency = if applied_action == "flat" {
+                                        ep.tp_urgency
+                                    } else {
+                                        ep.entry_urgency
+                                    };
+                                    let side_is_buy = applied_action == "long_open"
+                                        || (applied_action == "flat" && pre_fill_position < 0.0);
+                                    let dec = crate::strategies::resolve_execution_decision(
+                                        ep,
+                                        effective_spread_bps,
+                                        urgency,
+                                        side_is_buy,
+                                        next_bar_open,
+                                    );
+                                    match (dec.order_kind, dec.limit_price) {
+                                        (
+                                            crate::strategies::ExecutionOrderKind::MakerLimit,
+                                            Some(limit_px),
+                                        ) => {
+                                            let touched = if side_is_buy {
+                                                fill_bar_low <= limit_px
+                                            } else {
+                                                fill_bar_high >= limit_px
+                                            };
+                                            if touched || !ep.fallback_to_taker {
+                                                let trace = ExecutionPolicyTrace {
+                                                    order_kind: "maker_limit".into(),
+                                                    post_only: dec.post_only,
+                                                    fallback_to_taker: ep.fallback_to_taker,
+                                                    limit_price: Some(limit_px),
+                                                    touched: Some(touched),
+                                                    urgency: format!("{urgency:?}"),
+                                                    fee_bps_applied: effective_maker_bps,
+                                                };
+                                                (limit_px, 0.0, 0.0, effective_maker_bps, Some(trace))
+                                            } else {
+                                                let trace = ExecutionPolicyTrace {
+                                                    order_kind: "taker_market".into(),
+                                                    post_only: dec.post_only,
+                                                    fallback_to_taker: ep.fallback_to_taker,
+                                                    limit_price: Some(limit_px),
+                                                    touched: Some(false),
+                                                    urgency: format!("{urgency:?}"),
+                                                    fee_bps_applied: effective_taker_bps,
+                                                };
+                                                (
+                                                    next_bar_open,
+                                                    effective_slip_bps,
+                                                    effective_spread_bps,
+                                                    effective_taker_bps,
+                                                    Some(trace),
+                                                )
+                                            }
+                                        }
+                                        _ => {
+                                            let trace = ExecutionPolicyTrace {
+                                                order_kind: "taker_market".into(),
+                                                post_only: dec.post_only,
+                                                fallback_to_taker: ep.fallback_to_taker,
+                                                limit_price: dec.limit_price,
+                                                touched: None,
+                                                urgency: format!("{urgency:?}"),
+                                                fee_bps_applied: effective_taker_bps,
+                                            };
                                             (
                                                 next_bar_open,
                                                 effective_slip_bps,
                                                 effective_spread_bps,
                                                 effective_taker_bps,
+                                                Some(trace),
                                             )
                                         }
                                     }
-                                    _ => (
+                                } else {
+                                    (
                                         next_bar_open,
                                         effective_slip_bps,
                                         effective_spread_bps,
                                         effective_taker_bps,
-                                    ),
+                                        None,
+                                    )
                                 }
                             } else {
                                 (
@@ -3048,65 +3269,77 @@ impl Executor {
                                     effective_slip_bps,
                                     effective_spread_bps,
                                     effective_taker_bps,
+                                    None,
                                 )
-                            }
-                        } else {
-                            (
-                                next_bar_open,
-                                effective_slip_bps,
-                                effective_spread_bps,
-                                effective_taker_bps,
+                            };
+
+                        if let (Some(obs), Some(ep_trace)) =
+                            (self.obs_emitter.as_ref(), exec_trace.as_ref())
+                        {
+                            obs.emit_stage_span(
+                                xvision_observability::SpanKind::ExecutionPolicy,
+                                &ep_trace.order_kind,
+                                Some(decision_span_id.clone()),
+                                serde_json::json!({
+                                    "asset": asset,
+                                    "decision_index": decision_idx,
+                                    "order_kind": ep_trace.order_kind,
+                                    "post_only": ep_trace.post_only,
+                                    "fallback_to_taker": ep_trace.fallback_to_taker,
+                                    "limit_price": ep_trace.limit_price,
+                                    "touched": ep_trace.touched,
+                                    "urgency": ep_trace.urgency,
+                                    "fee_bps_applied": ep_trace.fee_bps_applied,
+                                }),
+                                exec_started_at,
+                                chrono::Utc::now(),
+                                xvision_observability::SpanStatus::Ok,
+                                None,
                             )
-                        };
+                            .await;
+                        }
 
-                    // executor-trait-extraction: fill production now routes
-                    // through the FillSink trait. SimulatedFills::submit
-                    // runs the verbatim pre-refactor `simulate_fill` body;
-                    // sub-track 3's broker-backed impl will replace this
-                    // call with a forward-to-broker call without changing
-                    // the surrounding loop. The request is owned (no
-                    // borrowed references) so future async-broker impls
-                    // can hold it across `.await`.
-                    let fill_record: FillRecord = fill_sink
-                        .submit(FillRequest {
-                            pos: pre_fill_position,
-                            entry: pre_fill_entry,
-                            action: applied_action.clone(),
-                            next_open: req_next_open,
-                            bar_volume: bar.volume,
-                            slip_bps: req_slip_bps,
-                            spread_bps: req_spread_bps,
-                            taker_bps: req_taker_bps,
-                            maker_bps: effective_maker_bps,
-                            equity,
-                            risk_pct: strategy.risk.risk_pct_per_trade * veto_size_mult,
-                            slippage_model: effective_slippage_model.clone(),
-                            fee_source,
-                            asset: asset.clone(),
-                            bar_ts: bar.timestamp,
-                            bar_open: fill_bar_open,
-                            bar_high: fill_bar_high,
-                            bar_low: fill_bar_low,
-                            bar_close: fill_bar_close,
-                            decision_to_fill_ms: scenario.venue.latency.decision_to_fill_ms,
-                            bar_duration_ms: bar_secs * 1_000,
-                        })
-                        .await;
+                        let fill_record: FillRecord = fill_sink
+                            .submit(FillRequest {
+                                pos: pre_fill_position,
+                                entry: pre_fill_entry,
+                                action: applied_action.clone(),
+                                next_open: req_next_open,
+                                bar_volume: bar.volume,
+                                slip_bps: req_slip_bps,
+                                spread_bps: req_spread_bps,
+                                taker_bps: req_taker_bps,
+                                maker_bps: effective_maker_bps,
+                                equity,
+                                risk_pct: strategy.risk.risk_pct_per_trade * veto_trace.size_mult,
+                                slippage_model: effective_slippage_model.clone(),
+                                fee_source,
+                                asset: asset.clone(),
+                                bar_ts: bar.timestamp,
+                                bar_open: fill_bar_open,
+                                bar_high: fill_bar_high,
+                                bar_low: fill_bar_low,
+                                bar_close: fill_bar_close,
+                                decision_to_fill_ms: scenario.venue.latency.decision_to_fill_ms,
+                                bar_duration_ms: bar_secs * 1_000,
+                            })
+                            .await;
 
-                    // Collect volume_share_excess finding if the cap bound.
-                    if let Some((req_qty, bar_vol, cap_qty, fill_share)) = fill_record.volume_cap_hit {
-                        volume_share_findings.push(make_volume_share_excess_finding(
-                            &run.id,
-                            decision_idx,
-                            req_qty,
-                            bar_vol,
-                            cap_qty,
-                            fill_share,
-                        ));
-                    }
+                        if let Some((req_qty, bar_vol, cap_qty, fill_share)) =
+                            fill_record.volume_cap_hit
+                        {
+                            volume_share_findings.push(make_volume_share_excess_finding(
+                                &run.id,
+                                decision_idx,
+                                req_qty,
+                                bar_vol,
+                                cap_qty,
+                                fill_share,
+                            ));
+                        }
 
-                    fill_record
-                };
+                        (fill_record, exec_trace)
+                    };
                 // Apply the fill to the pooled book keyed by this asset.
                 // `set_position(_, 0.0, _)` clears the leg, so a flat fill
                 // leaves `position`/`entry_price` reading 0.0 — identical to
@@ -3313,6 +3546,10 @@ impl Executor {
                         };
                         let qty = fill.fill_size.unwrap_or(0.0);
                         let broker_span_id = crate::agent::observability::fresh_span_id();
+                        let order_type = exec_trace
+                            .as_ref()
+                            .map(|t| t.order_kind.as_str())
+                            .unwrap_or("market");
                         obs.emit_broker_call_started(
                             &broker_span_id,
                             Some(decision_span_id.clone()),
@@ -3320,7 +3557,7 @@ impl Executor {
                             asset.clone(),
                             qty,
                             Some(next_bar_open),
-                            "market",
+                            order_type,
                             "backtest",
                             Some(format!("backtest-{}-{}", asset, bar.timestamp.timestamp())),
                         )
@@ -3413,7 +3650,19 @@ impl Executor {
                     },
                     delayed: Some(false),
                 };
-                store.record_decision(&decision_row).await?;
+                let telemetry = build_decision_telemetry(
+                    Some(&fill),
+                    exec_trace.as_ref(),
+                    veto_trace.backend.is_some().then_some(&veto_trace),
+                    None,
+                    curr_regime.as_deref(),
+                    None,
+                    None,
+                    None,
+                );
+                store
+                    .record_decision_with_telemetry(&decision_row, telemetry.as_ref())
+                    .await?;
                 self.emit_chart(
                     &run.id,
                     RunChartEvent::Decision(LiveDecisionRow::from(&decision_row)),
@@ -5448,13 +5697,44 @@ impl Executor {
         let pre_fill_position = book.position(asset_sym);
         let pre_fill_entry = book.entry_price(asset_sym);
 
-        let mut veto_size_mult = 1.0_f64;
+        let decision_span_id = crate::agent::observability::fresh_span_id();
+        if let Some(obs) = self.obs_emitter.as_ref() {
+            let decision_input = build_decision_input(&seed, None, false);
+            obs.emit_decision_span_started(
+                &decision_span_id,
+                None,
+                decision_idx as i64,
+                Some(asset),
+                Some(bar.timestamp),
+                Some(bar.close),
+                Some(pre_fill_position),
+                Some(decision_input),
+            )
+            .await;
+            let payload = serde_json::json!({
+                "decision_index": decision_idx,
+                "asset": asset,
+                "bar_ts": bar.timestamp.to_rfc3339(),
+            });
+            obs.emit_engine_event(
+                "decision_started",
+                Some(decision_span_id.clone()),
+                Some(payload.to_string()),
+            )
+            .await;
+        }
+
+        let mut veto_trace = StageBVetoTrace {
+            size_mult: 1.0,
+            ..Default::default()
+        };
         let (input_tokens, output_tokens, parsed) =
             if strategy.decision_mode == crate::strategies::DecisionMode::Mechanistic {
                 let cfg = strategy
                     .mechanistic_config
                     .as_ref()
                     .expect("validate_strategy ensures mechanistic_config");
+                let det_started_at = chrono::Utc::now();
                 let mut parsed = mechanistic_action_with_signals(
                     cfg,
                     pre_fill_position,
@@ -5473,6 +5753,40 @@ impl Executor {
                     bar.timestamp,
                     live_rule_signals.as_ref(),
                 );
+                let entry_sig_names: Vec<&str> = live_rule_signals
+                    .as_ref()
+                    .map(|s| {
+                        s.entry_triggered
+                            .iter()
+                            .filter_map(|&idx| cfg.entry_rules.get(idx).map(|r| r.signal_name.as_str()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let exit_sig_triggered = live_rule_signals
+                    .as_ref()
+                    .is_some_and(|s| !s.exit_triggered.is_empty());
+                if let Some(obs) = self.obs_emitter.as_ref() {
+                    if parsed.action != "hold" || !entry_sig_names.is_empty() || exit_sig_triggered {
+                        obs.emit_stage_span(
+                            xvision_observability::SpanKind::FilterDeterministic,
+                            &parsed.action,
+                            Some(decision_span_id.clone()),
+                            serde_json::json!({
+                                "asset": asset,
+                                "decision_index": decision_idx,
+                                "action": parsed.action,
+                                "entry_triggered": entry_sig_names,
+                                "exit_triggered": exit_sig_triggered,
+                                "justification": parsed.justification,
+                            }),
+                            det_started_at,
+                            chrono::Utc::now(),
+                            xvision_observability::SpanStatus::Ok,
+                            None,
+                        )
+                        .await;
+                    }
+                }
                 if (parsed.action == "long_open" || parsed.action == "short_open")
                     && pre_fill_position.abs() < f64::EPSILON
                 {
@@ -5483,7 +5797,7 @@ impl Executor {
                         .or_else(|| cfg.entry_rules.first())
                         .map(|r| r.signal_name.as_str())
                         .unwrap_or("entry");
-                    veto_size_mult = evaluate_mechanistic_veto(
+                    veto_trace = evaluate_mechanistic_veto(
                         cfg,
                         dispatch.as_ref(),
                         bar,
@@ -5491,37 +5805,16 @@ impl Executor {
                         filter_trigger_context.as_ref(),
                         signal_name,
                         &mut parsed,
+                        self.obs_emitter.as_ref(),
+                        Some(&decision_span_id),
+                        decision_idx,
+                        asset,
                     )
                     .await;
                 }
                 (0u64, 0u64, parsed)
             } else {
-                // WS-17: open decision span for live observability.
-                let span_id = crate::agent::observability::fresh_span_id();
-                if let Some(obs) = self.obs_emitter.as_ref() {
-                    obs.emit_decision_span_started(
-                        &span_id,
-                        None,
-                        decision_idx as i64,
-                        Some(asset),
-                        Some(bar.timestamp),
-                        Some(bar.close),
-                        Some(pre_fill_position),
-                        None,
-                    )
-                    .await;
-                    let payload = serde_json::json!({
-                        "decision_index": decision_idx,
-                        "asset": asset,
-                        "bar_ts": bar.timestamp.to_rfc3339(),
-                    });
-                    obs.emit_engine_event(
-                        "decision_started",
-                        Some(span_id.clone()),
-                        Some(payload.to_string()),
-                    )
-                    .await;
-                }
+                let span_id = decision_span_id.clone();
 
                 let decision_model_span_id = self
                     .obs_emitter
@@ -5642,12 +5935,7 @@ impl Executor {
                 };
                 let trader_model_id = trader_model_id(agent_slots, strategy);
                 let parsed = match TraderOutput::parse_response(trader, &run.id, decision_idx) {
-                    Ok(p) => {
-                        if let Some(obs) = self.obs_emitter.as_ref() {
-                            obs.emit_span_finished_ok(&span_id).await;
-                        }
-                        p
-                    }
+                    Ok(p) => p,
                     Err(e) => {
                         if let Some(obs) = self.obs_emitter.as_ref() {
                             obs.emit_span_finished_error(&span_id, &e.to_string()).await;
@@ -5658,6 +5946,15 @@ impl Executor {
                 };
                 (input_tokens, output_tokens, parsed)
             };
+
+        let veto_size_mult = veto_trace.size_mult;
+        let risk_gate_span_id = crate::agent::observability::fresh_span_id();
+        let trader_action_pre_risk = parsed.action.clone();
+        if let Some(obs) = self.obs_emitter.as_ref() {
+            obs.emit_risk_gate_started(&risk_gate_span_id, Some(decision_span_id.clone()))
+                .await;
+        }
+        let mut risk_veto_reason: Option<&'static str> = None;
 
         // Pyramid-flip guardrail (F-7), shared with backtest.
         let original_action = GuardAction::parse(&parsed.action);
@@ -5792,9 +6089,14 @@ impl Executor {
                             "original": applied_action.as_str(),
                             "applied": "hold",
                         });
-                        obs.emit_engine_event("risk_veto", None, Some(payload.to_string()))
-                            .await;
+                        obs.emit_engine_event(
+                            "risk_veto",
+                            Some(decision_span_id.clone()),
+                            Some(payload.to_string()),
+                        )
+                        .await;
                     }
+                    risk_veto_reason = Some(reason);
                     risk_vetoed = true;
                     "hold".to_string()
                 } else {
@@ -5802,6 +6104,19 @@ impl Executor {
                 }
             }
         };
+
+        if let Some(obs) = self.obs_emitter.as_ref() {
+            let (verdict, veto_reason): (&str, Option<&str>) = if let Some(reason) = risk_veto_reason
+            {
+                ("vetoed", Some(reason))
+            } else if applied_action != trader_action_pre_risk {
+                ("modified", None)
+            } else {
+                ("approved", None)
+            };
+            obs.emit_risk_gate_finished(&risk_gate_span_id, verdict, veto_reason, None)
+                .await;
+        }
 
         // Submit through the live FillSink — UNLESS the applied action is
         // `hold`. A `hold` (including a guardrail pyramid-block rewrite of
@@ -5944,7 +6259,59 @@ impl Executor {
             },
             delayed: Some(delayed),
         };
-        store.record_decision(&decision_row).await?;
+        let telemetry = build_decision_telemetry(
+            Some(&fill),
+            None,
+            veto_trace.backend.is_some().then_some(&veto_trace),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        store
+            .record_decision_with_telemetry(&decision_row, telemetry.as_ref())
+            .await?;
+        if let Some(obs) = self.obs_emitter.as_ref() {
+            let payload = serde_json::json!({
+                "decision_index": decision_idx,
+                "asset": asset,
+                "applied_action": applied_action,
+                "filled": fill_happened,
+                "fill_price": fill.fill_price,
+                "fill_size": fill.fill_size,
+            });
+            obs.emit_engine_event(
+                "fill_attempted",
+                Some(decision_span_id.clone()),
+                Some(payload.to_string()),
+            )
+            .await;
+            obs.emit_span_finished_ok(&decision_span_id).await;
+            let completed_payload = serde_json::json!({
+                "decision_index": decision_idx,
+                "asset": asset,
+                "bar_ts": bar.timestamp.to_rfc3339(),
+                "mark_price": bar.close,
+                "action": parsed.action,
+                "applied_action": applied_action,
+                "conviction": parsed.conviction,
+                "justification": parsed.justification,
+                "filled": fill_happened,
+                "fill_price": fill.fill_price,
+                "fill_size": fill.fill_size,
+                "fee": fill.fee,
+                "realized_pnl": fill.realized_pnl,
+                "position_pre": pre_fill_position,
+                "position_post": fill.new_pos,
+            });
+            obs.emit_engine_event(
+                "decision_completed",
+                Some(decision_span_id.clone()),
+                Some(completed_payload.to_string()),
+            )
+            .await;
+        }
         self.emit_chart(
             &run.id,
             RunChartEvent::Decision(LiveDecisionRow::from(&decision_row)),
@@ -6898,6 +7265,7 @@ pub fn classify_aggressor_side(
 
 /// Apply Stage-B causal veto/sizing backend (in-process ONNX meta-model or
 /// DSPy LLM veto slot) on a flat-to-position entry signal.
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_mechanistic_veto(
     cfg: &MechanisticConfig,
     dispatch: &dyn LlmDispatch,
@@ -6906,10 +7274,17 @@ async fn evaluate_mechanistic_veto(
     filter_trigger_context: Option<&serde_json::Value>,
     signal_name: &str,
     mech_out: &mut TraderOutput,
-) -> f64 {
-    let mut size_mult = 1.0_f64;
+    obs: Option<&crate::agent::observability::ObsEmitter>,
+    parent_span_id: Option<&str>,
+    decision_idx: u32,
+    asset: &str,
+) -> StageBVetoTrace {
+    let mut trace = StageBVetoTrace {
+        size_mult: 1.0,
+        ..Default::default()
+    };
     let Some(backend) = cfg.effective_veto_backend().filter(|b| b.is_enabled()) else {
-        return size_mult;
+        return trace;
     };
     let features = crate::autooptimizer::wakeup_cohort::build_causal_features(
         bar,
@@ -6921,9 +7296,11 @@ async fn evaluate_mechanistic_veto(
     } else {
         "short"
     };
-    let res = match &backend {
+    match &backend {
         crate::strategies::VetoBackend::LlmSlot(veto_cfg) => {
-            crate::autooptimizer::dspy_slot::evaluate_veto_slot(
+            trace.backend = Some("llm_slot".to_string());
+            let started_at = chrono::Utc::now();
+            match crate::autooptimizer::dspy_slot::evaluate_veto_slot_detailed(
                 dispatch,
                 veto_cfg,
                 direction,
@@ -6931,6 +7308,90 @@ async fn evaluate_mechanistic_veto(
                 &features,
             )
             .await
+            {
+                Ok(outcome) => {
+                    let decision = outcome.decision;
+                    let ended_at = chrono::Utc::now();
+                    let span_started = ended_at
+                        - chrono::Duration::microseconds(
+                            i64::try_from(outcome.latency_us).unwrap_or(0),
+                        );
+                    trace.vetoed = decision.vetoed;
+                    trace.size_mult = decision.size_mult;
+                    trace.latency_us = u64::try_from(outcome.latency_us).ok();
+                    trace.model = Some(outcome.model.clone());
+                    trace.input_tokens = Some(outcome.input_tokens);
+                    trace.output_tokens = Some(outcome.output_tokens);
+                    trace.rationale = (!decision.rationale.is_empty())
+                        .then(|| decision.rationale.clone());
+                    if let Some(obs) = obs {
+                        obs.emit_stage_span(
+                            xvision_observability::SpanKind::StageBVeto,
+                            if decision.vetoed { "veto" } else { "take" },
+                            parent_span_id.map(str::to_string),
+                            serde_json::json!({
+                                "asset": asset,
+                                "decision_index": decision_idx,
+                                "direction": direction,
+                                "signal_name": signal_name,
+                                "model": outcome.model,
+                                "action": decision.action,
+                                "size_mult": decision.size_mult,
+                                "vetoed": decision.vetoed,
+                                "input_tokens": outcome.input_tokens,
+                                "output_tokens": outcome.output_tokens,
+                                "latency_us": outcome.latency_us,
+                                "parse_fallback": outcome.parse_fallback,
+                                "rationale": decision.rationale,
+                                "features": features,
+                            }),
+                            span_started,
+                            ended_at,
+                            xvision_observability::SpanStatus::Ok,
+                            None,
+                        )
+                        .await;
+                    }
+                    if decision.vetoed {
+                        mech_out.action = "hold".into();
+                        mech_out.conviction = 0.0;
+                        if !decision.rationale.is_empty() {
+                            mech_out.justification =
+                                format!("stage_b_veto: {}", decision.rationale);
+                        }
+                    } else {
+                        mech_out.conviction = decision.size_mult;
+                        if !decision.rationale.is_empty() {
+                            mech_out.justification = decision.rationale;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(obs) = obs {
+                        let ended_at = chrono::Utc::now();
+                        obs.emit_stage_span(
+                            xvision_observability::SpanKind::StageBVeto,
+                            "error",
+                            parent_span_id.map(str::to_string),
+                            serde_json::json!({
+                                "asset": asset,
+                                "decision_index": decision_idx,
+                                "direction": direction,
+                                "signal_name": signal_name,
+                            }),
+                            started_at,
+                            ended_at,
+                            xvision_observability::SpanStatus::Error,
+                            Some(err.to_string()),
+                        )
+                        .await;
+                    }
+                    tracing::warn!(
+                        %err,
+                        "stage-b veto backend failed; falling through to mechanistic action"
+                    );
+                }
+            }
         }
         crate::strategies::VetoBackend::OnnxMetaModel {
             path,
@@ -6938,38 +7399,101 @@ async fn evaluate_mechanistic_veto(
             sizing_curve,
             feature_names,
             ..
-        } => crate::autooptimizer::onnx_meta::evaluate_onnx_meta_model(
-            std::path::Path::new(path),
-            *threshold,
-            sizing_curve,
-            feature_names.as_deref(),
-            direction,
-            &features,
-        ),
-    };
-    match res {
-        Ok(decision) if decision.vetoed => {
-            mech_out.action = "hold".into();
-            mech_out.conviction = 0.0;
-            if !decision.rationale.is_empty() {
-                mech_out.justification = format!("stage_b_veto: {}", decision.rationale);
+        } => {
+            trace.backend = Some("onnx_meta_model".to_string());
+            trace.threshold = Some(*threshold);
+            let started_at = chrono::Utc::now();
+            match crate::autooptimizer::onnx_meta::evaluate_onnx_meta_model_detailed(
+                std::path::Path::new(path),
+                *threshold,
+                sizing_curve,
+                feature_names.as_deref(),
+                direction,
+                &features,
+            ) {
+                Ok(outcome) => {
+                    let decision = outcome.decision;
+                    let ended_at = chrono::Utc::now();
+                    let span_started = ended_at
+                        - chrono::Duration::microseconds(
+                            i64::try_from(outcome.latency_us).unwrap_or(0),
+                        );
+                    trace.vetoed = decision.vetoed;
+                    trace.size_mult = decision.size_mult;
+                    trace.p_win = Some(outcome.p_win);
+                    trace.latency_us = u64::try_from(outcome.latency_us).ok();
+                    trace.rationale = (!decision.rationale.is_empty())
+                        .then(|| decision.rationale.clone());
+                    if let Some(obs) = obs {
+                        obs.emit_stage_span(
+                            xvision_observability::SpanKind::MetaOnnx,
+                            if decision.vetoed { "veto" } else { "take" },
+                            parent_span_id.map(str::to_string),
+                            serde_json::json!({
+                                "asset": asset,
+                                "decision_index": decision_idx,
+                                "direction": direction,
+                                "signal_name": signal_name,
+                                "path": path,
+                                "p_win": outcome.p_win,
+                                "threshold": threshold,
+                                "size_mult": decision.size_mult,
+                                "vetoed": decision.vetoed,
+                                "latency_us": outcome.latency_us,
+                                "features": features,
+                                "rationale": decision.rationale,
+                            }),
+                            span_started,
+                            ended_at,
+                            xvision_observability::SpanStatus::Ok,
+                            None,
+                        )
+                        .await;
+                    }
+                    if decision.vetoed {
+                        mech_out.action = "hold".into();
+                        mech_out.conviction = 0.0;
+                        if !decision.rationale.is_empty() {
+                            mech_out.justification =
+                                format!("stage_b_veto: {}", decision.rationale);
+                        }
+                    } else {
+                        mech_out.conviction = decision.size_mult;
+                        if !decision.rationale.is_empty() {
+                            mech_out.justification = decision.rationale;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(obs) = obs {
+                        let ended_at = chrono::Utc::now();
+                        obs.emit_stage_span(
+                            xvision_observability::SpanKind::MetaOnnx,
+                            "error",
+                            parent_span_id.map(str::to_string),
+                            serde_json::json!({
+                                "asset": asset,
+                                "decision_index": decision_idx,
+                                "direction": direction,
+                                "signal_name": signal_name,
+                                "path": path,
+                            }),
+                            started_at,
+                            ended_at,
+                            xvision_observability::SpanStatus::Error,
+                            Some(err.to_string()),
+                        )
+                        .await;
+                    }
+                    tracing::warn!(
+                        %err,
+                        "stage-b veto backend failed; falling through to mechanistic action"
+                    );
+                }
             }
-        }
-        Ok(decision) => {
-            size_mult = decision.size_mult;
-            mech_out.conviction = decision.size_mult;
-            if !decision.rationale.is_empty() {
-                mech_out.justification = decision.rationale;
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                %err,
-                "stage-b veto backend failed; falling through to mechanistic action"
-            );
         }
     }
-    size_mult
+    trace
 }
 
 /// Apply mechanistic entry and close policies without an LLM call. `bars_held`
@@ -7838,7 +8362,136 @@ fn effective_features_for_run() -> xvision_core::config::FeatureFlagsConfig {
     xvision_core::config::load_effective_features(cfg_path.as_deref())
 }
 
-fn resolve_exit_execution_costs(
+#[derive(Debug, Clone, Default)]
+struct StageBVetoTrace {
+    backend: Option<String>,
+    vetoed: bool,
+    size_mult: f64,
+    p_win: Option<f64>,
+    threshold: Option<f64>,
+    latency_us: Option<u64>,
+    rationale: Option<String>,
+    model: Option<String>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct ExecutionPolicyTrace {
+    order_kind: String,
+    post_only: bool,
+    fallback_to_taker: bool,
+    limit_price: Option<f64>,
+    touched: Option<bool>,
+    urgency: String,
+    fee_bps_applied: f64,
+}
+
+#[derive(Debug, Clone)]
+struct ExitEngineTrace {
+    rule: String,
+    hwm_price: Option<f64>,
+    trail_stop_price: Option<f64>,
+    breakeven_active: Option<bool>,
+}
+
+fn aggressor_side_str(side: AggressorSide) -> String {
+    match side {
+        AggressorSide::Taker => "taker".into(),
+        AggressorSide::Maker => "maker".into(),
+    }
+}
+
+fn fill_branch_str(branch: FillBranch) -> String {
+    match branch {
+        FillBranch::GapPast => "gap_past".into(),
+        FillBranch::OhlcHighFirst => "ohlc_high_first".into(),
+        FillBranch::OhlcLowFirst => "ohlc_low_first".into(),
+        FillBranch::NextOpenOnly => "next_open_only".into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_decision_telemetry(
+    fill: Option<&FillRecord>,
+    exec_trace: Option<&ExecutionPolicyTrace>,
+    veto_trace: Option<&StageBVetoTrace>,
+    exit_trace: Option<&ExitEngineTrace>,
+    regime_label: Option<&str>,
+    slip_bps_override: Option<f64>,
+    spread_bps_override: Option<f64>,
+    fee_bps_override: Option<f64>,
+) -> Option<crate::eval::store::DecisionTelemetry> {
+    let mut t = crate::eval::store::DecisionTelemetry::default();
+    let mut any = false;
+
+    if let Some(f) = fill {
+        if let Some(a) = f.aggressor_side {
+            t.aggressor_side = Some(aggressor_side_str(a));
+            any = true;
+        }
+        if let Some(b) = f.fill_branch {
+            t.fill_branch = Some(fill_branch_str(b));
+            any = true;
+        }
+        if f.fill_price.is_some() {
+            t.slip_bps_applied = Some(f.provenance.slip_bps_applied);
+            t.spread_bps_applied = Some(f.provenance.spread_bps_applied);
+            t.fee_bps_applied = Some(f.provenance.fee_bps_applied);
+            t.fee_source = Some(format!("{:?}", f.provenance.fee_source));
+            t.volume_share = Some(f.provenance.volume_share);
+            t.volume_cap_bound = Some(f.provenance.volume_cap_bound);
+            any = true;
+        }
+    }
+    if let Some(v) = slip_bps_override {
+        t.slip_bps_applied = Some(v);
+        any = true;
+    }
+    if let Some(v) = spread_bps_override {
+        t.spread_bps_applied = Some(v);
+        any = true;
+    }
+    if let Some(v) = fee_bps_override {
+        t.fee_bps_applied = Some(v);
+        any = true;
+    }
+    if let Some(ep) = exec_trace {
+        t.order_kind = Some(ep.order_kind.clone());
+        t.post_only = Some(ep.post_only);
+        t.fallback_to_taker = Some(ep.fallback_to_taker);
+        if t.fee_bps_applied.is_none() {
+            t.fee_bps_applied = Some(ep.fee_bps_applied);
+        }
+        any = true;
+    }
+    if let Some(v) = veto_trace {
+        if let Some(ref b) = v.backend {
+            t.stage_b_backend = Some(b.clone());
+            t.stage_b_vetoed = Some(v.vetoed);
+            t.onnx_p_win = v.p_win;
+            t.onnx_threshold = v.threshold;
+            t.onnx_size_mult = Some(v.size_mult);
+            t.onnx_latency_us = v.latency_us;
+            any = true;
+        }
+    }
+    if let Some(ex) = exit_trace {
+        t.exit_engine_rule = Some(ex.rule.clone());
+        t.hwm_price = ex.hwm_price;
+        t.trail_stop_price = ex.trail_stop_price;
+        t.breakeven_active = ex.breakeven_active;
+        any = true;
+    }
+    if let Some(r) = regime_label {
+        t.regime_label = Some(r.to_string());
+        any = true;
+    }
+
+    any.then_some(t)
+}
+
+fn resolve_exit_execution_costs_traced(
     exec_feature_enabled: bool,
     policy: Option<&crate::strategies::ExecutionPolicyConfig>,
     costs: &ResolvedBarCosts,
@@ -7846,21 +8499,27 @@ fn resolve_exit_execution_costs(
     side_is_buy: bool,
     next_bar_open: f64,
     fill_bar: Option<&Ohlcv>,
-) -> (f64, f64, f64, f64) {
+) -> ((f64, f64, f64, f64), Option<ExecutionPolicyTrace>) {
     if !exec_feature_enabled {
         return (
-            next_bar_open,
-            costs.effective_slip_bps,
-            costs.effective_spread_bps,
-            costs.effective_taker_bps,
+            (
+                next_bar_open,
+                costs.effective_slip_bps,
+                costs.effective_spread_bps,
+                costs.effective_taker_bps,
+            ),
+            None,
         );
     }
     let Some(ep) = policy.filter(|p| p.enabled) else {
         return (
-            next_bar_open,
-            costs.effective_slip_bps,
-            costs.effective_spread_bps,
-            costs.effective_taker_bps,
+            (
+                next_bar_open,
+                costs.effective_slip_bps,
+                costs.effective_spread_bps,
+                costs.effective_taker_bps,
+            ),
+            None,
         );
     };
     let dec = crate::strategies::resolve_execution_decision(
@@ -7883,15 +8542,79 @@ fn resolve_exit_execution_costs(
             })
             .unwrap_or(true);
         if touched || !ep.fallback_to_taker {
-            return (limit_px, 0.0, 0.0, costs.effective_maker_bps);
+            let trace = ExecutionPolicyTrace {
+                order_kind: "maker_limit".into(),
+                post_only: dec.post_only,
+                fallback_to_taker: ep.fallback_to_taker,
+                limit_price: Some(limit_px),
+                touched: Some(touched),
+                urgency: format!("{urgency:?}"),
+                fee_bps_applied: costs.effective_maker_bps,
+            };
+            return (
+                (limit_px, 0.0, 0.0, costs.effective_maker_bps),
+                Some(trace),
+            );
         }
+        let trace = ExecutionPolicyTrace {
+            order_kind: "taker_market".into(),
+            post_only: dec.post_only,
+            fallback_to_taker: ep.fallback_to_taker,
+            limit_price: Some(limit_px),
+            touched: Some(false),
+            urgency: format!("{urgency:?}"),
+            fee_bps_applied: costs.effective_taker_bps,
+        };
+        return (
+            (
+                next_bar_open,
+                costs.effective_slip_bps,
+                costs.effective_spread_bps,
+                costs.effective_taker_bps,
+            ),
+            Some(trace),
+        );
     }
+    let trace = ExecutionPolicyTrace {
+        order_kind: "taker_market".into(),
+        post_only: dec.post_only,
+        fallback_to_taker: ep.fallback_to_taker,
+        limit_price: dec.limit_price,
+        touched: None,
+        urgency: format!("{urgency:?}"),
+        fee_bps_applied: costs.effective_taker_bps,
+    };
     (
-        next_bar_open,
-        costs.effective_slip_bps,
-        costs.effective_spread_bps,
-        costs.effective_taker_bps,
+        (
+            next_bar_open,
+            costs.effective_slip_bps,
+            costs.effective_spread_bps,
+            costs.effective_taker_bps,
+        ),
+        Some(trace),
     )
+}
+
+#[allow(dead_code)]
+fn resolve_exit_execution_costs(
+    exec_feature_enabled: bool,
+    policy: Option<&crate::strategies::ExecutionPolicyConfig>,
+    costs: &ResolvedBarCosts,
+    urgency: crate::strategies::OrderUrgency,
+    side_is_buy: bool,
+    next_bar_open: f64,
+    fill_bar: Option<&Ohlcv>,
+) -> (f64, f64, f64, f64) {
+    resolve_exit_execution_costs_traced(
+        exec_feature_enabled,
+        policy,
+        costs,
+        urgency,
+        side_is_buy,
+        next_bar_open,
+        fill_bar,
+    )
+    .0
 }
 
 fn apply_sltp_full_exit(

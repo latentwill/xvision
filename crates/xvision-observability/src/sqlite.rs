@@ -9,9 +9,9 @@ use crate::events::{BrokerCallFinishedEvent, BrokerCallOutcome, RunEvent};
 use crate::recorder::{AgentRunRecorder, RecorderError};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 #[derive(Debug)]
 pub struct SqliteRecorder {
@@ -20,6 +20,11 @@ pub struct SqliteRecorder {
     /// SpanFinished / ModelCallFinished / ToolCall*. Removed when the
     /// run finalizes.
     span_to_run: Mutex<HashMap<String, String>>,
+    /// `span_id → started_at` for exact sub-millisecond `duration_us` calculation.
+    span_started_at: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// Cached check for migration 079's `spans.duration_us` column so
+    /// 018-only test DBs continue working without error.
+    has_duration_us_col: OnceCell<bool>,
 }
 
 impl SqliteRecorder {
@@ -27,7 +32,23 @@ impl SqliteRecorder {
         Self {
             pool,
             span_to_run: Mutex::new(HashMap::new()),
+            span_started_at: Mutex::new(HashMap::new()),
+            has_duration_us_col: OnceCell::new(),
         }
+    }
+
+    async fn supports_duration_us(&self) -> bool {
+        *self
+            .has_duration_us_col
+            .get_or_init(|| async {
+                let rows = sqlx::query("PRAGMA table_info(spans)")
+                    .fetch_all(&self.pool)
+                    .await
+                    .unwrap_or_default();
+                rows.iter()
+                    .any(|r| r.try_get::<String, _>("name").ok().as_deref() == Some("duration_us"))
+            })
+            .await
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -89,13 +110,31 @@ impl SqliteRecorder {
     }
 
     async fn drop_run_spans(&self, run_id: &str) {
+        let mut removed = Vec::new();
         let mut map = self.span_to_run.lock().await;
-        map.retain(|_, rid| rid != run_id);
+        map.retain(|sid, rid| {
+            let keep = rid != run_id;
+            if !keep {
+                removed.push(sid.clone());
+            }
+            keep
+        });
+        drop(map);
+        if !removed.is_empty() {
+            let mut starts = self.span_started_at.lock().await;
+            for sid in removed {
+                starts.remove(&sid);
+            }
+        }
     }
 }
 
 fn ts(dt: &DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    if dt.timestamp_subsec_micros() != 0 {
+        dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+    } else {
+        dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
 }
 
 #[async_trait]
@@ -238,6 +277,10 @@ impl AgentRunRecorder for SqliteRecorder {
 
             RunEvent::SpanStarted(e) => {
                 self.record_span_to_run(&e.span_id, &e.run_id).await;
+                self.span_started_at
+                    .lock()
+                    .await
+                    .insert(e.span_id.clone(), e.started_at);
                 sqlx::query(
                     "INSERT INTO spans (\
                         id, run_id, parent_span_id, otel_trace_id, otel_span_id, \
@@ -258,21 +301,44 @@ impl AgentRunRecorder for SqliteRecorder {
             }
 
             RunEvent::SpanFinished(e) => {
-                // duration_ms relative to started_at — keep it simple and
-                // compute via SQLite (julianday * 86400 * 1000).
-                sqlx::query(
-                    "UPDATE spans \
-                     SET status = ?, ended_at = ?, error_json = ?, \
-                         duration_ms = CAST((julianday(?) - julianday(started_at)) * 86400000 AS INTEGER) \
-                     WHERE id = ?",
-                )
-                .bind(e.status.as_db_str())
-                .bind(ts(&e.ended_at))
-                .bind(&e.error_json)
-                .bind(ts(&e.ended_at))
-                .bind(&e.span_id)
-                .execute(&self.pool)
-                .await?;
+                let started_at_opt = self.span_started_at.lock().await.remove(&e.span_id);
+                let duration_us = started_at_opt
+                    .and_then(|s| (e.ended_at - s).num_microseconds())
+                    .map(|us| us.max(0));
+                let ended_str = ts(&e.ended_at);
+                if self.supports_duration_us().await {
+                    sqlx::query(
+                        "UPDATE spans \
+                         SET status = ?, ended_at = ?, error_json = ?, \
+                             duration_ms = COALESCE(?, CAST((julianday(?) - julianday(started_at)) * 86400000 AS INTEGER)), \
+                             duration_us = COALESCE(?, CAST((julianday(?) - julianday(started_at)) * 86400000000 AS INTEGER)) \
+                         WHERE id = ?",
+                    )
+                    .bind(e.status.as_db_str())
+                    .bind(&ended_str)
+                    .bind(&e.error_json)
+                    .bind(duration_us.map(|us| us / 1000))
+                    .bind(&ended_str)
+                    .bind(duration_us)
+                    .bind(&ended_str)
+                    .bind(&e.span_id)
+                    .execute(&self.pool)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE spans \
+                         SET status = ?, ended_at = ?, error_json = ?, \
+                             duration_ms = CAST((julianday(?) - julianday(started_at)) * 86400000 AS INTEGER) \
+                         WHERE id = ?",
+                    )
+                    .bind(e.status.as_db_str())
+                    .bind(&ended_str)
+                    .bind(&e.error_json)
+                    .bind(&ended_str)
+                    .bind(&e.span_id)
+                    .execute(&self.pool)
+                    .await?;
+                }
             }
 
             RunEvent::ModelCallFinished(e) => {

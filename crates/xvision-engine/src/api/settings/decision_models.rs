@@ -97,6 +97,47 @@ pub struct TestVertexDecisionModelReport {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
+pub struct TestOnnxRequest {
+    pub path: String,
+    #[serde(default)]
+    pub threshold: Option<f64>,
+    #[serde(default)]
+    pub direction: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
+pub struct TestOnnxResult {
+    pub ok: bool,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_win: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
+    pub latency_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
+    pub feature_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_mult: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub error: Option<String>,
+}
+
 fn load_runtime_or_default(config_path: &Path) -> ApiResult<RuntimeConfig> {
     if !config_path.exists() {
         return Err(ApiError::NotFound(format!(
@@ -542,4 +583,106 @@ pub async fn test_vertex(
     .await;
 
     Ok(report)
+}
+
+/// Run a synthetic dry-run ONNX meta-model inference to verify the model file loads and scores sub-10ms.
+pub async fn test_onnx(
+    ctx: &ApiContext,
+    config_path: &Path,
+    req: TestOnnxRequest,
+) -> ApiResult<TestOnnxResult> {
+    let raw_path = req.path.trim();
+    if raw_path.is_empty() {
+        return Err(ApiError::Validation("path is required".into()));
+    }
+
+    let runtime = load_runtime_or_default(config_path)?;
+    let models_dir = resolve_models_dir(&ctx.xvn_home, &runtime.decision_models);
+    let candidate = Path::new(raw_path);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        models_dir.join(candidate)
+    };
+    if !resolved.is_file() {
+        return Ok(TestOnnxResult {
+            ok: false,
+            path: resolved.to_string_lossy().to_string(),
+            p_win: None,
+            latency_us: None,
+            feature_count: None,
+            action: None,
+            size_mult: None,
+            error: Some(format!("ONNX model file not found: {}", resolved.display())),
+        });
+    }
+
+    let threshold = req
+        .threshold
+        .unwrap_or(runtime.decision_models.default_threshold)
+        .clamp(0.01, 0.99);
+    let direction = req.direction.as_deref().unwrap_or("long");
+
+    let discovered = list_onnx_meta_models(&models_dir);
+    let meta = discovered
+        .into_iter()
+        .find(|m| Path::new(&m.path) == resolved);
+    let feature_count = meta.as_ref().map(|m| m.feature_count);
+
+    // Synthetic neutral causal bar features (all safe causal keys, unknown features fall back to NaN).
+    let features = serde_json::json!({
+        "close": 100.0,
+        "rsi_14": 50.0,
+        "adx_14": 22.0,
+        "atr_pct_14": 1.2,
+        "ema_21_dist_pct": 0.0,
+        "volume_zscore": 0.0,
+        "ret_1": 0.0,
+        "ret_4": 0.0,
+        "ret_16": 0.0
+    });
+
+    let curve = crate::strategies::mechanistic::SizingCurve::default();
+    match crate::autooptimizer::onnx_meta::evaluate_onnx_meta_model_detailed(
+        &resolved,
+        threshold,
+        &curve,
+        None,
+        direction,
+        &features,
+    ) {
+        Ok(outcome) => {
+            let latency_us = u64::try_from(outcome.latency_us).ok();
+            let _ = audit::record(
+                ctx,
+                "settings",
+                "decision_models.test_onnx",
+                Some(raw_path),
+                None,
+                Outcome::Ok,
+                latency_us.map(|u| (u / 1000) as i64).unwrap_or(0),
+            )
+            .await;
+            Ok(TestOnnxResult {
+                ok: true,
+                path: resolved.to_string_lossy().to_string(),
+                p_win: Some(outcome.p_win),
+                latency_us,
+                feature_count,
+                action: Some(outcome.decision.action),
+                size_mult: Some(outcome.decision.size_mult),
+                error: None,
+            })
+        }
+        Err(err) => Ok(TestOnnxResult {
+            ok: false,
+            path: resolved.to_string_lossy().to_string(),
+            p_win: None,
+            latency_us: None,
+            feature_count,
+            action: None,
+            size_mult: None,
+            error: Some(err.to_string()),
+        }),
+    }
 }
