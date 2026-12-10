@@ -15,6 +15,11 @@ dependencies = [
     "numpy>=1.26.0",
 ]
 
+[project.optional-dependencies]
+research = [
+    "quant-trading-math @ git+https://github.com/51bodila/quant-trading-math.git@d8cea8b1e101533b5ced1e467e85b45cd3213a06",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",
