@@ -1522,6 +1522,23 @@ impl Executor {
                                     trigger_price,
                                 } => {
                                     let exit_span_start = chrono::Utc::now();
+                                    let exit_ref_open = if scenario.venue.fill_model.stop_fill_mode
+                                        == crate::eval::scenario::StopFillMode::IntrabarTrigger
+                                    {
+                                        trigger_price
+                                            .map(|tp| {
+                                                intrabar_trigger_reference_price(
+                                                    bar,
+                                                    ex_pos > 0.0,
+                                                    is_stop_exit_reason(reason),
+                                                    tp,
+                                                    next_bar_open,
+                                                )
+                                            })
+                                            .unwrap_or(next_bar_open)
+                                    } else {
+                                        next_bar_open
+                                    };
                                     let ((eff_open, eff_slip, eff_spread, eff_fee_bps), exec_trace) =
                                         resolve_exit_execution_costs_traced(
                                             effective_features.execution_policy,
@@ -1529,7 +1546,7 @@ impl Executor {
                                             &ex_costs,
                                             urgency,
                                             ex_pos < 0.0,
-                                            next_bar_open,
+                                            exit_ref_open,
                                             fill_bar,
                                         );
                                     let (ex_pnl, ex_fee, fill_price) = apply_sltp_full_exit(
@@ -1676,6 +1693,23 @@ impl Executor {
                                     ..
                                 } => {
                                     let exit_span_start = chrono::Utc::now();
+                                    let exit_ref_open = if scenario.venue.fill_model.stop_fill_mode
+                                        == crate::eval::scenario::StopFillMode::IntrabarTrigger
+                                    {
+                                        trigger_price
+                                            .map(|tp| {
+                                                intrabar_trigger_reference_price(
+                                                    bar,
+                                                    ex_pos > 0.0,
+                                                    false,
+                                                    tp,
+                                                    next_bar_open,
+                                                )
+                                            })
+                                            .unwrap_or(next_bar_open)
+                                    } else {
+                                        next_bar_open
+                                    };
                                     let ((eff_open, eff_slip, eff_spread, eff_fee_bps), exec_trace) =
                                         resolve_exit_execution_costs_traced(
                                             effective_features.execution_policy,
@@ -1683,7 +1717,7 @@ impl Executor {
                                             &ex_costs,
                                             urgency,
                                             ex_pos < 0.0,
-                                            next_bar_open,
+                                            exit_ref_open,
                                             fill_bar,
                                         );
                                     let close_units = ex_pos.abs() * close_fraction_of_remaining;
@@ -1803,6 +1837,12 @@ impl Executor {
                     }
                 }
 
+                // Capture prior high-water mark before `sltp::check_and_update`
+                // folds the current bar into `hwm`, so downstream mechanistic
+                // trailing-stop evaluation cannot both set a peak and stop out
+                // on the same bar.
+                let prev_sltp_hwm = sltp_state.get(&asset_sym).map(|s| s.hwm);
+
                 // Advanced SL/TP check — fires before the LLM pipeline.
                 // If a trigger fires, we execute the exit, record the
                 // decision row, and `continue 'asset` so the LLM is not
@@ -1831,10 +1871,35 @@ impl Executor {
                                     default_slip_bps,
                                     default_taker_bps,
                                 );
+                                let sltp_ref_px = if scenario.venue.fill_model.stop_fill_mode
+                                    == crate::eval::scenario::StopFillMode::IntrabarTrigger
+                                {
+                                    if is_stop_exit_reason(reason) {
+                                        intrabar_trigger_reference_price(
+                                            bar,
+                                            sltp_position > 0.0,
+                                            true,
+                                            exit_effective_sl_price,
+                                            next_bar_open,
+                                        )
+                                    } else if reason == "take_profit" {
+                                        intrabar_trigger_reference_price(
+                                            bar,
+                                            sltp_position > 0.0,
+                                            false,
+                                            exit_effective_tp_price,
+                                            next_bar_open,
+                                        )
+                                    } else {
+                                        next_bar_open
+                                    }
+                                } else {
+                                    next_bar_open
+                                };
                                 let (sltp_pnl, sltp_fee, fill_price) = apply_sltp_full_exit(
                                     sltp_position,
                                     sltp_entry,
-                                    next_bar_open,
+                                    sltp_ref_px,
                                     sltp_costs.effective_slip_bps,
                                     sltp_costs.effective_spread_bps,
                                     sltp_costs.effective_taker_bps,
@@ -1968,7 +2033,29 @@ impl Executor {
                                 let direction_sign = if sltp_position > 0.0 { 1.0_f64 } else { -1.0 };
                                 let adverse_frac = (pt_costs.effective_slip_bps / 10_000.0)
                                     + (pt_costs.effective_spread_bps / 10_000.0 / 2.0);
-                                let fill_price = next_bar_open * (1.0 - adverse_frac * direction_sign);
+                                let pt1_ref_px = if scenario.venue.fill_model.stop_fill_mode
+                                    == crate::eval::scenario::StopFillMode::IntrabarTrigger
+                                {
+                                    sltp.tp1_pct
+                                        .map(|pct| {
+                                            let lvl = if sltp_position > 0.0 {
+                                                sltp_entry * (1.0 + pct / 100.0)
+                                            } else {
+                                                sltp_entry * (1.0 - pct / 100.0)
+                                            };
+                                            intrabar_trigger_reference_price(
+                                                bar,
+                                                sltp_position > 0.0,
+                                                false,
+                                                lvl,
+                                                next_bar_open,
+                                            )
+                                        })
+                                        .unwrap_or(next_bar_open)
+                                } else {
+                                    next_bar_open
+                                };
+                                let fill_price = pt1_ref_px * (1.0 - adverse_frac * direction_sign);
                                 let fee_rate = pt_costs.effective_taker_bps / 10_000.0;
                                 let fee = close_units * fill_price * fee_rate;
                                 let pnl = sltp_position * fraction * (fill_price - sltp_entry) - fee;
@@ -2270,6 +2357,8 @@ impl Executor {
                     size_mult: 1.0,
                     ..Default::default()
                 };
+                let mut mech_trigger_price: Option<f64> = None;
+                let mut mech_is_stop_exit = false;
                 let parsed: TraderOutput = if strategy.decision_mode == DecisionMode::Mechanistic {
                     if store.is_terminal(&run.id).await? {
                         // F36: capture partial metrics+tokens before bailing.
@@ -2302,21 +2391,21 @@ impl Executor {
                         .map(|state| state.bars_held)
                         .unwrap_or(seed_bars_held);
                     let det_started_at = chrono::Utc::now();
-                    let mut mech_out = mechanistic_action_with_signals(
+                    let mech_dec = mechanistic_action_with_bar(
                         cfg,
                         book.position(asset_sym),
                         book.entry_price(asset_sym),
-                        bar.close,
+                        bar,
                         mech_bars_held,
-                        sltp_state
-                            .get(&asset_sym)
-                            .map(|state| state.hwm)
-                            .unwrap_or_else(|| book.entry_price(asset_sym)),
+                        prev_sltp_hwm.unwrap_or_else(|| book.entry_price(asset_sym)),
                         filter_trigger_context.as_ref(),
                         history_slice,
-                        bar.timestamp,
                         latest_rule_signals.as_ref(),
+                        scenario.venue.fill_model.stop_fill_mode,
                     );
+                    let mut mech_out = mech_dec.output;
+                    mech_trigger_price = mech_dec.trigger_price;
+                    mech_is_stop_exit = mech_dec.is_stop_exit;
                     let entry_sig_names: Vec<&str> = latest_rule_signals
                         .as_ref()
                         .map(|s| {
@@ -3176,13 +3265,35 @@ impl Executor {
                             .unwrap_or((bar.close, bar.close, bar.close, bar.close));
 
                         let exec_started_at = chrono::Utc::now();
+                        let base_fill_ref = if applied_action == "flat"
+                            && scenario.venue.fill_model.stop_fill_mode
+                                == crate::eval::scenario::StopFillMode::IntrabarTrigger
+                        {
+                            mech_trigger_price
+                                .map(|tp| {
+                                    intrabar_trigger_reference_price(
+                                        bar,
+                                        pre_fill_position > 0.0,
+                                        mech_is_stop_exit,
+                                        tp,
+                                        next_bar_open,
+                                    )
+                                })
+                                .unwrap_or(next_bar_open)
+                        } else {
+                            next_bar_open
+                        };
                         let (req_next_open, req_slip_bps, req_spread_bps, req_taker_bps, exec_trace) =
                             if effective_features.execution_policy {
                                 if let Some(ep) =
                                     strategy.execution_policy.as_ref().filter(|p| p.enabled)
                                 {
                                     let urgency = if applied_action == "flat" {
-                                        ep.tp_urgency
+                                        if mech_is_stop_exit {
+                                            ep.sl_urgency
+                                        } else {
+                                            ep.tp_urgency
+                                        }
                                     } else {
                                         ep.entry_urgency
                                     };
@@ -3193,46 +3304,73 @@ impl Executor {
                                         effective_spread_bps,
                                         urgency,
                                         side_is_buy,
-                                        next_bar_open,
+                                        base_fill_ref,
                                     );
                                     match (dec.order_kind, dec.limit_price) {
                                         (
                                             crate::strategies::ExecutionOrderKind::MakerLimit,
                                             Some(limit_px),
                                         ) => {
-                                            let touched = if side_is_buy {
-                                                fill_bar_low <= limit_px
-                                            } else {
-                                                fill_bar_high >= limit_px
-                                            };
-                                            if touched || !ep.fallback_to_taker {
+                                            // When a resting intrabar TP limit already triggered on
+                                            // `bar`, treat the trigger price itself as touched
+                                            // rather than re-checking `fill_bar` against an offset.
+                                            if applied_action == "flat"
+                                                && !mech_is_stop_exit
+                                                && mech_trigger_price.is_some()
+                                                && scenario.venue.fill_model.stop_fill_mode
+                                                    == crate::eval::scenario::StopFillMode::IntrabarTrigger
+                                            {
                                                 let trace = ExecutionPolicyTrace {
                                                     order_kind: "maker_limit".into(),
                                                     post_only: dec.post_only,
                                                     fallback_to_taker: ep.fallback_to_taker,
-                                                    limit_price: Some(limit_px),
-                                                    touched: Some(touched),
+                                                    limit_price: Some(base_fill_ref),
+                                                    touched: Some(true),
                                                     urgency: format!("{urgency:?}"),
                                                     fee_bps_applied: effective_maker_bps,
                                                 };
-                                                (limit_px, 0.0, 0.0, effective_maker_bps, Some(trace))
-                                            } else {
-                                                let trace = ExecutionPolicyTrace {
-                                                    order_kind: "taker_market".into(),
-                                                    post_only: dec.post_only,
-                                                    fallback_to_taker: ep.fallback_to_taker,
-                                                    limit_price: Some(limit_px),
-                                                    touched: Some(false),
-                                                    urgency: format!("{urgency:?}"),
-                                                    fee_bps_applied: effective_taker_bps,
-                                                };
                                                 (
-                                                    next_bar_open,
-                                                    effective_slip_bps,
-                                                    effective_spread_bps,
-                                                    effective_taker_bps,
+                                                    base_fill_ref,
+                                                    0.0,
+                                                    0.0,
+                                                    effective_maker_bps,
                                                     Some(trace),
                                                 )
+                                            } else {
+                                                let touched = if side_is_buy {
+                                                    fill_bar_low <= limit_px
+                                                } else {
+                                                    fill_bar_high >= limit_px
+                                                };
+                                                if touched || !ep.fallback_to_taker {
+                                                    let trace = ExecutionPolicyTrace {
+                                                        order_kind: "maker_limit".into(),
+                                                        post_only: dec.post_only,
+                                                        fallback_to_taker: ep.fallback_to_taker,
+                                                        limit_price: Some(limit_px),
+                                                        touched: Some(touched),
+                                                        urgency: format!("{urgency:?}"),
+                                                        fee_bps_applied: effective_maker_bps,
+                                                    };
+                                                    (limit_px, 0.0, 0.0, effective_maker_bps, Some(trace))
+                                                } else {
+                                                    let trace = ExecutionPolicyTrace {
+                                                        order_kind: "taker_market".into(),
+                                                        post_only: dec.post_only,
+                                                        fallback_to_taker: ep.fallback_to_taker,
+                                                        limit_price: Some(limit_px),
+                                                        touched: Some(false),
+                                                        urgency: format!("{urgency:?}"),
+                                                        fee_bps_applied: effective_taker_bps,
+                                                    };
+                                                    (
+                                                        base_fill_ref,
+                                                        effective_slip_bps,
+                                                        effective_spread_bps,
+                                                        effective_taker_bps,
+                                                        Some(trace),
+                                                    )
+                                                }
                                             }
                                         }
                                         _ => {
@@ -3246,7 +3384,7 @@ impl Executor {
                                                 fee_bps_applied: effective_taker_bps,
                                             };
                                             (
-                                                next_bar_open,
+                                                base_fill_ref,
                                                 effective_slip_bps,
                                                 effective_spread_bps,
                                                 effective_taker_bps,
@@ -3256,7 +3394,7 @@ impl Executor {
                                     }
                                 } else {
                                     (
-                                        next_bar_open,
+                                        base_fill_ref,
                                         effective_slip_bps,
                                         effective_spread_bps,
                                         effective_taker_bps,
@@ -3265,7 +3403,7 @@ impl Executor {
                                 }
                             } else {
                                 (
-                                    next_bar_open,
+                                    base_fill_ref,
                                     effective_slip_bps,
                                     effective_spread_bps,
                                     effective_taker_bps,
@@ -7524,6 +7662,239 @@ pub(crate) fn mechanistic_action(
     )
 }
 
+pub(crate) struct MechanisticDecision {
+    pub output: TraderOutput,
+    pub trigger_price: Option<f64>,
+    pub is_stop_exit: bool,
+}
+
+pub(crate) fn is_stop_exit_reason(reason: &str) -> bool {
+    matches!(reason, "stop_loss" | "atr_trailing_stop" | "trailing_stop")
+}
+
+/// Resolve the fill reference price for a stop or limit bracket triggered
+/// intrabar on `bar`.
+///
+/// - For a stop order (`is_stop = true`): if `bar.open` already gapped past
+///   `trigger_price` in the adverse direction, fills at `bar.open`; otherwise
+///   fills at `trigger_price`.
+/// - For a take-profit limit (`is_stop = false`): if `bar.open` already gapped
+///   past `trigger_price` in the favorable direction, fills at `bar.open`;
+///   otherwise fills at `trigger_price` (no overshoot to bar close / next open).
+pub(crate) fn intrabar_trigger_reference_price(
+    bar: &Ohlcv,
+    is_long: bool,
+    is_stop: bool,
+    trigger_price: f64,
+    fallback: f64,
+) -> f64 {
+    if !trigger_price.is_finite() || trigger_price <= 0.0 {
+        return fallback;
+    }
+    let gap_past = if is_stop {
+        if is_long {
+            bar.open <= trigger_price
+        } else {
+            bar.open >= trigger_price
+        }
+    } else if is_long {
+        bar.open >= trigger_price
+    } else {
+        bar.open <= trigger_price
+    };
+    if gap_past {
+        bar.open
+    } else {
+        trigger_price
+    }
+}
+
+pub(crate) fn mechanistic_action_with_bar(
+    cfg: &MechanisticConfig,
+    position: f64,
+    entry_price: f64,
+    bar: &Ohlcv,
+    bars_held: u32,
+    peak_price: f64,
+    filter_context: Option<&serde_json::Value>,
+    history: &[&Ohlcv],
+    rule_signals: Option<&crate::eval::filter_hook::MechanisticRuleSignals>,
+    stop_fill_mode: crate::eval::scenario::StopFillMode,
+) -> MechanisticDecision {
+    if stop_fill_mode == crate::eval::scenario::StopFillMode::BarCloseNextOpen
+        || position.abs() < f64::EPSILON
+        || entry_price <= 0.0
+    {
+        return MechanisticDecision {
+            output: mechanistic_action_with_signals(
+                cfg,
+                position,
+                entry_price,
+                bar.close,
+                bars_held,
+                peak_price,
+                filter_context,
+                history,
+                bar.timestamp,
+                rule_signals,
+            ),
+            trigger_price: None,
+            is_stop_exit: false,
+        };
+    }
+
+    let is_long = position > 0.0;
+    let peak = if is_long {
+        peak_price.max(entry_price)
+    } else if peak_price > 0.0 {
+        peak_price.min(entry_price)
+    } else {
+        entry_price
+    };
+
+    // Priority 1 (conservative): StopLoss and TrailingStop checked against
+    // intrabar `bar.low` / `bar.high` BEFORE take-profit so ambiguous same-bar
+    // SL+TP always resolves conservatively to SL.
+    for policy in &cfg.close_policies {
+        match policy {
+            ClosePolicy::StopLoss { pct } if *pct > 0.0 => {
+                let sl_price = if is_long {
+                    entry_price * (1.0 - *pct / 100.0)
+                } else {
+                    entry_price * (1.0 + *pct / 100.0)
+                };
+                let hit = if is_long {
+                    bar.low <= sl_price
+                } else {
+                    bar.high >= sl_price
+                };
+                if hit {
+                    return MechanisticDecision {
+                        output: TraderOutput {
+                            action: "flat".into(),
+                            conviction: 1.0,
+                            justification: "mechanistic stop_loss".into(),
+                            ..Default::default()
+                        },
+                        trigger_price: Some(sl_price),
+                        is_stop_exit: true,
+                    };
+                }
+            }
+            ClosePolicy::TrailingStop { pct } if *pct > 0.0 => {
+                let distance = *pct / 100.0;
+                let sl_price = if is_long {
+                    peak * (1.0 - distance)
+                } else {
+                    peak * (1.0 + distance)
+                };
+                let hit = if is_long {
+                    bar.low <= sl_price
+                } else {
+                    bar.high >= sl_price
+                };
+                if hit {
+                    return MechanisticDecision {
+                        output: TraderOutput {
+                            action: "flat".into(),
+                            conviction: 1.0,
+                            justification: "mechanistic trailing_stop".into(),
+                            ..Default::default()
+                        },
+                        trigger_price: Some(sl_price),
+                        is_stop_exit: true,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Priority 2: Non-bracket policies (TimeExit, SignalExit, TargetPnl).
+    for (idx, policy) in cfg.close_policies.iter().enumerate() {
+        let (hit, label) = match policy {
+            ClosePolicy::TimeExit { bars } => (bars_held >= *bars, "time_exit"),
+            ClosePolicy::TargetPnl { usd } => {
+                let pnl = if is_long {
+                    (bar.close - entry_price) * position.abs()
+                } else {
+                    (entry_price - bar.close) * position.abs()
+                };
+                (pnl >= *usd, "target_pnl")
+            }
+            ClosePolicy::SignalExit {
+                conditions: Some(_),
+                direction,
+            } => {
+                let dir_ok = match direction {
+                    None => true,
+                    Some(crate::strategies::EntryDirection::Long) => is_long,
+                    Some(crate::strategies::EntryDirection::Short) => !is_long,
+                };
+                let hit = dir_ok
+                    && rule_signals
+                        .map(|s| s.exit_triggered.contains(&idx))
+                        .unwrap_or(false);
+                (hit, "signal_exit")
+            }
+            _ => (false, ""),
+        };
+        if hit {
+            return MechanisticDecision {
+                output: TraderOutput {
+                    action: "flat".into(),
+                    conviction: 1.0,
+                    justification: format!("mechanistic {label}"),
+                    ..Default::default()
+                },
+                trigger_price: None,
+                is_stop_exit: false,
+            };
+        }
+    }
+
+    // Priority 3: TakeProfit checked against intrabar `bar.high` / `bar.low`.
+    for policy in &cfg.close_policies {
+        if let ClosePolicy::TakeProfit { pct } = policy {
+            if *pct > 0.0 {
+                let tp_price = if is_long {
+                    entry_price * (1.0 + *pct / 100.0)
+                } else {
+                    entry_price * (1.0 - *pct / 100.0)
+                };
+                let hit = if is_long {
+                    bar.high >= tp_price
+                } else {
+                    bar.low <= tp_price
+                };
+                if hit {
+                    return MechanisticDecision {
+                        output: TraderOutput {
+                            action: "flat".into(),
+                            conviction: 1.0,
+                            justification: "mechanistic take_profit".into(),
+                            ..Default::default()
+                        },
+                        trigger_price: Some(tp_price),
+                        is_stop_exit: false,
+                    };
+                }
+            }
+        }
+    }
+
+    MechanisticDecision {
+        output: TraderOutput {
+            action: "hold".into(),
+            conviction: 0.5,
+            justification: "mechanistic hold".into(),
+            ..Default::default()
+        },
+        trigger_price: None,
+        is_stop_exit: false,
+    }
+}
+
 pub(crate) fn mechanistic_action_with_signals(
     cfg: &MechanisticConfig,
     position: f64,
@@ -10056,5 +10427,115 @@ mod wave_a_cost_unit_tests {
         assert!((short_fill - 90.18).abs() < 1e-9);
         assert!((short_fee - 10.0 * 90.18 * 0.005).abs() < 1e-9);
         assert!((short_pnl - (-10.0 * (90.18 - 100.0) - short_fee)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn intrabar_trigger_reference_price_handles_normal_and_gap_fills() {
+        let bar = Ohlcv::new(Utc::now(), 100.0, 106.0, 96.0, 104.0, 1000.0);
+        // Normal long SL at 97.5 touched intrabar (open 100 > 97.5 >= low 96) -> fills at 97.5
+        assert!(
+            (intrabar_trigger_reference_price(&bar, true, true, 97.5, 104.0) - 97.5).abs() < 1e-9
+        );
+        // Normal long TP at 105.0 touched intrabar (open 100 < 105 <= high 106) -> fills at 105.0, not 104/106
+        assert!(
+            (intrabar_trigger_reference_price(&bar, true, false, 105.0, 104.0) - 105.0).abs()
+                < 1e-9
+        );
+
+        // Gap-down bar opens below long SL -> fills at worse bar.open (95.0)
+        let gap_down = Ohlcv::new(Utc::now(), 95.0, 98.0, 94.0, 97.0, 1000.0);
+        assert!(
+            (intrabar_trigger_reference_price(&gap_down, true, true, 97.5, 97.0) - 95.0).abs()
+                < 1e-9
+        );
+
+        // Gap-up bar opens above short SL -> fills at worse bar.open (105.0)
+        let gap_up = Ohlcv::new(Utc::now(), 105.0, 106.0, 103.0, 104.0, 1000.0);
+        assert!(
+            (intrabar_trigger_reference_price(&gap_up, false, true, 102.5, 104.0) - 105.0).abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn mechanistic_intrabar_sl_fires_on_wick_and_beats_tp_conservatively() {
+        let cfg = MechanisticConfig {
+            entry_rules: vec![],
+            // Deliberately list TakeProfit BEFORE StopLoss to prove conservative priority.
+            close_policies: vec![
+                ClosePolicy::TakeProfit { pct: 5.0 },
+                ClosePolicy::StopLoss { pct: 2.5 },
+            ],
+            ..Default::default()
+        };
+
+        // Long @ 100: bar wicks down to 97.0 (hits 2.5% SL at 97.5) AND bounces to close at 102.0.
+        let wick_sl_bar = Ohlcv::new(Utc::now(), 100.0, 103.0, 97.0, 102.0, 1000.0);
+        let intrabar = mechanistic_action_with_bar(
+            &cfg,
+            1.0,
+            100.0,
+            &wick_sl_bar,
+            1,
+            100.0,
+            None,
+            &[],
+            None,
+            crate::eval::scenario::StopFillMode::IntrabarTrigger,
+        );
+        assert_eq!(intrabar.output.action, "flat");
+        assert_eq!(intrabar.output.justification, "mechanistic stop_loss");
+        assert!(intrabar.is_stop_exit);
+        assert!((intrabar.trigger_price.unwrap() - 97.5).abs() < 1e-9);
+
+        // Legacy BarCloseNextOpen skips the intrabar wick because close=102.0.
+        let legacy = mechanistic_action_with_bar(
+            &cfg,
+            1.0,
+            100.0,
+            &wick_sl_bar,
+            1,
+            100.0,
+            None,
+            &[],
+            None,
+            crate::eval::scenario::StopFillMode::BarCloseNextOpen,
+        );
+        assert_eq!(legacy.output.action, "hold");
+
+        // Ambiguous wide bar hits BOTH 5% TP (105) and 2.5% SL (97.5): SL wins conservatively.
+        let wide_bar = Ohlcv::new(Utc::now(), 100.0, 108.0, 96.0, 106.0, 1000.0);
+        let both = mechanistic_action_with_bar(
+            &cfg,
+            1.0,
+            100.0,
+            &wide_bar,
+            1,
+            100.0,
+            None,
+            &[],
+            None,
+            crate::eval::scenario::StopFillMode::IntrabarTrigger,
+        );
+        assert_eq!(both.output.justification, "mechanistic stop_loss");
+        assert!(both.is_stop_exit);
+
+        // Clean TP wick without SL touch fills at exact TP level (105.0), not bar close (107.0).
+        let tp_bar = Ohlcv::new(Utc::now(), 100.0, 107.5, 99.0, 107.0, 1000.0);
+        let tp = mechanistic_action_with_bar(
+            &cfg,
+            1.0,
+            100.0,
+            &tp_bar,
+            1,
+            100.0,
+            None,
+            &[],
+            None,
+            crate::eval::scenario::StopFillMode::IntrabarTrigger,
+        );
+        assert_eq!(tp.output.justification, "mechanistic take_profit");
+        assert!(!tp.is_stop_exit);
+        assert!((tp.trigger_price.unwrap() - 105.0).abs() < 1e-9);
     }
 }

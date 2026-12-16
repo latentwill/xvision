@@ -72,6 +72,8 @@ pub fn synthesize_optimizer_day_scenario(
                 limit_order_fill: LimitOrderFill::NeverFills,
                 partial_fills: false,
                 volume_constraints: None,
+
+                stop_fill_mode: Default::default(),
             },
             borrow_bps_per_day: 5.0,
             overrides: vec![],

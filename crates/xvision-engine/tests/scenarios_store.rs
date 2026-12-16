@@ -62,6 +62,8 @@ fn make_test_scenario(id: &str) -> Scenario {
                 limit_order_fill: LimitOrderFill::NeverFills,
                 partial_fills: false,
                 volume_constraints: None,
+
+                stop_fill_mode: Default::default(),
             },
             overrides: Vec::new(),
             borrow_bps_per_day: 5.0,

@@ -244,6 +244,7 @@ mod warmup_bars_tests {
                     limit_order_fill: LimitOrderFill::NeverFills,
                     partial_fills: false,
                     volume_constraints: None,
+                    stop_fill_mode: StopFillMode::default(),
                 },
                 overrides: Vec::new(),
                 borrow_bps_per_day: 5.0,
@@ -570,6 +571,7 @@ impl Default for VenueSettings {
                 limit_order_fill: LimitOrderFill::NeverFills,
                 partial_fills: false,
                 volume_constraints: None,
+                stop_fill_mode: StopFillMode::default(),
             },
             overrides: Vec::new(),
             borrow_bps_per_day: default_borrow_bps_per_day(),
@@ -802,12 +804,38 @@ pub struct LatencyModel {
     feature = "ts-export",
     ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
 )]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StopFillMode {
+    /// Evaluate stop-loss, take-profit, and trailing-stop triggers against
+    /// intrabar `bar.high` / `bar.low` with conservative SL-before-TP ordering
+    /// and fill at the trigger price (or `bar.open` on gap-through). Matches
+    /// resting exchange stop/limit orders and TradingView/PineForge execution.
+    #[default]
+    IntrabarTrigger,
+    /// Legacy bar-close evaluation for mechanistic close policies, filling at
+    /// `next_bar_open`. Retained for backwards-compatible ablations.
+    BarCloseNextOpen,
+}
+
+impl StopFillMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::IntrabarTrigger
+    }
+}
+
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FillModel {
     pub market_order_fill: MarketOrderFill,
     pub limit_order_fill: LimitOrderFill,
     pub partial_fills: bool,
     pub volume_constraints: Option<VolumeConstraint>,
+    #[serde(default, skip_serializing_if = "StopFillMode::is_default")]
+    pub stop_fill_mode: StopFillMode,
 }
 
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
@@ -896,6 +924,7 @@ fn default_fill_model() -> FillModel {
         limit_order_fill: LimitOrderFill::NeverFills,
         partial_fills: false,
         volume_constraints: None,
+        stop_fill_mode: StopFillMode::default(),
     }
 }
 
