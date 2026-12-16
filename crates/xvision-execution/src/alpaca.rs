@@ -163,14 +163,63 @@ pub struct AlpacaPosition {
 
 // ── Real implementation backed by apca::Client ──────────────────────────────
 
-/// Real HTTP implementation backed by `apca::Client`.
+/// Real HTTP implementation backed by `apca::Client` plus a direct `reqwest`
+/// client for `/v2/orders/{order_id}` GET/DELETE calls.
+///
+/// Workaround for `apca 0.30.0`: `apca::api::v2::order::{Get, Delete}` format
+/// order UUIDs with `.as_simple()` (no hyphens), which Alpaca's `/v2/orders`
+/// API rejects with HTTP 422 `invalid order_id`. Routing GET/DELETE through
+/// `reqwest` with `.as_hyphenated()` fixes live paper order fill polling and
+/// cancellation.
 pub struct ApacClientApi {
     client: apca::Client,
+    http: Option<DirectAlpacaHttp>,
+}
+
+struct DirectAlpacaHttp {
+    http: reqwest::Client,
+    base_url: String,
+    key_id: String,
+    secret: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AlpacaWireOrder {
+    id: String,
+    #[serde(default)]
+    client_order_id: Option<String>,
+    status: String,
+    #[serde(default)]
+    filled_qty: Option<String>,
+    #[serde(default)]
+    filled_avg_price: Option<String>,
+    #[serde(default)]
+    submitted_at: Option<chrono::DateTime<Utc>>,
+    #[serde(default)]
+    filled_at: Option<chrono::DateTime<Utc>>,
 }
 
 impl ApacClientApi {
     pub fn new(client: apca::Client) -> Self {
-        Self { client }
+        Self { client, http: None }
+    }
+
+    /// Preferred constructor: captures the `ApiInfo` credentials so
+    /// `get_order` / `cancel_order` issue hyphenated-UUID requests directly.
+    pub fn from_api_info(api_info: apca::ApiInfo) -> Self {
+        let base_url = api_info.api_base_url.as_str().trim_end_matches('/').to_string();
+        let key_id = api_info.key_id.clone();
+        let secret = api_info.secret.clone();
+        let client = apca::Client::new(api_info);
+        Self {
+            client,
+            http: Some(DirectAlpacaHttp {
+                http: reqwest::Client::new(),
+                base_url,
+                key_id,
+                secret,
+            }),
+        }
     }
 }
 
@@ -270,6 +319,49 @@ impl AlpacaApi for ApacClientApi {
 
         let uuid = Uuid::parse_str(order_id)
             .map_err(|e| ExecutorError::Internal(format!("invalid order id: {e}")))?;
+
+        if let Some(ref direct) = self.http {
+            let hyphenated = uuid.as_hyphenated().to_string();
+            let url = format!("{}/v2/orders/{}", direct.base_url, hyphenated);
+            let resp = direct
+                .http
+                .get(&url)
+                .header("APCA-API-KEY-ID", &direct.key_id)
+                .header("APCA-API-SECRET-KEY", &direct.secret)
+                .send()
+                .await
+                .map_err(|e| ExecutorError::Network(e.to_string()))?;
+            let status = resp.status();
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| ExecutorError::Network(e.to_string()))?;
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+                return Err(ExecutorError::Auth(format!("HTTP {status}: {body}")));
+            }
+            if !status.is_success() {
+                return Err(ExecutorError::Rejected(format!("HTTP {status}: {body}")));
+            }
+            let wire: AlpacaWireOrder = serde_json::from_str(&body)
+                .map_err(|e| ExecutorError::Internal(format!("parse alpaca get_order JSON: {e}")))?;
+            return Ok(AlpacaOrder {
+                id: wire.id,
+                client_order_id: wire.client_order_id.unwrap_or_default(),
+                status: wire.status.to_ascii_lowercase(),
+                filled_qty: wire
+                    .filled_qty
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0),
+                avg_fill_price: wire
+                    .filled_avg_price
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok()),
+                submitted_at: wire.submitted_at,
+                filled_at: wire.filled_at,
+            });
+        }
+
         let id = Id(uuid);
         let order = self.client.issue::<Get>(&id).await.map_err(map_apca_err)?;
 
@@ -281,6 +373,29 @@ impl AlpacaApi for ApacClientApi {
 
         let uuid = Uuid::parse_str(order_id)
             .map_err(|e| ExecutorError::Internal(format!("invalid order id: {e}")))?;
+
+        if let Some(ref direct) = self.http {
+            let hyphenated = uuid.as_hyphenated().to_string();
+            let url = format!("{}/v2/orders/{}", direct.base_url, hyphenated);
+            let resp = direct
+                .http
+                .delete(&url)
+                .header("APCA-API-KEY-ID", &direct.key_id)
+                .header("APCA-API-SECRET-KEY", &direct.secret)
+                .send()
+                .await
+                .map_err(|e| ExecutorError::Network(e.to_string()))?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let body = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+                return Err(ExecutorError::Auth(format!("HTTP {status}: {body}")));
+            }
+            return Err(ExecutorError::Rejected(format!("HTTP {status}: {body}")));
+        }
+
         self.client.issue::<Delete>(&Id(uuid)).await.map_err(map_apca_err)
     }
 
@@ -372,9 +487,8 @@ impl AlpacaExecutor<ApacClientApi> {
     /// `APCA_API_BASE_URL` is absent.
     pub fn from_env() -> Result<Self, ExecutorError> {
         let api_info = apca::ApiInfo::from_env().map_err(|e| ExecutorError::Auth(e.to_string()))?;
-        let client = apca::Client::new(api_info);
         Ok(Self {
-            api: ApacClientApi::new(client),
+            api: ApacClientApi::from_api_info(api_info),
         })
     }
 
@@ -382,9 +496,8 @@ impl AlpacaExecutor<ApacClientApi> {
     pub fn from_credentials(key_id: &str, secret: &str, base_url: &str) -> Result<Self, ExecutorError> {
         let api_info = apca::ApiInfo::from_parts(base_url, key_id, secret)
             .map_err(|e| ExecutorError::Auth(e.to_string()))?;
-        let client = apca::Client::new(api_info);
         Ok(Self {
-            api: ApacClientApi::new(client),
+            api: ApacClientApi::from_api_info(api_info),
         })
     }
 }
@@ -1111,5 +1224,43 @@ mod tests {
             json.contains("take_profit_price"),
             "serialised OrderRequest must contain bracket fields"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_get_and_cancel_order_use_hyphenated_uuid_path() {
+        let mut server = mockito::Server::new_async().await;
+        let order_uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let get_mock = server
+            .mock("GET", format!("/v2/orders/{order_uuid}").as_str())
+            .match_header("APCA-API-KEY-ID", "PKTEST")
+            .match_header("APCA-API-SECRET-KEY", "SECRET")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(format!(
+                r#"{{"id":"{order_uuid}","client_order_id":"cid-1","status":"filled","filled_qty":"0.00057","filled_avg_price":"43850.25"}}"#
+            ))
+            .create_async()
+            .await;
+        let del_mock = server
+            .mock("DELETE", format!("/v2/orders/{order_uuid}").as_str())
+            .match_header("APCA-API-KEY-ID", "PKTEST")
+            .match_header("APCA-API-SECRET-KEY", "SECRET")
+            .with_status(204)
+            .create_async()
+            .await;
+
+        let api_info = apca::ApiInfo::from_parts(&server.url(), "PKTEST", "SECRET").unwrap();
+        let api = ApacClientApi::from_api_info(api_info);
+
+        let order = api.get_order(order_uuid).await.expect("get_order ok");
+        assert_eq!(order.id, order_uuid);
+        assert_eq!(order.status, "filled");
+        assert!((order.filled_qty - 0.00057).abs() < 1e-9);
+        assert!((order.avg_fill_price.unwrap() - 43850.25).abs() < 1e-6);
+
+        api.cancel_order(order_uuid).await.expect("cancel_order ok");
+
+        get_mock.assert_async().await;
+        del_mock.assert_async().await;
     }
 }

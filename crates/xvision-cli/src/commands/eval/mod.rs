@@ -949,7 +949,7 @@ async fn run_run(args: RunArgs) -> CliResult<()> {
     // the Tokio runtime early would kill the live loop and strand the SQLite
     // row in `running`.
     if req.mode == RunMode::Forward {
-        let period_secs = req
+        let fallback_period_secs = req
             .live_config
             .as_ref()
             .map(|c| c.granularity.seconds().max(1))
@@ -957,6 +957,12 @@ async fn run_run(args: RunArgs) -> CliResult<()> {
         let (detail, handle) = xvision_engine::api::eval::start_run_with_handle(&ctx, req)
             .await
             .map_err(|e| api_to_cli("eval run", e))?;
+        let period_secs = detail
+            .summary
+            .live_config
+            .as_ref()
+            .map(|c| c.granularity.seconds().max(1))
+            .unwrap_or(fallback_period_secs);
         let run_id = detail.summary.id.clone();
         let strategy_id = detail.summary.agent_id.clone();
         eprintln!(

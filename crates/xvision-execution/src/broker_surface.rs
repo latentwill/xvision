@@ -582,9 +582,8 @@ impl AlpacaPaperSurface {
     pub fn from_env() -> anyhow::Result<Self> {
         let api_info =
             apca::ApiInfo::from_env().map_err(|e| anyhow::anyhow!("alpaca ApiInfo::from_env: {e}"))?;
-        let client = apca::Client::new(api_info);
         Ok(Self {
-            api: Arc::new(ApacClientApi::new(client)),
+            api: Arc::new(ApacClientApi::from_api_info(api_info)),
         })
     }
 
@@ -593,14 +592,13 @@ impl AlpacaPaperSurface {
     pub fn from_credentials(key_id: &str, secret: &str, base_url: &str) -> anyhow::Result<Self> {
         let api_info = apca::ApiInfo::from_parts(base_url, key_id, secret)
             .map_err(|e| anyhow::anyhow!("alpaca ApiInfo::from_parts: {e}"))?;
-        let client = apca::Client::new(api_info);
         Ok(Self {
-            api: Arc::new(ApacClientApi::new(client)),
+            api: Arc::new(ApacClientApi::from_api_info(api_info)),
         })
     }
 }
 
-const ALPACA_FILL_POLL_MAX: u32 = 5;
+const ALPACA_FILL_POLL_MAX: u32 = 15;
 const ALPACA_FILL_POLL_DELAY_MS: u64 = 200;
 
 #[async_trait]
