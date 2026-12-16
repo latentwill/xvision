@@ -22,6 +22,8 @@ pub enum TokenKind {
     Float(f64),
     Bool(bool),
     Str(String),
+    /// Hex color literal `#RRGGBB` or `#RRGGBBAA` (Pine v5/v6).
+    ColorLit(String),
 
     // Identifiers & keywords
     Ident(String),
@@ -399,6 +401,19 @@ impl<'src> Lexer<'src> {
                 '*' => TokenKind::Star,
                 '/' => TokenKind::Slash,
                 '%' => TokenKind::Percent,
+                '#' => {
+                    let hex_start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                        self.advance();
+                    }
+                    let hex = &self.src[hex_start..self.pos];
+                    if hex.len() == 6 || hex.len() == 8 {
+                        TokenKind::ColorLit(format!("#{hex}"))
+                    } else {
+                        self.pos = hex_start;
+                        TokenKind::Unknown('#')
+                    }
+                }
                 other => TokenKind::Unknown(other),
             };
             return Some(Token {

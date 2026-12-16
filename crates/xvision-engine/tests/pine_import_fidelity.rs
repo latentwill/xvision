@@ -629,6 +629,7 @@ fn fidelity_report_detects_degenerate_mapping() {
         source_condition_count: 1,
         mapped_condition_count: 0,
         bare_entry_rules: false,
+        unmapped_summary: vec![],
     };
     assert!(report.is_degenerate());
     let mut scaffold_only = report;

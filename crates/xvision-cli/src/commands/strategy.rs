@@ -527,15 +527,19 @@ enum StrategyAction {
     /// or when the import is degenerate without the explicit override.
     #[command(name = "import-pine")]
     ImportPine {
-        /// Path to a Pine Script v5 file (`.pine`).
+        /// Path to a Pine Script v5/v6 file (`.pine`).
         file: PathBuf,
         /// Override the display name of the created strategy.
-        /// If omitted, the name is taken from the `strategy("...")` header.
+        /// If omitted, the name is taken from the `strategy("...")` / `indicator("...")` header.
         #[arg(long)]
         name: Option<String>,
-        /// Persist a strategy even when predicates collapsed to the scaffold.
+        /// Persist a strategy scaffold even when predicates only partially map
+        /// (also accepted under legacy `--allow-degenerate`).
+        #[arg(long = "allow-partial", alias = "allow-degenerate")]
+        allow_partial: bool,
+        /// Emit the import outcome, fidelity report, and grouped unmapped summary as JSON.
         #[arg(long)]
-        allow_degenerate: bool,
+        json: bool,
     },
     /// Scan the on-disk strategy directory for bundles missing from the search
     /// index and backfill them. One-shot fix for existing index divergence.
@@ -810,8 +814,9 @@ pub async fn run(cmd: StrategyCmd) -> CliResult<()> {
         StrategyAction::ImportPine {
             file,
             name,
-            allow_degenerate,
-        } => import_pine_cmd(&file, name.as_deref(), allow_degenerate).await,
+            allow_partial,
+            json,
+        } => import_pine_cmd(&file, name.as_deref(), allow_partial, json).await,
         StrategyAction::Diff { file, json } => diff_strategy(&file, json).await,
         StrategyAction::Reindex => reindex().await,
         StrategyAction::SetRisk {
@@ -1073,7 +1078,8 @@ async fn reindex() -> CliResult<()> {
 async fn import_pine_cmd(
     file: &PathBuf,
     name_override: Option<&str>,
-    allow_degenerate: bool,
+    allow_partial: bool,
+    json: bool,
 ) -> CliResult<()> {
     use xvision_engine::strategies::pine_import::{import_pine, PineImportError};
 
@@ -1093,18 +1099,28 @@ async fn import_pine_cmd(
             return Err(CliError::usage(anyhow::anyhow!("Nothing mappable: {msg}")));
         }
     };
-    if outcome.fidelity.is_degenerate() && !allow_degenerate {
+    if outcome.fidelity.is_degenerate() && !allow_partial {
         eprintln!(
             "error: Pine import is degenerate: source predicates did not map to filter \
-             conditions; refusing to persist. Re-run with --allow-degenerate to persist \
-             the scaffold."
+             conditions; refusing to persist. Re-run with --allow-partial (or --allow-degenerate) \
+             to persist the scaffold."
         );
-        eprintln!("dropped items:");
-        for item in &outcome.fidelity.dropped {
-            eprintln!("  - {} — {}", item.item, item.reason);
+        if !outcome.fidelity.unmapped_summary.is_empty() {
+            eprintln!("unmapped summary (grouped by category):");
+            for group in &outcome.fidelity.unmapped_summary {
+                eprintln!("  - {} ({} item(s))", group.category.as_str(), group.count);
+                if let Some(hint) = &group.suggested_dsl_extension {
+                    eprintln!("      hint: {hint}");
+                }
+            }
+        } else {
+            eprintln!("dropped items:");
+            for item in &outcome.fidelity.dropped {
+                eprintln!("  - {} — {}", item.item, item.reason);
+            }
         }
         return Err(CliError::usage(anyhow::anyhow!(
-            "degenerate Pine import; use --allow-degenerate to persist"
+            "degenerate Pine import; use --allow-partial to persist"
         )));
     }
 
@@ -1120,9 +1136,23 @@ async fn import_pine_cmd(
         .exit_with(XvnExit::Upstream)?;
 
     let strategy_id = &outcome.strategy.manifest.id;
+    let report = &outcome.fidelity;
+
+    if json {
+        let payload = serde_json::json!({
+            "strategy_id": strategy_id,
+            "name": outcome.strategy.manifest.display_name,
+            "decision_mode": outcome.strategy.decision_mode,
+            "briefing_indicators": outcome.strategy.briefing_indicators,
+            "fidelity": report,
+            "unmapped_summary": report.unmapped_summary,
+            "tunable_bounds": outcome.strategy.tunable_bounds,
+        });
+        crate::io::print_json(&payload)?;
+        return Ok(());
+    }
 
     // 5. Print fidelity summary.
-    let report = &outcome.fidelity;
     println!("strategy: {strategy_id}");
     println!("name:     {}", outcome.strategy.manifest.display_name);
     println!();
@@ -1136,8 +1166,17 @@ async fn import_pine_cmd(
         println!("    ~ {} — {}", item.item, item.reason);
     }
     println!("  dropped:      {} item(s)", report.dropped.len());
-    for item in &report.dropped {
-        println!("    - {} — {}", item.item, item.reason);
+    if !report.unmapped_summary.is_empty() {
+        for group in &report.unmapped_summary {
+            println!("    - {} ({} item(s))", group.category.as_str(), group.count);
+            if let Some(hint) = &group.suggested_dsl_extension {
+                println!("        hint: {hint}");
+            }
+        }
+    } else {
+        for item in &report.dropped {
+            println!("    - {} — {}", item.item, item.reason);
+        }
     }
     println!();
     println!("Cost model (backtest defaults):");

@@ -378,30 +378,60 @@ fn parse_unary(ts: &mut TokenStream) -> Result<Expr, PineParseError> {
 
 fn parse_postfix(ts: &mut TokenStream) -> Result<Expr, PineParseError> {
     let mut base = parse_primary(ts)?;
-    // History reference expr[i] → Unsupported
+    // History reference expr[k]: preserve non-negative constant offsets within
+    // `MAX_BAR_OFFSET` as `Expr::HistoryRef`; degrade dynamic indices to `Unsupported`.
     loop {
         match ts.peek_raw() {
             Some(Token {
                 kind: TokenKind::LBracket,
                 ..
             }) => {
-                ts.next_raw();
-                let mut depth = 1usize;
-                while let Some(t) = ts.next_raw() {
-                    match &t.kind {
-                        TokenKind::LBracket => depth += 1,
-                        TokenKind::RBracket => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
+                ts.next_raw(); // consume '['
+                let mark = ts.mark();
+                let const_offset = match ts.peek_raw().map(|t| t.kind.clone()) {
+                    Some(TokenKind::Int(k)) if k >= 0 => {
+                        ts.next_raw();
+                        if matches!(ts.peek_raw(), Some(t) if t.kind == TokenKind::RBracket) {
+                            ts.next_raw(); // consume ']'
+                            Some(k as u32)
+                        } else {
+                            None
                         }
-                        _ => {}
                     }
-                }
-                base = Expr::Unsupported {
-                    raw: "history_ref[...]".into(),
+                    _ => None,
                 };
+                if let Some(offset) = const_offset {
+                    if offset == 0 {
+                        // expr[0] is identical to expr
+                    } else if offset <= xvision_filters::MAX_BAR_OFFSET {
+                        base = Expr::HistoryRef {
+                            base: Box::new(base),
+                            offset,
+                        };
+                    } else {
+                        base = Expr::Unsupported {
+                            raw: format!("history_ref[{offset}]"),
+                        };
+                    }
+                } else {
+                    ts.restore(mark);
+                    let mut depth = 1usize;
+                    while let Some(t) = ts.next_raw() {
+                        match &t.kind {
+                            TokenKind::LBracket => depth += 1,
+                            TokenKind::RBracket => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    base = Expr::Unsupported {
+                        raw: "history_ref[...]".into(),
+                    };
+                }
             }
             _ => break,
         }
@@ -450,6 +480,10 @@ fn parse_primary(ts: &mut TokenStream) -> Result<Expr, PineParseError> {
         }
         Some(Token {
             kind: TokenKind::Str(s),
+            ..
+        })
+        | Some(Token {
+            kind: TokenKind::ColorLit(s),
             ..
         }) => {
             let s = s.clone();
@@ -619,6 +653,137 @@ fn parse_header(ts: &mut TokenStream, kind: &str) -> Result<PineHeader, PinePars
 /// `Statement::If { condition, body }` for condition capture.
 const UNSUPPORTED_BLOCK_KEYWORDS: &[&str] = &["for", "while", "switch", "type", "method", "import", "export"];
 
+const PINE_TYPE_QUALIFIERS: &[&str] = &["series", "simple", "const"];
+const PINE_BUILTIN_TYPES: &[&str] = &[
+    "int", "float", "bool", "string", "color", "line", "box", "label", "table", "linefill",
+    "polyline", "array", "matrix", "map",
+];
+
+fn is_pine_type_head(name: &str, known_udts: &std::collections::HashSet<String>) -> bool {
+    PINE_BUILTIN_TYPES.contains(&name) || known_udts.contains(name)
+}
+
+/// Consume balanced generic type arguments `<T>` / `<K, V>` when immediately
+/// following a Pine generic type (`array<OB>`, `map<int, float>`).
+fn skip_generic_type_args(ts: &mut TokenStream) {
+    if !matches!(ts.peek_raw(), Some(t) if t.kind == TokenKind::Lt) {
+        return;
+    }
+    let mark = ts.mark();
+    ts.next_raw(); // consume '<'
+    let mut depth = 1usize;
+    while let Some(t) = ts.peek_raw() {
+        match t.kind {
+            TokenKind::Lt => {
+                depth += 1;
+                ts.next_raw();
+            }
+            TokenKind::Gt => {
+                depth -= 1;
+                ts.next_raw();
+                if depth == 0 {
+                    return;
+                }
+            }
+            TokenKind::Newline => {
+                // Unbalanced `<` on this line — restore so normal expression parsing handles it.
+                ts.restore(mark);
+                return;
+            }
+            _ => {
+                ts.next_raw();
+            }
+        }
+    }
+    ts.restore(mark);
+}
+
+/// If the stream is positioned at an optional Pine v5/v6 type annotation
+/// followed by a variable identifier and `=` (e.g. `float pivH = ...`,
+/// `series float x = ...`, `array<OB> obBull = ...`, `chart.point p = ...`),
+/// consume the type annotation and leave the stream at the variable identifier.
+/// Otherwise restore the stream untouched.
+fn try_skip_type_annotation(
+    ts: &mut TokenStream,
+    known_udts: &std::collections::HashSet<String>,
+) -> bool {
+    let mark = ts.mark();
+    // Optional qualifier (`series`, `simple`, `const`)
+    if let Some(Token {
+        kind: TokenKind::Ident(q),
+        ..
+    }) = ts.peek_raw()
+    {
+        if PINE_TYPE_QUALIFIERS.contains(&q.as_str()) {
+            ts.next_raw();
+        }
+    }
+    let type_name = match ts.peek_raw() {
+        Some(Token {
+            kind: TokenKind::Ident(n),
+            ..
+        }) => n.clone(),
+        _ => {
+            ts.restore(mark);
+            return false;
+        }
+    };
+    if !is_pine_type_head(&type_name, known_udts) && type_name != "chart" {
+        ts.restore(mark);
+        return false;
+    }
+    ts.next_raw(); // consume type name
+    // Handle dotted type like `chart.point`
+    if type_name == "chart" && matches!(ts.peek_raw(), Some(t) if t.kind == TokenKind::Dot) {
+        ts.next_raw();
+        if matches!(ts.peek_raw(), Some(Token { kind: TokenKind::Ident(_), .. })) {
+            ts.next_raw();
+        }
+    }
+    // Optional generic args `<T>` and optional array suffix `[]`
+    skip_generic_type_args(ts);
+    if matches!(ts.peek_raw(), Some(t) if t.kind == TokenKind::LBracket) {
+        let bmark = ts.mark();
+        ts.next_raw();
+        if matches!(ts.peek_raw(), Some(t) if t.kind == TokenKind::RBracket) {
+            ts.next_raw();
+        } else {
+            ts.restore(bmark);
+        }
+    }
+    // Must be followed by `<var_ident>` and then `=` (so plain `float(x)` casts aren't swallowed).
+    if matches!(ts.peek_raw(), Some(Token { kind: TokenKind::Ident(_), .. })) {
+        let var_mark = ts.mark();
+        ts.next_raw();
+        let is_assign = matches!(ts.peek_raw(), Some(t) if t.kind == TokenKind::Eq);
+        ts.restore(var_mark);
+        if is_assign {
+            return true;
+        }
+    }
+    ts.restore(mark);
+    false
+}
+
+/// Skip subsequent lines indented strictly more than `header_col`, preventing
+/// `type` struct fields, `for`/`while`/`switch` bodies, and multi-line user
+/// function bodies from leaking into top-level statements.
+fn skip_indented_block(ts: &mut TokenStream, header_col: usize) {
+    loop {
+        let line_mark = ts.mark();
+        ts.skip_newlines();
+        match ts.peek_raw() {
+            Some(tok) if tok.span.col > header_col => {
+                skip_to_eol(ts);
+            }
+            _ => {
+                ts.restore(line_mark);
+                break;
+            }
+        }
+    }
+}
+
 // ── Main parse entry ──────────────────────────────────────────────────────────
 
 pub fn parse(src: &str) -> Result<PineScript, PineParseError> {
@@ -628,6 +793,7 @@ pub fn parse(src: &str) -> Result<PineScript, PineParseError> {
     let mut version: u32 = 5;
     let mut header: Option<PineHeader> = None;
     let mut statements: Vec<Statement> = Vec::new();
+    let mut known_udts: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     loop {
         ts.skip_newlines();
@@ -636,6 +802,7 @@ pub fn parse(src: &str) -> Result<PineScript, PineParseError> {
         }
 
         let span_start = ts.current_byte_offset();
+        let header_col = ts.peek_raw().map(|t| t.span.col).unwrap_or(1);
 
         // Clone the kind to avoid borrow issues
         let kind = match ts.peek_raw() {
@@ -685,10 +852,11 @@ pub fn parse(src: &str) -> Result<PineScript, PineParseError> {
                 }
             }
 
-            // `var name = expr`
-            TokenKind::Ident(ref kw) if kw == "var" => {
-                ts.next_raw(); // consume 'var'
+            // `var [type] name = expr` or `varip [type] name = expr`
+            TokenKind::Ident(ref kw) if kw == "var" || kw == "varip" => {
+                ts.next_raw(); // consume 'var' / 'varip'
                 ts.skip_newlines();
+                let _ = try_skip_type_annotation(&mut ts, &known_udts);
                 let name = match ts.peek_raw() {
                     Some(Token {
                         kind: TokenKind::Ident(n),
@@ -766,23 +934,40 @@ pub fn parse(src: &str) -> Result<PineScript, PineParseError> {
                 statements.push(Statement::If { condition, body });
             }
 
-            // Block-level unsupported keywords: `for`, `while`, etc.
-            // We capture the keyword line as Unsupported but DON'T skip the body —
-            // body lines are parsed individually on the next iterations.
+            // Block-level unsupported keywords: `for`, `while`, `switch`, `type`, `method`, `export`.
+            // Record any `type <Name>` UDT identifier so later typed declarations recognize it,
+            // and skip the indented body so struct fields / loop guards don't leak into top-level
+            // statements.
             TokenKind::Ident(ref kw) if UNSUPPORTED_BLOCK_KEYWORDS.contains(&kw.as_str()) => {
+                let kw_owned = kw.clone();
                 let raw = collect_line_raw(src, span_start);
                 let span_end = span_start + raw.len();
+                if kw_owned == "type" {
+                    ts.next_raw(); // consume 'type'
+                    if let Some(Token {
+                        kind: TokenKind::Ident(udt_name),
+                        ..
+                    }) = ts.peek_raw()
+                    {
+                        known_udts.insert(udt_name.clone());
+                    }
+                }
                 skip_to_eol(&mut ts);
+                if matches!(
+                    kw_owned.as_str(),
+                    "for" | "while" | "switch" | "type" | "method" | "export"
+                ) {
+                    skip_indented_block(&mut ts, header_col);
+                }
                 statements.push(Statement::Unsupported {
                     source_span: (span_start, span_end),
                     raw,
                 });
-                // Do NOT skip the body — let the main loop handle each line.
             }
 
-            // User-defined function definition `name(params) => expr`
-            // We need a 2-token lookahead to distinguish from plain assignment.
+            // User-defined function definition `name(params) => expr` or typed/plain assignment.
             TokenKind::Ident(_) => {
+                let _ = try_skip_type_annotation(&mut ts, &known_udts);
                 let mark = ts.mark();
                 let name_tok = ts.next_raw().cloned().unwrap();
                 let name = match &name_tok.kind {
@@ -824,6 +1009,7 @@ pub fn parse(src: &str) -> Result<PineScript, PineParseError> {
                     let raw = collect_line_raw(src, span_start);
                     let span_end = span_start + raw.len();
                     skip_to_eol(&mut ts);
+                    skip_indented_block(&mut ts, header_col);
                     statements.push(Statement::Unsupported {
                         source_span: (span_start, span_end),
                         raw,

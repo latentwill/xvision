@@ -100,6 +100,75 @@ impl Default for CostModelReference {
     }
 }
 
+/// Coarse diagnostic category for unmapped Pine Script constructs (RFC 3).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstructCategory {
+    UserDefinedType,
+    UserFunction,
+    CollectionOrLoop,
+    DrawingPrimitive,
+    ComplexHtfSecurity,
+    UnsupportedTa,
+    StatefulVarMutation,
+    AlertOnlyIndicator,
+    DynamicHistoryIndex,
+    UnsupportedHeaderOption,
+    Other,
+}
+
+impl ConstructCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UserDefinedType => "user_defined_type",
+            Self::UserFunction => "user_function",
+            Self::CollectionOrLoop => "collection_or_loop",
+            Self::DrawingPrimitive => "drawing_primitive",
+            Self::ComplexHtfSecurity => "complex_htf_security",
+            Self::UnsupportedTa => "unsupported_ta",
+            Self::StatefulVarMutation => "stateful_var_mutation",
+            Self::AlertOnlyIndicator => "alert_only_indicator",
+            Self::DynamicHistoryIndex => "dynamic_history_index",
+            Self::UnsupportedHeaderOption => "unsupported_header_option",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn suggested_extension(&self) -> Option<&'static str> {
+        match self {
+            Self::UserDefinedType | Self::DrawingPrimitive | Self::CollectionOrLoop => Some(
+                "Stateful zone/loop construct outside the flat filter DSL. Validate the unmodified Pine v6 script offline with @pineforge/backtest-mcp before porting.",
+            ),
+            Self::ComplexHtfSecurity => Some(
+                "Multi-series or custom request.security() call; use xvision HTF indicator prefixes (h4_/h8_/d1_/w1_) for single-series HTF indicators or run offline via @pineforge/backtest-mcp.",
+            ),
+            Self::AlertOnlyIndicator => Some(
+                "Script is a Pine indicator() with alertcondition() and no strategy.entry(); re-run with --allow-partial to persist an Agentic scaffold with extracted indicators.",
+            ),
+            Self::UnsupportedTa => Some(
+                "Indicator function not in xvision-filters catalog; check `xvn strategy filter-catalog` or use Operand::Expr binary arithmetic.",
+            ),
+            Self::UserFunction => Some(
+                "Inline simple helper expressions at call sites, or validate the unmodified Pine script via @pineforge/backtest-mcp.",
+            ),
+            Self::DynamicHistoryIndex => Some(
+                "Only constant bar offsets (e.g. close[1]) map to IndicatorRef lookback.",
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// Grouped summary of unmapped constructs by category (RFC 3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnmappedSummaryItem {
+    pub category: ConstructCategory,
+    pub count: usize,
+    pub sample_snippets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_dsl_extension: Option<String>,
+}
+
 /// The complete fidelity diff report for a single Pine Script import.
 ///
 /// Produced by [`build_fidelity_report`] after the mapper has run.
@@ -132,6 +201,11 @@ pub struct FidelityReport {
     /// True when the mapper emitted only the bare Long/Short scaffold rules.
     #[serde(default)]
     pub bare_entry_rules: bool,
+    /// RFC 3 — Grouped diagnostic summary of dropped/unmapped constructs with
+    /// actionable DSL / oracle suggestions. `#[serde(default)]` preserves
+    /// backwards compatibility with stored pre-RFC3 JSON blobs.
+    #[serde(default)]
+    pub unmapped_summary: Vec<UnmappedSummaryItem>,
 }
 
 impl FidelityReport {
@@ -403,6 +477,7 @@ pub fn build_fidelity_report(script: &PineScript, outcome: &MapOutcome) -> Fidel
         .iter()
         .map(statement_condition_count)
         .sum();
+    let unmapped_summary = build_unmapped_summary(script, &dropped);
 
     FidelityReport {
         captured,
@@ -412,8 +487,100 @@ pub fn build_fidelity_report(script: &PineScript, outcome: &MapOutcome) -> Fidel
         source_condition_count,
         mapped_condition_count,
         bare_entry_rules,
+        unmapped_summary,
     }
 
+}
+
+fn classify_dropped_item(item: &FidelityItem) -> ConstructCategory {
+    let raw = item.item.trim();
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("type ") || lower.starts_with("method ") {
+        ConstructCategory::UserDefinedType
+    } else if raw.contains("=>") {
+        ConstructCategory::UserFunction
+    } else if lower.contains("request.security") || lower.contains("request.footprint") {
+        ConstructCategory::ComplexHtfSecurity
+    } else if lower.starts_with("for ")
+        || lower.starts_with("while ")
+        || lower.starts_with("switch")
+        || lower.contains("array.")
+        || lower.contains("matrix.")
+        || lower.contains("map.")
+    {
+        ConstructCategory::CollectionOrLoop
+    } else if lower.contains("box.")
+        || lower.contains("line.")
+        || lower.contains("label.")
+        || lower.contains("table.")
+        || lower.starts_with("plot")
+        || lower.starts_with("bgcolor")
+        || lower.starts_with("fill(")
+    {
+        ConstructCategory::DrawingPrimitive
+    } else if lower.starts_with("alertcondition") || lower.starts_with("alert(") {
+        ConstructCategory::AlertOnlyIndicator
+    } else if lower.contains("history_ref[") {
+        ConstructCategory::DynamicHistoryIndex
+    } else if lower == "pyramiding" {
+        ConstructCategory::UnsupportedHeaderOption
+    } else if lower.contains("ta.") {
+        ConstructCategory::UnsupportedTa
+    } else if raw.contains(":=") {
+        ConstructCategory::StatefulVarMutation
+    } else {
+        ConstructCategory::Other
+    }
+}
+
+fn build_unmapped_summary(
+    script: &PineScript,
+    dropped: &[FidelityItem],
+) -> Vec<UnmappedSummaryItem> {
+    let mut grouped: std::collections::BTreeMap<ConstructCategory, (usize, Vec<String>)> =
+        std::collections::BTreeMap::new();
+
+    if script
+        .header
+        .as_ref()
+        .is_some_and(|h| h.kind == "indicator")
+        && !script
+            .statements
+            .iter()
+            .any(|s| matches!(s, Statement::StrategyEntry { .. }))
+    {
+        grouped
+            .entry(ConstructCategory::AlertOnlyIndicator)
+            .or_insert_with(|| (0, Vec::new()));
+    }
+
+    for item in dropped {
+        let cat = classify_dropped_item(item);
+        let entry = grouped.entry(cat).or_insert_with(|| (0, Vec::new()));
+        entry.0 += 1;
+        if entry.1.len() < 3 {
+            let snippet: String = item.item.trim().chars().take(90).collect();
+            if !entry.1.contains(&snippet) {
+                entry.1.push(snippet);
+            }
+        }
+    }
+
+    grouped
+        .into_iter()
+        .filter(|(cat, (count, _))| {
+            *count > 0 || *cat == ConstructCategory::AlertOnlyIndicator
+        })
+        .map(|(category, (count, sample_snippets))| {
+            let suggested_dsl_extension = category.suggested_extension().map(str::to_string);
+            UnmappedSummaryItem {
+                category,
+                count: count.max(1),
+                sample_snippets,
+                suggested_dsl_extension,
+            }
+        })
+        .collect()
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -562,6 +729,7 @@ if close > 100.0
             source_condition_count: 0,
             mapped_condition_count: 0,
             bare_entry_rules: false,
+            unmapped_summary: vec![],
         };
         let json = serde_json::to_string_pretty(&report).expect("must serialize");
         let report2: FidelityReport = serde_json::from_str(&json).expect("must deserialize");
@@ -610,6 +778,7 @@ result = my_rsi < 30
             source_condition_count: 0,
             mapped_condition_count: 0,
             bare_entry_rules: false,
+            unmapped_summary: vec![],
         };
         assert!(report.is_lossless());
     }
@@ -624,7 +793,62 @@ result = my_rsi < 30
             source_condition_count: 0,
             mapped_condition_count: 0,
             bare_entry_rules: false,
+            unmapped_summary: vec![],
         };
         assert!(!report.is_lossless());
+    }
+
+    #[test]
+    fn pine_v6_typed_decls_history_ref_and_ratio_map_cleanly() {
+        let src = r#"//@version=6
+strategy("Pine v6 Vol Ratio", overlay=true)
+color bullCol = input.color(#089981, title="Bull")
+float atrFast = ta.atr(14)
+float atrSlow = ta.atr(50)
+float hi18 = ta.highest(18)
+float sd20 = ta.stdev(close, 20)
+type Zone
+    float top
+    float bottom
+    box bx
+f_helper(x) =>
+    float y = x * 2
+    y
+longCond = atrFast / atrSlow > 1.25 and close > close[1] and close > hi18 and sd20 > 0.0
+if longCond
+    strategy.entry("Long", strategy.long)
+"#;
+        let (fidelity, outcome) = parse_and_map_fidelity(src);
+        assert_eq!(outcome.strategy.manifest.plain_summary, "Imported from Pine Script v6");
+        assert_eq!(outcome.strategy.decision_mode, DecisionMode::Mechanistic);
+        assert!(
+            fidelity.mapped_condition_count >= 4,
+            "expected >=4 mapped conditions (ratio, history_ref, highest_18, stdev_20), got {}",
+            fidelity.mapped_condition_count
+        );
+        assert!(!fidelity.is_degenerate());
+        // Struct fields `float top` / `box bx` inside `type Zone` must NOT leak into dropped items!
+        assert!(
+            !fidelity.dropped.iter().any(|d| d.item.contains("box bx") || d.item.contains("float top")),
+            "UDT fields leaked into dropped: {:?}",
+            fidelity.dropped
+        );
+        // Grouped summary should classify the UDT and user function cleanly.
+        assert!(
+            fidelity
+                .unmapped_summary
+                .iter()
+                .any(|g| g.category == ConstructCategory::UserDefinedType),
+            "expected UserDefinedType in unmapped_summary: {:?}",
+            fidelity.unmapped_summary
+        );
+        assert!(
+            fidelity
+                .unmapped_summary
+                .iter()
+                .any(|g| g.category == ConstructCategory::UserFunction),
+            "expected UserFunction in unmapped_summary: {:?}",
+            fidelity.unmapped_summary
+        );
     }
 }

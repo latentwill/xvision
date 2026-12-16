@@ -102,6 +102,8 @@ pub enum Expr {
     },
     /// Parenthesised expression.
     Paren { inner: Box<Expr> },
+    /// Constant non-negative history lookback: `close[1]`, `atr_val[2]`.
+    HistoryRef { base: Box<Expr>, offset: u32 },
     /// Anything outside the subset — preserved verbatim.
     Unsupported { raw: String },
 }

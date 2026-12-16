@@ -194,14 +194,29 @@ fn map_ta_call(
             Some(IndicatorRef::periodic(IndicatorName::Roc, period))
         }
 
-        // Highest/Lowest: ta.highest(source, length) / ta.lowest(source, length)
-        "highest" => {
+        // Standard deviation: ta.stdev(source, length)
+        "stdev" => {
             let period = extract_period_arg(args, 1, period_defaults)?;
+            validate_period(IndicatorName::Stdev, period)?;
+            Some(IndicatorRef::periodic(IndicatorName::Stdev, period))
+        }
+
+        // Highest/Lowest: 1-arg ta.highest(length) OR 2-arg ta.highest(source, length)
+        "highest" => {
+            let period = if args.len() == 1 {
+                extract_period_arg(args, 0, period_defaults)?
+            } else {
+                extract_period_arg(args, 1, period_defaults)?
+            };
             validate_period(IndicatorName::Highest, period)?;
             Some(IndicatorRef::periodic(IndicatorName::Highest, period))
         }
         "lowest" => {
-            let period = extract_period_arg(args, 1, period_defaults)?;
+            let period = if args.len() == 1 {
+                extract_period_arg(args, 0, period_defaults)?
+            } else {
+                extract_period_arg(args, 1, period_defaults)?
+            };
             validate_period(IndicatorName::Lowest, period)?;
             Some(IndicatorRef::periodic(IndicatorName::Lowest, period))
         }
@@ -220,10 +235,19 @@ fn map_ta_call(
             Some(IndicatorRef::periodic(IndicatorName::SuperTrend, packed))
         }
 
-        // Pivot high/low: pivothigh(source, left, right) / pivotlow(source, left, right)
+        // Pivot high/low: 2-arg ta.pivothigh(left, right) OR 3-arg ta.pivothigh(source, left, right)
         "pivothigh" | "ta.pivothigh" => {
-            let left = extract_period_arg(args, 1, period_defaults)?;
-            let right = extract_period_arg(args, 2, period_defaults)?;
+            let (left, right) = if args.len() == 2 {
+                (
+                    extract_period_arg(args, 0, period_defaults)?,
+                    extract_period_arg(args, 1, period_defaults)?,
+                )
+            } else {
+                (
+                    extract_period_arg(args, 1, period_defaults)?,
+                    extract_period_arg(args, 2, period_defaults)?,
+                )
+            };
             let packed = left * 1000 + right;
             if !(1001..=100_100).contains(&packed) {
                 return None;
@@ -231,8 +255,17 @@ fn map_ta_call(
             Some(IndicatorRef::periodic(IndicatorName::PivotHigh, packed))
         }
         "pivotlow" | "ta.pivotlow" => {
-            let left = extract_period_arg(args, 1, period_defaults)?;
-            let right = extract_period_arg(args, 2, period_defaults)?;
+            let (left, right) = if args.len() == 2 {
+                (
+                    extract_period_arg(args, 0, period_defaults)?,
+                    extract_period_arg(args, 1, period_defaults)?,
+                )
+            } else {
+                (
+                    extract_period_arg(args, 1, period_defaults)?,
+                    extract_period_arg(args, 2, period_defaults)?,
+                )
+            };
             let packed = left * 1000 + right;
             if !(1001..=100_100).contains(&packed) {
                 return None;
@@ -625,6 +658,59 @@ fn map_expr_to_operand(
             map_ta_call(name, args, period_defaults).map(Operand::Indicator)
         }
 
+        // Constant history subscript: close[1], atr_val[2], etc.
+        Expr::HistoryRef { base, offset } => {
+            match map_expr_to_operand(base, indicator_table, period_defaults)? {
+                Operand::Indicator(ind) if ind.bar_offset.is_none() => {
+                    Some(Operand::Indicator(ind.with_bar_offset(*offset)))
+                }
+                _ => None,
+            }
+        }
+
+        // Binary arithmetic (+, -, *, /) lowered onto RFC 1A Operand::Expr when
+        // both sides map cleanly and nesting depth stays within MAX_EXPR_DEPTH.
+        Expr::BinOp { op, left, right } => {
+            let arith_op = match op.as_str() {
+                "+" => xvision_filters::ArithOp::Add,
+                "-" => xvision_filters::ArithOp::Sub,
+                "*" => xvision_filters::ArithOp::Mul,
+                "/" => xvision_filters::ArithOp::Div,
+                _ => return None,
+            };
+            let lhs = map_expr_to_operand(left, indicator_table, period_defaults)?;
+            let rhs = map_expr_to_operand(right, indicator_table, period_defaults)?;
+            fn expr_depth(o: &Operand) -> usize {
+                match o {
+                    Operand::Expr(e) => 1 + expr_depth(&e.lhs).max(expr_depth(&e.rhs)),
+                    _ => 0,
+                }
+            }
+            fn has_dynamic(o: &Operand) -> bool {
+                match o {
+                    Operand::Indicator(_) | Operand::ScaledIndicator(_) => true,
+                    Operand::Expr(e) => has_dynamic(&e.lhs) || has_dynamic(&e.rhs),
+                    _ => false,
+                }
+            }
+            let next_depth = 1 + expr_depth(&lhs).max(expr_depth(&rhs));
+            if next_depth > xvision_filters::MAX_EXPR_DEPTH || (!has_dynamic(&lhs) && !has_dynamic(&rhs)) {
+                return None;
+            }
+            if arith_op == xvision_filters::ArithOp::Div {
+                if let Operand::Numeric(v) = rhs {
+                    if !v.is_finite() || v.abs() <= f64::EPSILON {
+                        return None;
+                    }
+                }
+            }
+            Some(Operand::Expr(Box::new(xvision_filters::BinaryExpr {
+                op: arith_op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })))
+        }
+
         _ => None,
     }
 }
@@ -672,11 +758,11 @@ fn map_exit_to_close_policies(args: &[(Option<String>, Expr)]) -> Vec<ClosePolic
 /// Build the fixed parts of the scaffold strategy manifest.
 /// The asset_universe defaults to `["BTC/USD"]` (a commonly-targeted asset in
 /// TradingView scripts) so `validate_strategy` does not reject an empty universe.
-fn make_scaffold_manifest(title: Option<&str>) -> PublicManifest {
+fn make_scaffold_manifest(title: Option<&str>, version: u32) -> PublicManifest {
     PublicManifest {
         id: Ulid::new().to_string(),
         display_name: title.unwrap_or("Imported Pine Strategy").to_string(),
-        plain_summary: "Imported from Pine Script v5".to_string(),
+        plain_summary: format!("Imported from Pine Script v{version}"),
         creator: "@pine-import".to_string(),
         template: "pine_import".to_string(),
         regime_fit: vec![],
@@ -1201,7 +1287,7 @@ pub fn map_script(script: &PineScript) -> MapOutcome {
     };
 
     // ── Build the Strategy ─────────────────────────────────────────────────
-    let manifest = make_scaffold_manifest(title);
+    let manifest = make_scaffold_manifest(title, script.version);
     let risk = RiskPreset::Balanced.expand();
     let has_filter = final_filter.is_some();
 
@@ -1274,7 +1360,7 @@ pub fn map_script(script: &PineScript) -> MapOutcome {
                 veto: None,
             };
             let fallback = Strategy {
-                manifest: make_scaffold_manifest(title),
+                manifest: make_scaffold_manifest(title, script.version),
                 hypothesis: None,
                 agents: vec![fallback_agent],
                 pipeline: PipelineDef::default(),
@@ -1407,6 +1493,7 @@ fn ta_name_to_indicator_name_lossy(ta_name: &str) -> Option<IndicatorName> {
         "sma" => Some(IndicatorName::Sma),
         "ema" => Some(IndicatorName::Ema),
         "wma" => Some(IndicatorName::Wma),
+        "stdev" => Some(IndicatorName::Stdev),
         "hma" => Some(IndicatorName::Hma),
         "vwma" => Some(IndicatorName::Vwma),
         "rsi" => Some(IndicatorName::Rsi),
