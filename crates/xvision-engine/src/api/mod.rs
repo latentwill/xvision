@@ -157,6 +157,8 @@ const MIGRATION_078_AUTOOPTIMIZER_LINEAGE_PROVENANCE: &str =
     include_str!("../../migrations/078_autooptimizer_lineage_provenance.sql");
 const MIGRATION_079_DECISION_AND_SPAN_TELEMETRY: &str =
     include_str!("../../migrations/079_decision_and_span_telemetry.sql");
+const MIGRATION_080_RUN_OWNER_LIVENESS: &str =
+    include_str!("../../migrations/080_run_owner_liveness.sql");
 /// Migration 062: per-run (per-run) pause flag on `eval_runs`.
 /// Adds `paused` (BOOLEAN NOT NULL DEFAULT 0) and `paused_at` (nullable
 /// RFC3339 timestamp). The live executor honors `paused` as an ADDITIVE
@@ -561,6 +563,7 @@ impl ApiContext {
         // so re-applying on an already-migrated DB is a no-op.
         migrate_eval_run_bars(&pool).await?;
         migrate_decision_and_span_telemetry(&pool).await?;
+        migrate_run_owner_liveness(&pool).await?;
         // V2D Phase 3.3: open the memory store + (optionally) the
         // default OpenAI embedder. Failures here are NON-fatal — the
         // engine continues without a recorder so existing CLI / dash
@@ -1443,6 +1446,23 @@ async fn migrate_decision_and_span_telemetry(pool: &SqlitePool) -> ApiResult<()>
         sqlx::query("ALTER TABLE spans ADD COLUMN duration_us INTEGER")
             .execute(pool)
             .await?;
+    }
+    Ok(())
+}
+
+async fn migrate_run_owner_liveness(pool: &SqlitePool) -> ApiResult<()> {
+    let _ = MIGRATION_080_RUN_OWNER_LIVENESS;
+    if table_exists(pool, "eval_runs").await? {
+        if !table_has_column(pool, "eval_runs", "owner_pid").await? {
+            sqlx::query("ALTER TABLE eval_runs ADD COLUMN owner_pid INTEGER")
+                .execute(pool)
+                .await?;
+        }
+        if !table_has_column(pool, "eval_runs", "last_heartbeat_at").await? {
+            sqlx::query("ALTER TABLE eval_runs ADD COLUMN last_heartbeat_at TEXT")
+                .execute(pool)
+                .await?;
+        }
     }
     Ok(())
 }

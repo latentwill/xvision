@@ -876,11 +876,12 @@ pub async fn resume_disconnected_run(ctx: &ApiContext, run_id: &str) -> ApiResul
         "resuming disconnected forward run from persisted ledger"
     );
 
-    let (gate_provider, gate_model) = resolve_launch_gate_key(&strategy, &agent_slots, &findings_model);
-    let launch_permit = ctx.launch_gate.acquire(&gate_provider, &gate_model).await;
     let ctx_bg = ctx.clone();
     let rid = run_id.to_string();
-    spawn_launch_gated_task(launch_permit, async move {
+    // Forward runs run on bar cadence (5m/15m/1h/4h) for weeks/months rather
+    // than bursting LLM calls like backtests; do not consume a 4-slot backtest
+    // launch_gate permit for their lifetime.
+    tokio::spawn(async move {
         execute_in_background(
             ctx_bg,
             run_row,
@@ -5372,11 +5373,23 @@ fn missing_bars_validation(scenario: &Scenario, source_error: Option<String>) ->
 /// `target` is `None` on the error path (no run row exists yet); callers can
 /// correlate the failure via `args_json` (carries `agent_id` + `scenario_id`).
 pub async fn start_run(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<RunDetail> {
+    let (detail, _handle) = start_run_with_handle(ctx, req).await?;
+    Ok(detail)
+}
+
+/// Same as [`start_run`], but returns the spawned execution task's
+/// [`tokio::task::JoinHandle`] so foreground CLI invocations (`xvn eval run
+/// --mode fwd`) can block until completion or graceful signal shutdown instead
+/// of tearing down the runtime immediately on return.
+pub async fn start_run_with_handle(
+    ctx: &ApiContext,
+    req: EvalRunRequest,
+) -> ApiResult<(RunDetail, tokio::task::JoinHandle<()>)> {
     let started = Instant::now();
     let args_json = serde_json::to_string(&req).ok();
     let result = start_run_inner(ctx, req).await;
     let (outcome, target) = match &result {
-        Ok(detail) => (Outcome::Ok, Some(detail.summary.id.clone())),
+        Ok((detail, _)) => (Outcome::Ok, Some(detail.summary.id.clone())),
         Err(e) => (Outcome::Error(e.to_string()), None),
     };
     let _ = audit::record(
@@ -5392,7 +5405,10 @@ pub async fn start_run(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<RunDe
     result
 }
 
-async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<RunDetail> {
+async fn start_run_inner(
+    ctx: &ApiContext,
+    req: EvalRunRequest,
+) -> ApiResult<(RunDetail, tokio::task::JoinHandle<()>)> {
     validate_provider_override_shape(req.provider_override.as_ref())?;
     validate_live_request_shape(&req)?;
     let strategy = api_strategy::get(ctx, &req.agent_id).await?;
@@ -5575,21 +5591,19 @@ async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run
             .await;
     }
 
-    // F-1 (eval-launch-concurrency-cap, 2026-05-19): cap how many runs
-    // can be in flight against a single upstream `(provider, model)`
-    // bucket. Resolved from the trader slot (the dominant token spender);
-    // findings/regime slots ride along on the same permit because the
-    // F-1 audit (`team/intake/2026-05-16-eval-review-and-v2a.md`) tracked
-    // the burst as a single user-perceived "launch". The guard is moved
-    // into the spawned background task so it lives for the full run
-    // lifecycle and is dropped (releasing the permit) when the task
-    // exits — including via panic.
-    let (gate_provider, gate_model) = resolve_launch_gate_key(&strategy, &agent_slots, &findings_model);
-    let launch_permit = ctx.launch_gate.acquire(&gate_provider, &gate_model).await;
+    // F-1 (eval-launch-concurrency-cap, 2026-05-19): cap how many LLM backtest
+    // runs can burst against a single upstream `(provider, model)` bucket.
+    // Mechanistic strategies make zero LLM API calls, and Forward runs operate
+    // on bar cadence (5m/15m/1h/4h) for months — holding a 4-slot permit for
+    // their lifetime would deadlock the 5th concurrent forward strategy.
+    let bypass_launch_gate = req.mode == RunMode::Forward
+        || strategy.decision_mode == crate::strategies::DecisionMode::Mechanistic;
+    let gate_key = (!bypass_launch_gate)
+        .then(|| resolve_launch_gate_key(&strategy, &agent_slots, &findings_model));
 
     let ctx_bg = ctx.clone();
     let run_id = run.id.clone();
-    spawn_launch_gated_task(launch_permit, async move {
+    let bg_future = async move {
         execute_in_background(
             ctx_bg,
             run,
@@ -5606,9 +5620,18 @@ async fn start_run_inner(ctx: &ApiContext, req: EvalRunRequest) -> ApiResult<Run
             req.trajectory_mode.replay_recording_id().map(str::to_string),
         )
         .await;
-    });
+    };
 
-    get_run(ctx, &run_id).await
+    let handle = match gate_key {
+        None => tokio::spawn(bg_future),
+        Some((gate_provider, gate_model)) => {
+            let launch_permit = ctx.launch_gate.acquire(&gate_provider, &gate_model).await;
+            spawn_launch_gated_task(launch_permit, bg_future)
+        }
+    };
+
+    let detail = get_run(ctx, &run_id).await?;
+    Ok((detail, handle))
 }
 
 /// Resolve the `(provider, model)` pair the launch-concurrency gate
@@ -5893,48 +5916,168 @@ fn fire_chain_attestation_after_finalize(run: &Run) {
 #[cfg(not(feature = "chain-attest"))]
 fn fire_chain_attestation_after_finalize(_run: &Run) {}
 
-/// Sweep any `Queued` or `Running` rows from a previous process and
-/// transition them to terminal status. Live-mode runs become
-/// `Disconnected` (interrupted, potentially resumable); backtest runs
-/// become `Failed`. Background tasks die with the dashboard process so
-/// a clean restart should fail orphans out before serving traffic —
-/// otherwise the runs list shows phantom "Running" rows.
+/// Default maximum age (in seconds) of `last_heartbeat_at` before an active
+/// run whose owner PID is still alive (or reused) is treated as stale.
+/// The live loop refreshes its heartbeat every ~15s.
+pub const DEFAULT_STALE_HEARTBEAT_SECS: i64 = 180;
+
+/// Best-effort check whether an OS process with `pid` is still alive and not a
+/// zombie. Uses `/proc/<pid>` on Linux without unsafe syscalls.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        if !proc_dir.exists() {
+            return false;
+        }
+        if let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) {
+            // Field 3 (after the last ')') is the single-character process state.
+            // 'Z' (zombie) or 'X' (dead) means the process has already exited.
+            if let Some(after_comm) = stat.rsplit_once(") ") {
+                if matches!(after_comm.1.as_bytes().first().copied(), Some(b'Z' | b'X')) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Detect and reconcile stale `queued`/`running` runs whose owning process is
+/// no longer alive or whose heartbeat has expired.
 ///
-/// Stays on the direct `RunStore` path (not the `FinalizeWriter`)
-/// because it fires at most once per process start, so it never
-/// produces a burst. Routing through the writer would just add
-/// boot-time complexity for no batching benefit.
-pub async fn fail_orphan_runs(ctx: &ApiContext) -> ApiResult<u64> {
+/// - `Forward` runs transition to `Disconnected` with a clear
+///   `process_exited_unexpectedly` reason so they remain resumable.
+/// - `Backtest` runs transition to `Failed`.
+/// - Runs owned by a *different* live OS PID with a fresh heartbeat (for
+///   example an external `xvn eval run --mode fwd` CLI process sharing the
+///   same `$XVN_HOME`) are preserved untouched.
+/// - When `is_daemon_startup` is true, any legacy unowned run (`owner_pid IS
+///   NULL`) or run stamped with our own just-started PID is also swept.
+pub async fn reap_stale_runs(
+    ctx: &ApiContext,
+    stale_heartbeat_secs: i64,
+    is_daemon_startup: bool,
+) -> ApiResult<u64> {
     let store = RunStore::new(ctx.db.clone());
     let active = store
-        .list(ListFilter {
-            status: Some(vec![RunStatus::Queued, RunStatus::Running]),
-            ..Default::default()
-        })
+        .list_active_liveness()
         .await
-        .map_err(|e| ApiError::Internal(format!("list orphan runs: {e}")))?;
+        .map_err(|e| ApiError::Internal(format!("list active runs for reaping: {e}")))?;
 
-    let reason = "daemon restarted before run completed";
+    let my_pid = std::process::id();
+    let now = Utc::now();
     let mut count: u64 = 0;
-    for run in &active {
-        let ok = match run.mode {
-            RunMode::Forward => store.mark_disconnected(&run.id, reason).await,
-            RunMode::Backtest => store.fail_active(&run.id, reason, None).await,
+
+    for row in &active {
+        let reason: Option<String> = match row.owner_pid {
+            Some(pid) if pid == my_pid => {
+                if is_daemon_startup {
+                    Some(format!(
+                        "process_exited_unexpectedly (daemon restarted; prior pid {pid})"
+                    ))
+                } else if let Some(hb) = row.last_heartbeat_at {
+                    let age = (now - hb).num_seconds();
+                    if age > stale_heartbeat_secs {
+                        Some(format!(
+                            "process_exited_unexpectedly (stale heartbeat {age}s > {stale_heartbeat_secs}s)"
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Some(pid) => {
+                if !is_pid_alive(pid) {
+                    Some(format!(
+                        "process_exited_unexpectedly (owner pid {pid} is no longer alive)"
+                    ))
+                } else if let Some(hb) = row.last_heartbeat_at {
+                    let age = (now - hb).num_seconds();
+                    if age > stale_heartbeat_secs {
+                        Some(format!(
+                            "process_exited_unexpectedly (owner pid {pid} heartbeat stale {age}s > {stale_heartbeat_secs}s)"
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    // Live external process without heartbeat yet: only reap if
+                    // it has been stuck without ever emitting a heartbeat.
+                    let age = (now - row.started_at).num_seconds();
+                    if age > stale_heartbeat_secs {
+                        Some(format!(
+                            "process_exited_unexpectedly (owner pid {pid} emitted no heartbeat for {age}s)"
+                        ))
+                    } else {
+                        None
+                    }
+                }
+            }
+            None => {
+                if is_daemon_startup {
+                    Some("process_exited_unexpectedly (daemon restarted before run completed)".into())
+                } else {
+                    let age = (now - row.started_at).num_seconds();
+                    if age > stale_heartbeat_secs {
+                        Some(format!(
+                            "process_exited_unexpectedly (unowned legacy run inactive for {age}s)"
+                        ))
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+
+        let Some(reason) = reason else {
+            continue;
+        };
+
+        let ok = match row.mode {
+            RunMode::Forward => store.mark_disconnected(&row.id, &reason).await,
+            RunMode::Backtest => store.fail_active(&row.id, &reason, None).await,
         };
         match ok {
-            Ok(true) => count += 1,
-            Ok(false) => {} // already terminal
+            Ok(true) => {
+                count += 1;
+                tracing::warn!(
+                    target: "xvision::api",
+                    run_id = %row.id,
+                    mode = %row.mode.as_str(),
+                    owner_pid = ?row.owner_pid,
+                    reason = %reason,
+                    "reaped stale active eval run",
+                );
+            }
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(
                     target: "xvision::api",
-                    run_id = %run.id,
+                    run_id = %row.id,
                     error = %e,
-                    "failed to mark orphan run as terminal",
+                    "failed to mark stale run as terminal",
                 );
             }
         }
     }
     Ok(count)
+}
+
+/// Sweep any `Queued` or `Running` orphan rows at daemon startup, preserving
+/// active runs owned by live external CLI processes with fresh heartbeats.
+pub async fn fail_orphan_runs(ctx: &ApiContext) -> ApiResult<u64> {
+    reap_stale_runs(ctx, DEFAULT_STALE_HEARTBEAT_SECS, true).await
 }
 
 fn effective_obs_config(ctx: &ApiContext) -> Arc<xvision_observability::ObservabilityConfig> {
@@ -8217,5 +8360,107 @@ budget_credits_per_run = 5
             LiveVenue::ByrealSpot,
             "'byreal_spot' resolves to LiveVenue::ByrealSpot"
         );
+    }
+
+    #[tokio::test]
+    async fn reap_stale_runs_reconciles_dead_pid_and_stale_heartbeat_but_preserves_alive_run() {
+        use crate::api::ApiContext;
+        use crate::eval::{Run, RunMode, RunStatus, RunStore};
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ApiContext::open(dir.path(), crate::api::Actor::Cli { user: "test".into() })
+            .await
+            .unwrap();
+        let store = RunStore::new(ctx.db.clone());
+        let live_cfg = crate::eval::live_config::LiveConfig {
+            strategy_id: "strat-dead".into(),
+            assets: vec![crate::eval::scenario::AssetRef {
+                class: crate::eval::scenario::AssetClass::Crypto,
+                symbol: "BTC".into(),
+                venue_symbol: "BTC/USD".into(),
+            }],
+            capital: xvision_core::Capital {
+                initial: 1_000.0,
+                currency: "USD".into(),
+            },
+            broker_creds_ref: "alpaca".into(),
+            stop_policy: crate::eval::live_config::StopPolicy {
+                time_limit_secs: Some(3600),
+                ..Default::default()
+            },
+            granularity: xvision_data::alpaca::BarGranularity::Minute5,
+            venue_label: crate::safety::VenueLabel::Paper,
+            warmup_bars: Some(50),
+            safety_limits: None,
+            display_name: "Reap test".into(),
+            description: None,
+            tags: Vec::new(),
+            notes: None,
+        };
+
+        // 1. Dead PID forward run -> must transition to Disconnected with process_exited_unexpectedly.
+        let dead_run = Run::new_queued("strat-dead".into(), "live".into(), RunMode::Forward)
+            .with_live_config(live_cfg.clone());
+        store.create(&dead_run).await.unwrap();
+        store.begin_running(&dead_run.id).await.unwrap();
+        store
+            .set_owner_liveness(&dead_run.id, Some(4_194_300), Some(Utc::now()))
+            .await
+            .unwrap();
+
+        // 2. Alive PID (current test process) with stale heartbeat -> must transition to Disconnected.
+        let stale_run = Run::new_queued("strat-stale".into(), "live".into(), RunMode::Forward)
+            .with_live_config(live_cfg.clone());
+        store.create(&stale_run).await.unwrap();
+        store.begin_running(&stale_run.id).await.unwrap();
+        store
+            .set_owner_liveness(
+                &stale_run.id,
+                Some(std::process::id()),
+                Some(Utc::now() - chrono::Duration::seconds(600)),
+            )
+            .await
+            .unwrap();
+
+        // 3. Alive PID with fresh heartbeat -> must remain Running during periodic / ls reap.
+        let healthy_run = Run::new_queued("strat-healthy".into(), "live".into(), RunMode::Forward)
+            .with_live_config(live_cfg);
+        store.create(&healthy_run).await.unwrap();
+        store.begin_running(&healthy_run.id).await.unwrap();
+        store
+            .set_owner_liveness(&healthy_run.id, Some(std::process::id()), Some(Utc::now()))
+            .await
+            .unwrap();
+
+        let reaped = super::reap_stale_runs(&ctx, 180, false).await.unwrap();
+        assert_eq!(reaped, 2);
+
+        let dead_after = store.get(&dead_run.id).await.unwrap();
+        assert_eq!(dead_after.status, RunStatus::Disconnected);
+        assert!(
+            dead_after
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("process_exited_unexpectedly"),
+            "unexpected dead_after error: {:?}",
+            dead_after.error
+        );
+
+        let stale_after = store.get(&stale_run.id).await.unwrap();
+        assert_eq!(stale_after.status, RunStatus::Disconnected);
+        assert!(
+            stale_after
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("process_exited_unexpectedly"),
+            "unexpected stale_after error: {:?}",
+            stale_after.error
+        );
+
+        let healthy_after = store.get(&healthy_run.id).await.unwrap();
+        assert_eq!(healthy_after.status, RunStatus::Running);
     }
 }

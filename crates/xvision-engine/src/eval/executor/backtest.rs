@@ -4594,6 +4594,8 @@ impl Executor {
         // crashed live/real-money run must record the metrics+tokens it
         // accumulated, not NULL.
         let mut last_partial_persist = Instant::now();
+        let mut last_heartbeat = Instant::now();
+        let _ = store.touch_heartbeat(&run.id, std::process::id()).await;
         let mut live_bar_count: u32 = 0;
         loop {
             // (c) cancellation / external stop.
@@ -4761,6 +4763,10 @@ impl Executor {
                         }
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                        if last_heartbeat.elapsed() >= std::time::Duration::from_secs(15) {
+                            let _ = store.touch_heartbeat(&run.id, std::process::id()).await;
+                            last_heartbeat = Instant::now();
+                        }
                         if store.is_terminal(&run.id).await? || store.flatten_requested(&run.id).await? {
                             break LiveWaitOutcome::CheckControl;
                         }
@@ -4799,6 +4805,8 @@ impl Executor {
                 .unwrap_or_else(|| asset_sym.as_alpaca_pair());
             bar_count += 1;
             live_bar_count += 1;
+            let _ = store.touch_heartbeat(&run.id, std::process::id()).await;
+            last_heartbeat = Instant::now();
             // Emit bar event for SSE subscribers and persist in eval_run_bars.
             self.emit_chart(
                 &run.id,

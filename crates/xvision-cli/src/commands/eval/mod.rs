@@ -943,28 +943,98 @@ async fn run_run(args: RunArgs) -> CliResult<()> {
             "--assets is a backtest-only filter; forward tests run every asset in the strategy's live config"
         );
     }
-    // The synchronous `eval::run` below rejects Forward by design. The run
-    // progresses in a background task; the operator watches it with
-    // `xvn eval watch`.
+    // Forward tests launch through `start_run_with_handle` and stay blocked in
+    // the foreground until the stop policy triggers, the stream closes, or
+    // SIGINT/SIGTERM initiates a graceful cancel + flatten shutdown. Dropping
+    // the Tokio runtime early would kill the live loop and strand the SQLite
+    // row in `running`.
     if req.mode == RunMode::Forward {
-        let detail = xvision_engine::api::eval::start_run(&ctx, req)
+        let period_secs = req
+            .live_config
+            .as_ref()
+            .map(|c| c.granularity.seconds().max(1))
+            .unwrap_or(60);
+        let (detail, handle) = xvision_engine::api::eval::start_run_with_handle(&ctx, req)
             .await
             .map_err(|e| api_to_cli("eval run", e))?;
+        let run_id = detail.summary.id.clone();
+        let strategy_id = detail.summary.agent_id.clone();
+        eprintln!(
+            "[fwd] started run={} strategy={} status={} pid={} bar_period={}s (Ctrl-C or SIGTERM to stop gracefully)",
+            run_id,
+            strategy_id,
+            detail.summary.status.as_str(),
+            std::process::id(),
+            period_secs,
+        );
+
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<&'static str>();
+        let sig_task = tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = sig_tx.send("SIGINT");
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        let _ = sig_tx.send("SIGTERM");
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    let _ = sig_tx.send("SIGINT");
+                }
+            }
+        });
+
+        let store = xvision_engine::eval::RunStore::new(ctx.db.clone());
+        await_foreground_forward_run(
+            &store,
+            &run_id,
+            period_secs,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(20),
+            handle,
+            sig_rx,
+        )
+        .await;
+        sig_task.abort();
+
         obs_bus.quiesce().await;
-        let summary = detail.summary;
+        let final_run = store
+            .get(&run_id)
+            .await
+            .exit_with(XvnExit::Upstream)?;
         if args.json {
-            crate::io::print_json(&summary)?;
+            crate::io::print_json(&final_run)?;
             return Ok(());
         }
         println!();
         println!(
-            "Forward test launched: {} (status {}, strategy {})",
-            summary.id,
-            summary.status.as_str(),
-            summary.agent_id
+            "Forward test finished: {} (status {}, strategy {})",
+            final_run.id,
+            final_run.status.as_str(),
+            final_run.agent_id
         );
-        println!("  watch: xvn eval watch {}", summary.id);
-        println!("  stop:  xvn eval stop {}", summary.id);
+        if let Some(ref m) = final_run.metrics {
+            println!(
+                "  bars={} decisions={} trades={} return={:+.2}%",
+                m.n_bars, m.n_decisions, m.n_trades, m.total_return_pct
+            );
+        }
+        if let Some(ref err) = final_run.error {
+            println!("  note: {}", err);
+        }
         return Ok(());
     }
 
@@ -1001,6 +1071,105 @@ async fn run_run(args: RunArgs) -> CliResult<()> {
         );
     }
     Ok(())
+}
+
+/// Block in the foreground for a CLI `--mode fwd` run until either:
+/// 1. The live executor task completes (stop policy / stream end / error), or
+/// 2. `shutdown_rx` fires (SIGINT / SIGTERM), in which case the run is marked
+///    `cancelled` in SQLite and awaited up to `grace_timeout` so the live loop
+///    can flatten open broker positions and persist final metrics cleanly.
+///
+/// Emits periodic structured progress lines to stderr on `progress_interval`
+/// so long-running foreground processes remain observable.
+async fn await_foreground_forward_run(
+    store: &xvision_engine::eval::RunStore,
+    run_id: &str,
+    period_secs: u64,
+    progress_interval: std::time::Duration,
+    grace_timeout: std::time::Duration,
+    mut handle: tokio::task::JoinHandle<()>,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<&'static str>,
+) {
+    let mut ticker = tokio::time::interval(progress_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await; // skip immediate tick at t=0
+
+    loop {
+        tokio::select! {
+            res = &mut handle => {
+                if let Err(e) = res {
+                    eprintln!("[fwd] run={} background task join error: {}", run_id, e);
+                }
+                // Guarantee no zombie `running`/`queued` row remains if the
+                // task panicked or exited abnormally.
+                if !store.is_terminal(run_id).await.unwrap_or(true) {
+                    let _ = store
+                        .mark_disconnected(run_id, "process_exited_unexpectedly (foreground task ended)")
+                        .await;
+                }
+                break;
+            }
+            sig = &mut shutdown_rx => {
+                let sig_name = sig.unwrap_or("SIGNAL");
+                eprintln!(
+                    "[fwd] received {} — gracefully stopping run={} (waiting up to {}s for flatten & settle)",
+                    sig_name,
+                    run_id,
+                    grace_timeout.as_secs(),
+                );
+                let _ = store
+                    .cancel_active(run_id, &format!("cli_signal_shutdown ({sig_name})"))
+                    .await;
+                match tokio::time::timeout(grace_timeout, &mut handle).await {
+                    Ok(Ok(())) => {
+                        eprintln!("[fwd] run={} stopped cleanly after {}", run_id, sig_name);
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("[fwd] run={} task exited with join error after {}: {}", run_id, sig_name, e);
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "[fwd] run={} did not finish within {}s after {}; aborting task",
+                            run_id,
+                            grace_timeout.as_secs(),
+                            sig_name,
+                        );
+                        handle.abort();
+                    }
+                }
+                // Ensure terminal row in SQLite no matter what happened.
+                if !store.is_terminal(run_id).await.unwrap_or(true) {
+                    let _ = store
+                        .cancel_active(run_id, &format!("cli_signal_shutdown ({sig_name})"))
+                        .await;
+                }
+                break;
+            }
+            _ = ticker.tick() => {
+                let now_ts = chrono::Utc::now().timestamp();
+                let period = period_secs.max(1) as i64;
+                let next_close = ((now_ts.div_euclid(period)) + 1) * period;
+                let eta_secs = (next_close - now_ts).max(0);
+                if let Ok(run) = store.get(run_id).await {
+                    let (bars, decisions, trades, ret_pct) = run
+                        .metrics
+                        .as_ref()
+                        .map(|m| (m.n_bars, m.n_decisions, m.n_trades, m.total_return_pct))
+                        .unwrap_or((0, 0, 0, 0.0));
+                    eprintln!(
+                        "[fwd] progress run={} status={} bars={} decisions={} trades={} return={:+.2}% next_bar_eta={}s",
+                        run.id,
+                        run.status.as_str(),
+                        bars,
+                        decisions,
+                        trades,
+                        ret_pct,
+                        eta_secs,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// U16 preflight: verify the local bar cache fully covers the scenario's
@@ -1185,6 +1354,8 @@ async fn run_list(args: ListArgs) -> CliResult<()> {
     let ctx = open_ctx(args.xvn_home.clone())
         .await
         .exit_with(XvnExit::Upstream)?;
+    // Reconcile any dead-PID / stale-heartbeat zombie runs before listing.
+    let _ = eval::reap_stale_runs(&ctx, eval::DEFAULT_STALE_HEARTBEAT_SECS, false).await;
     let req = ListRunsRequest {
         agent_id: args.strategy,
         scenario_id: args.scenario,
@@ -3352,5 +3523,168 @@ mod tests {
             wired.obs_event_bus.is_some(),
             "wire_obs_bus must attach an ObsRunEventBus so CLI evals record spans"
         );
+    }
+
+    /// Track 1 integration test: foreground `--mode fwd` stays alive until
+    /// natural completion (stop policy) and never leaves a `running` row.
+    #[tokio::test]
+    async fn foreground_forward_run_blocks_until_completion_without_zombie_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ApiContext::open(
+            dir.path(),
+            Actor::Cli {
+                user: "fwd-test".into(),
+            },
+        )
+        .await
+        .expect("open ApiContext");
+        let store = xvision_engine::eval::RunStore::new(ctx.db.clone());
+        let live_cfg = xvision_engine::eval::live_config::LiveConfig {
+            strategy_id: "strat-fwd".into(),
+            assets: vec![xvision_engine::eval::scenario::AssetRef {
+                class: xvision_engine::eval::scenario::AssetClass::Crypto,
+                symbol: "BTC".into(),
+                venue_symbol: "BTC/USD".into(),
+            }],
+            capital: xvision_core::Capital {
+                initial: 1_000.0,
+                currency: "USD".into(),
+            },
+            broker_creds_ref: "alpaca".into(),
+            stop_policy: xvision_engine::eval::live_config::StopPolicy {
+                bar_limit: Some(1),
+                ..Default::default()
+            },
+            granularity: xvision_data::alpaca::BarGranularity::Minute5,
+            venue_label: xvision_engine::safety::VenueLabel::Paper,
+            warmup_bars: Some(10),
+            safety_limits: None,
+            display_name: "Fwd natural stop".into(),
+            description: None,
+            tags: Vec::new(),
+            notes: None,
+        };
+        let run = xvision_engine::eval::Run::new_queued("strat-fwd".into(), "live".into(), RunMode::Forward)
+            .with_live_config(live_cfg);
+        store.create(&run).await.unwrap();
+        store.begin_running(&run.id).await.unwrap();
+
+        let store_bg = store.clone();
+        let run_id_bg = run.id.clone();
+        let started = std::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let metrics = xvision_engine::eval::MetricsSummary {
+                n_bars: 1,
+                n_decisions: 1,
+                n_trades: 0,
+                total_return_pct: 0.0,
+                ..Default::default()
+            };
+            store_bg.finalize(&run_id_bg, &metrics).await.unwrap();
+        });
+
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        await_foreground_forward_run(
+            &store,
+            &run.id,
+            300,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(5),
+            handle,
+            rx,
+        )
+        .await;
+
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(100),
+            "foreground wait returned prematurely instead of awaiting live task"
+        );
+        let final_run = store.get(&run.id).await.unwrap();
+        assert_eq!(final_run.status, xvision_engine::eval::RunStatus::Completed);
+    }
+
+    /// Track 1 integration test: SIGINT/SIGTERM triggers graceful cancellation,
+    /// waits for the live task to observe `is_terminal()`, and leaves zero
+    /// `running` rows in SQLite.
+    #[tokio::test]
+    async fn foreground_forward_run_signal_cancels_cleanly_without_zombie_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ApiContext::open(
+            dir.path(),
+            Actor::Cli {
+                user: "fwd-sig-test".into(),
+            },
+        )
+        .await
+        .expect("open ApiContext");
+        let store = xvision_engine::eval::RunStore::new(ctx.db.clone());
+        let live_cfg = xvision_engine::eval::live_config::LiveConfig {
+            strategy_id: "strat-sig".into(),
+            assets: vec![xvision_engine::eval::scenario::AssetRef {
+                class: xvision_engine::eval::scenario::AssetClass::Crypto,
+                symbol: "BTC".into(),
+                venue_symbol: "BTC/USD".into(),
+            }],
+            capital: xvision_core::Capital {
+                initial: 1_000.0,
+                currency: "USD".into(),
+            },
+            broker_creds_ref: "alpaca".into(),
+            stop_policy: xvision_engine::eval::live_config::StopPolicy {
+                time_limit_secs: Some(3600),
+                ..Default::default()
+            },
+            granularity: xvision_data::alpaca::BarGranularity::Minute5,
+            venue_label: xvision_engine::safety::VenueLabel::Paper,
+            warmup_bars: Some(10),
+            safety_limits: None,
+            display_name: "Fwd signal cancel".into(),
+            description: None,
+            tags: Vec::new(),
+            notes: None,
+        };
+        let run = xvision_engine::eval::Run::new_queued("strat-sig".into(), "live".into(), RunMode::Forward)
+            .with_live_config(live_cfg);
+        store.create(&run).await.unwrap();
+        store.begin_running(&run.id).await.unwrap();
+
+        let store_bg = store.clone();
+        let run_id_bg = run.id.clone();
+        let observed_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_bg = std::sync::Arc::clone(&observed_cancel);
+        let handle = tokio::spawn(async move {
+            loop {
+                if store_bg.is_terminal(&run_id_bg).await.unwrap_or(false) {
+                    observed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = tx.send("SIGTERM");
+        });
+
+        await_foreground_forward_run(
+            &store,
+            &run.id,
+            300,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(5),
+            handle,
+            rx,
+        )
+        .await;
+
+        assert!(
+            observed_cancel.load(std::sync::atomic::Ordering::SeqCst),
+            "background live loop did not observe terminal cancellation before exit"
+        );
+        let final_run = store.get(&run.id).await.unwrap();
+        assert_eq!(final_run.status, xvision_engine::eval::RunStatus::Cancelled);
     }
 }

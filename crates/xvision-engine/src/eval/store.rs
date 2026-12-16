@@ -36,6 +36,17 @@ pub struct RunStore {
     pool: SqlitePool,
 }
 
+/// Lightweight liveness record for an in-flight (`queued`/`running`) eval run.
+#[derive(Debug, Clone)]
+pub struct ActiveRunLiveness {
+    pub id: String,
+    pub mode: RunMode,
+    pub status: RunStatus,
+    pub started_at: DateTime<Utc>,
+    pub owner_pid: Option<u32>,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ListFilter {
     pub agent_id: Option<String>,
@@ -323,6 +334,9 @@ impl RunStore {
             .execute(&self.pool)
             .await
             .with_context(|| format!("insert eval_runs id={}", run.id))?;
+        if matches!(run.status, RunStatus::Queued | RunStatus::Running) {
+            let _ = self.touch_heartbeat(&run.id, std::process::id()).await;
+        }
         Ok(())
     }
 
@@ -359,11 +373,111 @@ impl RunStore {
         .await
         .context("begin running eval_run")?;
         if res.rows_affected() > 0 {
+            let _ = self.touch_heartbeat(id, std::process::id()).await;
             return Ok(true);
         }
 
         let status = self.status(id).await?;
-        Ok(matches!(status, RunStatus::Running))
+        if matches!(status, RunStatus::Running) {
+            let _ = self.touch_heartbeat(id, std::process::id()).await;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Record the owning OS PID and refresh `last_heartbeat_at` on an active
+    /// (`queued`/`running`) run. Tolerates pre-080 test DBs that lack the
+    /// liveness columns.
+    pub async fn touch_heartbeat(&self, id: &str, pid: u32) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "UPDATE eval_runs \
+             SET owner_pid = ?, last_heartbeat_at = ? \
+             WHERE id = ? AND status IN ('queued', 'running')",
+        )
+        .bind(i64::from(pid))
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if is_missing_column_error(&e) => Ok(()),
+            Err(e) => Err(e).context("touch eval_runs heartbeat"),
+        }
+    }
+
+    /// Directly set `owner_pid` and `last_heartbeat_at` for liveness tests.
+    pub async fn set_owner_liveness(
+        &self,
+        id: &str,
+        owner_pid: Option<u32>,
+        last_heartbeat_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        let res = sqlx::query(
+            "UPDATE eval_runs SET owner_pid = ?, last_heartbeat_at = ? WHERE id = ?",
+        )
+        .bind(owner_pid.map(i64::from))
+        .bind(last_heartbeat_at.map(|t| t.to_rfc3339()))
+        .bind(id)
+        .execute(&self.pool)
+        .await;
+        match res {
+            Ok(_) => Ok(()),
+            Err(e) if is_missing_column_error(&e) => Ok(()),
+            Err(e) => Err(e).context("set eval_runs owner liveness"),
+        }
+    }
+
+    /// List all `queued`/`running` runs with their process ownership and
+    /// heartbeat metadata for stale-run reconciliation.
+    pub async fn list_active_liveness(&self) -> Result<Vec<ActiveRunLiveness>> {
+        let res: std::result::Result<Vec<(String, String, String, String, Option<i64>, Option<String>)>, sqlx::Error> =
+            sqlx::query_as(
+                "SELECT id, mode, status, started_at, owner_pid, last_heartbeat_at \
+                 FROM eval_runs \
+                 WHERE status IN ('queued', 'running')",
+            )
+            .fetch_all(&self.pool)
+            .await;
+
+        let rows: Vec<(String, String, String, String, Option<i64>, Option<String>)> = match res {
+            Ok(r) => r,
+            Err(e) if is_missing_column_error(&e) => {
+                let fallback: Vec<(String, String, String, String)> = sqlx::query_as(
+                    "SELECT id, mode, status, started_at \
+                     FROM eval_runs \
+                     WHERE status IN ('queued', 'running')",
+                )
+                .fetch_all(&self.pool)
+                .await
+                .context("list active eval_runs (pre-080 fallback)")?;
+                fallback
+                    .into_iter()
+                    .map(|(id, mode, status, started_at)| (id, mode, status, started_at, None, None))
+                    .collect()
+            }
+            Err(e) => return Err(e).context("list active eval_runs liveness"),
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, mode_s, status_s, started_s, owner_pid, hb_s) in rows {
+            let mode = RunMode::parse(&mode_s)
+                .ok_or_else(|| anyhow::anyhow!("unknown eval_runs mode '{mode_s}'"))?;
+            let status = RunStatus::parse(&status_s)
+                .ok_or_else(|| anyhow::anyhow!("unknown eval_runs status '{status_s}'"))?;
+            let started_at = parse_ts(&started_s)?;
+            let last_heartbeat_at = hb_s.as_deref().and_then(|s| parse_ts(s).ok());
+            out.push(ActiveRunLiveness {
+                id,
+                mode,
+                status,
+                started_at,
+                owner_pid: owner_pid.and_then(|p| u32::try_from(p).ok()),
+                last_heartbeat_at,
+            });
+        }
+        Ok(out)
     }
 
     /// Persist live LLM token usage for an in-flight run. Executors call this
@@ -692,7 +806,11 @@ impl RunStore {
         .execute(&self.pool)
         .await
         .context("resume disconnected eval_run")?;
-        Ok(res.rows_affected() > 0)
+        if res.rows_affected() > 0 {
+            let _ = self.touch_heartbeat(id, std::process::id()).await;
+            return Ok(true);
+        }
+        Ok(false)
     }
     /// Overwrite `metrics_json` on a completed run. Called post-finalize when
     /// additional aggregations (e.g. inference cost) are computed after the

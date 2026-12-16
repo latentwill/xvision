@@ -759,7 +759,7 @@ mod tests {
     async fn shared_live_feed_hub_fans_out_single_upstream_to_two_subscribers() {
         let calls = Arc::new(AtomicUsize::new(0));
         // Gate delivery so both subscribers are registered before bars emit.
-        let (gate_tx, mut gate_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (gate_tx, gate_rx) = tokio::sync::mpsc::channel::<()>(1);
         struct GatedFetcher {
             calls: Arc<AtomicUsize>,
             gate: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<()>>>,
