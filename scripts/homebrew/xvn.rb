@@ -26,7 +26,7 @@ class Xvn < Formula
 
   on_linux do
     if Hardware::CPU.intel?
-      url "https://github.com/latentwill/xvision/releases/download/v0.41.0/xvn-x86_64-linux-musl.tar.gz"
+      url "https://github.com/latentwill/xvision/releases/download/v0.41.0/xvn-x86_64-linux-gnu.tar.gz"
       sha256 "REPLACE_WITH_ACTUAL_SHA256_LINUX"
     end
   end

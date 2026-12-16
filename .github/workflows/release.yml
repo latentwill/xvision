@@ -1,6 +1,6 @@
 name: release
 
-# Build native binaries for macOS (arm64 + x86_64), Linux (x86_64-musl), and
+# Build native binaries for macOS (arm64 + x86_64), Linux (x86_64-gnu), and
 # Windows (x86_64-msvc) on manual dispatch. Uploads tarballs + SHA256 checksums as
 # GitHub Release assets. Also uploads artifacts for manual smoke-testing before
 # publishing the release.
@@ -42,8 +42,8 @@ jobs:
             ext: ""
             archive: tar.gz
           - os: ubuntu-22.04
-            target: x86_64-unknown-linux-musl
-            artifact: xvn-x86_64-linux-musl
+            target: x86_64-unknown-linux-gnu
+            artifact: xvn-x86_64-linux-gnu
             ext: ""
             archive: tar.gz
           - os: windows-latest
@@ -82,17 +82,17 @@ jobs:
           targets: "${{ matrix.target }}"
 
       # ── platform-specific build deps ────────────────────────────────────
-      - name: Install Linux musl build deps
+      - name: Install Linux build deps
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            musl-tools \
             perl \
             make \
             cmake \
             clang \
             libclang-dev \
+            libssl-dev \
             pkg-config
           # libsqlite3-dev NOT needed — sqlx's "sqlite" feature already enables
           # sqlx-sqlite/bundled, which compiles libsqlite3 from source.
@@ -196,7 +196,7 @@ jobs:
 
           ARM64_SHA=$(get_sha "xvn-aarch64-apple-darwin")
           X86_SHA=$(get_sha "xvn-x86_64-apple-darwin")
-          LINUX_SHA=$(get_sha "xvn-x86_64-linux-musl")
+          LINUX_SHA=$(get_sha "xvn-x86_64-linux-gnu")
           WIN_SHA=$(get_sha "xvn-x86_64-windows-msvc")
 
           echo "arm64:  $ARM64_SHA"
