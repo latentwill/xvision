@@ -221,44 +221,71 @@ pub async fn indexed_strategy_ids_raw(db_path: &std::path::Path) -> Vec<String> 
 /// The dashboard logs and continues so users always get *some* search
 /// surface even if (say) a single strategy file is corrupt.
 pub async fn reindex_all(ctx: &ApiContext) {
-    // 1. Strategies — walk the filesystem strategy store.
+    let started = std::time::Instant::now();
+    let max_runs: i64 = std::env::var("XVN_SEARCH_REINDEX_RUN_LIMIT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    let mut strategy_count: usize = 0;
+    let mut run_count: usize = 0;
+    let mut finding_count: usize = 0;
+
+    // 1. Strategies — walk the filesystem strategy store, yielding periodically
+    // so background cold-start indexing never pegs CPU or starves live writers.
     let store = FilesystemStore::new(strategy_store_dir(&ctx.xvn_home));
     match store.list().await {
         Ok(ids) => {
-            for id in ids {
+            for (idx, id) in ids.into_iter().enumerate() {
                 match store.load(&id).await {
                     Ok(strategy) => {
                         if let Err(e) = upsert_strategy(ctx, &strategy).await {
                             tracing::warn!(error = %e, agent_id = %id, "reindex: upsert strategy failed");
+                        } else {
+                            strategy_count += 1;
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, agent_id = %id, "reindex: load strategy failed"),
+                }
+                if idx % 20 == 19 {
+                    tokio::task::yield_now().await;
                 }
             }
         }
         Err(e) => tracing::warn!(error = %e, "reindex: list strategies failed"),
     }
 
-    // 2. Runs (+ their findings) — paginate via RunStore::list with no
-    // filter, then walk per-run findings so the palette can resolve a
-    // finding row by keyword even though there's no incremental hook
-    // wired into the (not-yet-orchestrated) extraction path.
+    // 2. Runs (+ their findings) — bounded to the most recent `max_runs` rows
+    // with cooperative yielding so large historical DBs never spin at ~100% CPU
+    // or block live SQLite writers.
     let run_store = RunStore::new(ctx.db.clone());
-    match run_store.list(ListFilter::default()).await {
+    match run_store
+        .list(ListFilter {
+            limit: Some(max_runs),
+            ..Default::default()
+        })
+        .await
+    {
         Ok(runs) => {
-            for run in runs {
+            for (idx, run) in runs.into_iter().enumerate() {
                 if let Err(e) = upsert_run(ctx, &run).await {
                     tracing::warn!(error = %e, run_id = %run.id, "reindex: upsert run failed");
+                } else {
+                    run_count += 1;
                 }
                 match run_store.read_findings(&run.id).await {
                     Ok(findings) => {
                         for f in findings {
                             if let Err(e) = upsert_finding(ctx, &f).await {
                                 tracing::warn!(error = %e, finding_id = %f.id, "reindex: upsert finding failed");
+                            } else {
+                                finding_count += 1;
                             }
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, run_id = %run.id, "reindex: read findings failed"),
+                }
+                if idx % 10 == 9 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             }
         }
@@ -268,6 +295,14 @@ pub async fn reindex_all(ctx: &ApiContext) {
     // 3. Scenarios + actions — small static sets, just re-seed.
     upsert_scenarios(ctx).await;
     seed_actions(ctx).await;
+    tracing::info!(
+        target: "xvision::search",
+        strategies = strategy_count,
+        runs = run_count,
+        findings = finding_count,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[startup] fts_reindex_bg complete",
+    );
 }
 
 fn strategy_entry(strategy: &Strategy) -> IndexEntry {

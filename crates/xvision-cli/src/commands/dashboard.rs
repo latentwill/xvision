@@ -46,7 +46,12 @@ pub async fn run(cmd: DashboardCmd) -> anyhow::Result<()> {
                 .parse()
                 .with_context(|| format!("invalid --bind address: {}", args.bind))?;
             let home = crate::commands::home::resolve_xvn_home(args.home)?;
+            let phase = std::time::Instant::now();
             let state = xvision_dashboard::AppState::new(home).await?;
+            eprintln!(
+                "[startup] db_open complete ({}ms)",
+                phase.elapsed().as_millis()
+            );
             xvision_dashboard::serve(addr, state, args.autooptimizer_ipc_socket).await
         }
     }

@@ -1148,22 +1148,25 @@ pub async fn serve(
     state: AppState,
     autooptimizer_ipc_socket: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
+    let boot_started = std::time::Instant::now();
+
     // Run dashboard-owned migrations (dashboard_sessions, auth_audit).
+    let phase = std::time::Instant::now();
     state.run_dashboard_migrations().await?;
+    tracing::info!(
+        target: "xvision::dashboard",
+        elapsed_ms = phase.elapsed().as_millis() as u64,
+        "[startup] migrations complete",
+    );
 
-    // Cold-start the ⌘K index: walk the strategy store + run table, re-seed
-    // the static action set + canonical scenarios. Idempotent — every
-    // subsequent indexer hook just refreshes the row in place.
-    api_search::reindex_all(&state.api_context()).await;
-
-    // Sweep eval runs left in Queued/Running from a previous process.
-    // Background tasks die with the daemon, so without this the runs
-    // list shows phantom "Running" rows after every restart.
+    // Sweep eval runs left in Queued/Running from a previous process (while
+    // preserving active runs owned by live external `--mode fwd` CLI PIDs).
+    let phase = std::time::Instant::now();
     match api_eval::fail_orphan_runs(&state.api_context()).await {
         Ok(0) => {}
         Ok(n) => tracing::info!(
             target: "xvision::dashboard",
-            failed = n,
+            reconciled = n,
             "swept orphan eval runs at startup",
         ),
         Err(e) => tracing::warn!(
@@ -1189,7 +1192,13 @@ pub async fn serve(
             "failed to sweep orphan agent runs at startup",
         ),
     }
+    tracing::info!(
+        target: "xvision::dashboard",
+        elapsed_ms = phase.elapsed().as_millis() as u64,
+        "[startup] reconcile_stale_runs complete",
+    );
 
+    let phase = std::time::Instant::now();
     if let Err(e) = state.recover_cli_jobs().await {
         tracing::warn!(
             target: "xvision::dashboard",
@@ -1197,6 +1206,11 @@ pub async fn serve(
             "failed to recover cli jobs at startup",
         );
     }
+    tracing::info!(
+        target: "xvision::dashboard",
+        elapsed_ms = phase.elapsed().as_millis() as u64,
+        "[startup] recover_cli_jobs complete",
+    );
 
     // F-11 sub: spawn the retention janitor so the blob store at
     // `$xvn_home/agent_runs/blobs/` is bounded by TTL + max-bytes
@@ -1346,9 +1360,56 @@ pub async fn serve(
         );
     }
 
+    let bg_search_ctx = state.api_context();
+    let bg_reaper_ctx = state.api_context();
     let app = wrap_with_host_guard(wrap_with_auth(build_router(state), auth), host_guard);
-    tracing::info!(%addr, "xvision-dashboard listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(
+        target: "xvision::dashboard",
+        %addr,
+        boot_elapsed_ms = boot_started.elapsed().as_millis() as u64,
+        "[startup] bind complete — xvision-dashboard listening",
+    );
+
+    // Cold-start the ⌘K search index in a non-blocking background task AFTER
+    // the HTTP listener is already bound and serving `/api/health`, so large
+    // `~/.xvn` homes never block port binding or spin CPU on startup.
+    tokio::spawn(async move {
+        tracing::info!(target: "xvision::dashboard", "[startup] fts_index background task started");
+        api_search::reindex_all(&bg_search_ctx).await;
+    });
+
+    // Periodic 60-second stale-run reaper: detects external `--mode fwd`
+    // processes that crashed or any in-process live task whose heartbeat went
+    // stale, reconciling them cleanly to `disconnected`.
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await; // skip immediate tick (startup sweep just ran)
+        loop {
+            interval.tick().await;
+            match api_eval::reap_stale_runs(
+                &bg_reaper_ctx,
+                api_eval::DEFAULT_STALE_HEARTBEAT_SECS,
+                false,
+            )
+            .await
+            {
+                Ok(0) => {}
+                Ok(n) => tracing::warn!(
+                    target: "xvision::dashboard",
+                    reaped = n,
+                    "periodic stale-run reaper reconciled orphaned runs",
+                ),
+                Err(e) => tracing::warn!(
+                    target: "xvision::dashboard",
+                    error = %e,
+                    "periodic stale-run reaper error",
+                ),
+            }
+        }
+    });
+
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
