@@ -36,6 +36,7 @@
 //! Live + Backtest paths share the same observable shape for the
 //! no-op case (`fill_price = None`, `order_state = None`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -57,11 +58,22 @@ use xvision_observability::BrokerCallOutcome;
 pub struct RealBrokerFills {
     broker: Arc<dyn BrokerSurface>,
     obs: Option<ObsEmitter>,
+    /// Short per-run unique tag so concurrent strategies sharing one broker
+    /// account (e.g. Alpaca paper) never collide on `client_order_id` when
+    /// trading the same asset on the same bar timestamp.
+    instance_tag: String,
+    order_seq: AtomicU64,
 }
 
 impl RealBrokerFills {
     pub fn new(broker: Arc<dyn BrokerSurface>) -> Self {
-        Self { broker, obs: None }
+        let raw = uuid::Uuid::new_v4().simple().to_string();
+        Self {
+            broker,
+            obs: None,
+            instance_tag: raw[..8].to_string(),
+            order_seq: AtomicU64::new(1),
+        }
     }
 
     /// Attach an [`ObsEmitter`] so live fills are traced.
@@ -139,7 +151,15 @@ impl FillSink for RealBrokerFills {
             return rejected_no_fill(&req, BrokerErrorClass::Unknown, "size_non_positive".into());
         }
 
-        let idempotency_key = format!("live-{}-{}", req.asset, req.bar_ts.timestamp());
+        let seq = self.order_seq.fetch_add(1, Ordering::Relaxed);
+        let asset_clean = req.asset.replace('/', "");
+        let idempotency_key = format!(
+            "lv-{}-{}-{}-{}",
+            asset_clean,
+            req.bar_ts.timestamp(),
+            self.instance_tag,
+            seq,
+        );
         let order = OrderRequest {
             asset: req.asset.clone(),
             side,
@@ -415,7 +435,8 @@ fn rejected_no_fill(req: &FillRequest, class: BrokerErrorClass, reason: String) 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
     use async_trait::async_trait;
     use chrono::{TimeZone, Utc};

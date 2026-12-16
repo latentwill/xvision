@@ -429,7 +429,11 @@ impl AlpacaApi for ApacClientApi {
         use apca::api::v2::asset::Symbol as ApacSymbol;
         use apca::api::v2::position::Get;
 
-        let sym = ApacSymbol::Sym(symbol.to_string());
+        // Alpaca's `/v2/positions/{symbol}` endpoint strips the slash for
+        // crypto pairs (`BTC/USD` -> `BTCUSD`); passing `BTC/USD` hits a
+        // 2-segment path that returns HTTP 404 even when a long position exists.
+        let lookup = symbol.replace('/', "");
+        let sym = ApacSymbol::Sym(lookup);
         match self.client.issue::<Get>(&sym).await {
             Ok(pos) => Ok(Some(apca_position_to_plain(&pos))),
             Err(apca::RequestError::Endpoint(e)) => {

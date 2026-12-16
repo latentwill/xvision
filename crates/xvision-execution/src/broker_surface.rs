@@ -626,6 +626,7 @@ impl BrokerSurface for AlpacaPaperSurface {
         //    reaches the surface. The eval paper executor sizes
         //    crypto sells against the open long before this point in
         //    normal operation; this guard is the hard backstop.
+        let mut effective_size = req.size;
         let asset_is_crypto = is_alpaca_crypto(&req.asset);
         if asset_is_crypto && matches!(req.side, Side::Sell) {
             let current_position = self
@@ -641,17 +642,32 @@ impl BrokerSurface for AlpacaPaperSurface {
                     req.asset
                 );
             }
-            if req.size > current_position {
-                anyhow::bail!(
-                    "alpaca crypto broker_unsupported: sell size {} exceeds open long position {} for {} (would net into a short, which Alpaca crypto does not support)",
-                    req.size,
-                    current_position,
-                    req.asset
-                );
+            if effective_size > current_position {
+                if effective_size <= current_position * 1.02 {
+                    // Alpaca deducts crypto taker fees in base asset (~0.25%),
+                    // leaving held qty slightly below the gross entry fill qty.
+                    // Clamp to the actual broker position so closing the long
+                    // succeeds cleanly.
+                    tracing::info!(
+                        target: "xvision::alpaca",
+                        asset = %req.asset,
+                        requested_size = effective_size,
+                        current_position,
+                        "clamping crypto sell size to open broker position (fee-in-base dust)"
+                    );
+                    effective_size = current_position;
+                } else {
+                    anyhow::bail!(
+                        "alpaca crypto broker_unsupported: sell size {} exceeds open long position {} for {} (would net into a short, which Alpaca crypto does not support)",
+                        req.size,
+                        current_position,
+                        req.asset
+                    );
+                }
             }
         }
 
-        let notional = req.size * reference_price;
+        let notional = effective_size * reference_price;
         tracing::debug!(
             target: "xvision::alpaca",
             asset = %req.asset,
