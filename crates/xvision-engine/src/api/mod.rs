@@ -401,6 +401,10 @@ pub struct ApiContext {
     /// `AppState::api_context()` overrides this with the real gate backed
     /// by the `SafetyManager` singleton via `with_safety_gate`.
     pub safety_gate: crate::safety::SafetyGate,
+    /// Process-wide shared live market-data broadcast hub so concurrent
+    /// forward-test runs on the same `(venue, asset, granularity)` share one
+    /// upstream WebSocket/REST feed instead of opening duplicate connections.
+    pub live_feed_hub: Arc<crate::eval::executor::SharedLiveFeedHub>,
 }
 
 // `AlpacaBarsFetcher` doesn't derive Debug (it holds a reqwest::Client
@@ -627,6 +631,7 @@ impl ApiContext {
             finalize_writer,
             memory_recorder: None,
             safety_gate: crate::safety::SafetyGate::allow_all(),
+            live_feed_hub: Arc::new(crate::eval::executor::SharedLiveFeedHub::new()),
         }
     }
 

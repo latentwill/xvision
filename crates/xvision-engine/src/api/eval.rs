@@ -5093,65 +5093,109 @@ async fn build_live_executor(
         let asset_sym = asset_sym
             .map_err(|e| ApiError::Validation(format!("live_config asset '{asset}': {e}")))?;
         let stream = if uses_alpaca_data {
-            // Retry WebSocket subscription with exponential backoff.
-            // Transient connect failures are expected here: Alpaca free
-            // tier allows 1 concurrent WS connection and a prior run may hold it (HTTP 406 "connection limit
-            // exceeded"), and other transient transport errors occur
-            // during Alpaca incidents. Retry any error up to 3 times
-            // with 5s / 10s backoff before failing the launch.
-            let mut ws = None;
-            let mut last_err = String::new();
-            for attempt in 0u32..3u32 {
-                match live_client.subscribe_bars(&asset, granularity).await {
-                    Ok(sub) => {
-                        ws = Some(sub);
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = e.to_string();
-                        if attempt < 2 {
-                            let wait = std::time::Duration::from_secs(5 * 2u64.pow(attempt));
-                            tracing::warn!(
-                                target: "xvision_engine::live",
-                                asset = %asset,
-                                attempt = attempt + 1,
-                                wait_secs = wait.as_secs(),
-                                error = %last_err,
-                                "Alpaca WS subscribe failed — retrying after backoff. \
-                                 For HTTP 406: close any other market-data subscriptions or \
-                                 wait for the stale connection to time out."
-                            );
-                            tokio::time::sleep(wait).await;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
-            let ws = ws.ok_or_else(|| {
-                ApiError::Validation(format!("subscribe Alpaca live bars for {asset}: {last_err}"))
-            })?;
-            let poll = AlpacaLivePoll::new(
-                production_fetcher(data_base_url.clone(), key_id.clone(), secret.clone()),
-                asset.clone(),
-                granularity,
-            );
+            // Load historical warmup bars first so both shared-hub subscribers
+            // and fresh upstream pollers have identical warmup context and can
+            // seed the poll cursor to the last closed warmup bar.
             let warmup_fetcher = xvision_data::alpaca::AlpacaBarsFetcher::new(
                 data_base_url.clone(),
                 key_id.clone(),
                 secret.clone(),
             );
-            crate::eval::executor::LiveStream::new_with_warmup_and_fetcher(
-                ctx,
-                &asset,
-                granularity,
-                warmup_bars,
-                ws,
-                poll,
-                Some(&warmup_fetcher),
-            )
-            .await
-            .map_err(|e| ApiError::Validation(format!("build LiveStream for {asset}: {e}")))?
+            let warmup = if warmup_bars == 0 {
+                Vec::new()
+            } else {
+                crate::eval::bars::load_warmup_window_with_fetcher(
+                    ctx,
+                    &asset,
+                    granularity,
+                    chrono::Utc::now(),
+                    warmup_bars,
+                    Some(&warmup_fetcher),
+                )
+                .await
+                .map_err(|e| ApiError::Validation(format!("warmup fetch for {asset}: {e:?}")))?
+            };
+
+            if let Some(rx) = ctx
+                .live_feed_hub
+                .subscribe_existing("alpaca", &asset, granularity)
+                .await
+            {
+                tracing::info!(
+                    target: "xvision_engine::live",
+                    asset = %asset,
+                    granularity = ?granularity,
+                    "Attached to existing SharedLiveFeedHub upstream for Alpaca live bars"
+                );
+                crate::eval::executor::LiveStream::new_broadcast(warmup, rx)
+            } else {
+                // Try Alpaca WS first. On HTTP 406 ("connection limit exceeded"
+                // on Alpaca's 1-WS-per-key tier) immediately fall back to REST
+                // polling rather than blocking 15s or failing the run launch.
+                let mut ws = None;
+                let mut last_err = String::new();
+                for attempt in 0u32..2u32 {
+                    match live_client.subscribe_bars(&asset, granularity).await {
+                        Ok(sub) => {
+                            ws = Some(sub);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e.to_string();
+                            let err_lc = last_err.to_ascii_lowercase();
+                            let is_conn_limit =
+                                err_lc.contains("406") || err_lc.contains("connection limit");
+                            if is_conn_limit {
+                                tracing::warn!(
+                                    target: "xvision_engine::live",
+                                    asset = %asset,
+                                    error = %last_err,
+                                    "Alpaca WS connection limit (406) reached; falling back immediately to REST polling"
+                                );
+                                break;
+                            }
+                            if attempt == 0 {
+                                tracing::warn!(
+                                    target: "xvision_engine::live",
+                                    asset = %asset,
+                                    attempt = attempt + 1,
+                                    error = %last_err,
+                                    "Alpaca WS subscribe failed — retrying once after 2s before REST poll fallback"
+                                );
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                        }
+                    }
+                }
+                let mut poll = AlpacaLivePoll::new(
+                    production_fetcher(data_base_url.clone(), key_id.clone(), secret.clone()),
+                    asset.clone(),
+                    granularity,
+                );
+                if let Some(last_warmup) = warmup.last() {
+                    poll.set_last_delivered(last_warmup.timestamp);
+                }
+                let upstream = match ws {
+                    Some(sub) => {
+                        crate::eval::executor::LiveStream::new_ws_and_poll(Vec::new(), sub, poll)
+                    }
+                    None => {
+                        tracing::info!(
+                            target: "xvision_engine::live",
+                            asset = %asset,
+                            granularity = ?granularity,
+                            ws_error = %last_err,
+                            "Starting Alpaca live feed in REST poll-only mode"
+                        );
+                        crate::eval::executor::LiveStream::new_poll_only(Vec::new(), poll)
+                    }
+                };
+                let rx = ctx
+                    .live_feed_hub
+                    .publish_or_subscribe("alpaca", &asset, granularity, upstream)
+                    .await;
+                crate::eval::executor::LiveStream::new_broadcast(warmup, rx)
+            }
         } else if venue == LiveVenue::ByrealSpot {
             // Byreal spot: live marks from byreal-cli token price, warmup
             // from HlBarFetcher (Hyperliquid public candles — Byreal tokens

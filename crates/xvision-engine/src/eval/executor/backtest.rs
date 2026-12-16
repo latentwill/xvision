@@ -4562,13 +4562,12 @@ impl Executor {
                 }
                 // Push warmup bars through this asset's isolated filter hook so
                 // its indicator engine accumulates the bars it needs to exit
-                // the Warming state. Must run BEFORE hist.extend() which
-                // consumes `bars`.
-                if strategy.decision_mode != DecisionMode::Mechanistic {
-                    if let Some(hook) = filter_hooks.get_mut(&asset) {
-                        for bar in &bars {
-                            hook.evaluate_resampled(bar, false);
-                        }
+                // the Warming state (including DecisionMode::Mechanistic, which
+                // checks `hook.mechanistic_ready()` on every live bar!). Must
+                // run BEFORE hist.extend() which consumes `bars`.
+                if let Some(hook) = filter_hooks.get_mut(&asset) {
+                    for bar in &bars {
+                        hook.evaluate_resampled(bar, false);
                     }
                 }
                 if let Some(eval) = rule_evaluators.get_mut(&asset) {
@@ -4743,9 +4742,51 @@ impl Executor {
             // sub-streams have closed. A lagging or closed sub-stream does
             // not stop the merged stream (§4 item 4); `select_all` drops a
             // closed sub-stream and keeps yielding from the live ones.
-            let (asset_sym, bar) = match runtime.bar_source.next_tagged().await {
-                Some(tagged) => tagged,
-                None => break,
+            //
+            // Poll liveness/cancellation/time-limit on a 5s wake timer while
+            // waiting between bars so long cadences (15m / 1h / 4h) react
+            // promptly to SIGTERM/cancel/flatten/time_limit_secs instead of
+            // blocking until the next bar close.
+            enum LiveWaitOutcome {
+                Bar(super::TaggedBar),
+                CheckControl,
+                End,
+            }
+            let wait_outcome = loop {
+                tokio::select! {
+                    maybe_tagged = runtime.bar_source.next_tagged() => {
+                        match maybe_tagged {
+                            Some(tagged) => break LiveWaitOutcome::Bar(tagged),
+                            None => break LiveWaitOutcome::End,
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                        if store.is_terminal(&run.id).await? || store.flatten_requested(&run.id).await? {
+                            break LiveWaitOutcome::CheckControl;
+                        }
+                        if let Some(stop) = live_stop_reason(
+                            &stop_policy,
+                            live_bar_count,
+                            decision_idx,
+                            n_trades,
+                            run_started,
+                        ) {
+                            tracing::info!(
+                                run_id = %run.id,
+                                reason = %stop,
+                                live_bar_count,
+                                decision_idx,
+                                "live run reached stop policy while awaiting next bar"
+                            );
+                            break LiveWaitOutcome::End;
+                        }
+                    }
+                }
+            };
+            let (asset_sym, bar) = match wait_outcome {
+                LiveWaitOutcome::Bar(tagged) => tagged,
+                LiveWaitOutcome::CheckControl => continue,
+                LiveWaitOutcome::End => break,
             };
             // Venue-symbol string for this asset (e.g. "BTC/USD"). Resolved
             // from the pre-built map for the active set; an asset the stream

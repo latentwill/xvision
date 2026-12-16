@@ -42,14 +42,17 @@
 //! provided by [`MultiLiveStream`], which owns one [`LiveStream`] per
 //! active asset and merges their bar streams.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, BoxStream, SelectAll};
 use futures::{Stream, StreamExt};
 use thiserror::Error;
+use tokio::sync::{broadcast, Mutex};
 use xvision_core::market::Ohlcv;
 use xvision_core::trading::AssetSymbol;
 use xvision_data::alpaca::{BarGranularity, MarketBar};
@@ -63,23 +66,32 @@ use crate::eval::executor::traits::BarSource;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveStreamState {
     Warmup,
+    Broadcast,
     WebsocketLive,
     PollFallback,
     Closed,
 }
 
-const POLL_MAX_CONSECUTIVE_FAILURES: u32 = 5;
-const POLL_RETRY_BASE_DELAY_MS: u64 = 100;
-const POLL_RETRY_MAX_DELAY_MS: u64 = 2_000;
+const POLL_MAX_CONSECUTIVE_FAILURES_PROD: u32 = 12;
+const POLL_RETRY_BASE_DELAY_MS_PROD: u64 = 1_000;
+const POLL_RETRY_MAX_DELAY_MS_PROD: u64 = 60_000;
 
-/// Live [`BarSource`] composing warmup + websocket + polling.
+const POLL_MAX_CONSECUTIVE_FAILURES_TEST: u32 = 5;
+const POLL_RETRY_BASE_DELAY_MS_TEST: u64 = 100;
+const POLL_RETRY_MAX_DELAY_MS_TEST: u64 = 2_000;
+
+/// Live [`BarSource`] composing warmup + websocket/broadcast + polling.
 pub struct LiveStream {
     warmup: VecDeque<Ohlcv>,
+    broadcast_rx: Option<broadcast::Receiver<Ohlcv>>,
     ws: Option<BarSubscription>,
     poll: Option<AlpacaLivePoll>,
     state: LiveStreamState,
     last_yielded_ts: Option<DateTime<Utc>>,
     poll_failures: u32,
+    max_poll_failures: u32,
+    poll_retry_base_ms: u64,
+    poll_retry_max_ms: u64,
 }
 
 /// Errors returned by [`LiveStream::new_with_warmup`]. The warmup
@@ -120,7 +132,7 @@ impl LiveStream {
         granularity: BarGranularity,
         warmup_bars: u32,
         ws: BarSubscription,
-        poll: AlpacaLivePoll,
+        mut poll: AlpacaLivePoll,
         alpaca_fetcher: Option<&xvision_data::alpaca::AlpacaBarsFetcher>,
     ) -> Result<Self, LiveStreamError> {
         let now = Utc::now();
@@ -128,8 +140,12 @@ impl LiveStream {
             load_warmup_window_with_fetcher(ctx, asset, granularity, now, warmup_bars, alpaca_fetcher)
                 .await
                 .map_err(|e| LiveStreamError::Warmup(format!("{e:?}")))?;
+        if let Some(last) = warmup.last() {
+            poll.set_last_delivered(last.timestamp);
+        }
         Ok(Self {
             warmup: warmup.into(),
+            broadcast_rx: None,
             ws: Some(ws),
             poll: Some(poll),
             state: if warmup_bars == 0 {
@@ -139,7 +155,55 @@ impl LiveStream {
             },
             last_yielded_ts: None,
             poll_failures: 0,
+            max_poll_failures: POLL_MAX_CONSECUTIVE_FAILURES_PROD,
+            poll_retry_base_ms: POLL_RETRY_BASE_DELAY_MS_PROD,
+            poll_retry_max_ms: POLL_RETRY_MAX_DELAY_MS_PROD,
         })
+    }
+
+    /// Build a websocket + polling `LiveStream` from a pre-fetched warmup buffer.
+    pub fn new_ws_and_poll(warmup: Vec<Ohlcv>, ws: BarSubscription, poll: AlpacaLivePoll) -> Self {
+        let starts_in_warmup = !warmup.is_empty();
+        Self {
+            warmup: warmup.into(),
+            broadcast_rx: None,
+            ws: Some(ws),
+            poll: Some(poll),
+            state: if starts_in_warmup {
+                LiveStreamState::Warmup
+            } else {
+                LiveStreamState::WebsocketLive
+            },
+            last_yielded_ts: None,
+            poll_failures: 0,
+            max_poll_failures: POLL_MAX_CONSECUTIVE_FAILURES_PROD,
+            poll_retry_base_ms: POLL_RETRY_BASE_DELAY_MS_PROD,
+            poll_retry_max_ms: POLL_RETRY_MAX_DELAY_MS_PROD,
+        }
+    }
+
+    /// Build a broadcast-backed `LiveStream` subscribed to an in-process
+    /// [`SharedLiveFeedHub`] upstream pump. Warmup bars are drained via
+    /// [`Self::take_warmup`]; live bars arrive from `rx` with timestamp dedup.
+    pub fn new_broadcast(warmup: Vec<Ohlcv>, rx: broadcast::Receiver<Ohlcv>) -> Self {
+        let starts_in_warmup = !warmup.is_empty();
+        let last_warmup_ts = warmup.last().map(|b| b.timestamp);
+        Self {
+            warmup: warmup.into(),
+            broadcast_rx: Some(rx),
+            ws: None,
+            poll: None,
+            state: if starts_in_warmup {
+                LiveStreamState::Warmup
+            } else {
+                LiveStreamState::Broadcast
+            },
+            last_yielded_ts: last_warmup_ts,
+            poll_failures: 0,
+            max_poll_failures: POLL_MAX_CONSECUTIVE_FAILURES_PROD,
+            poll_retry_base_ms: POLL_RETRY_BASE_DELAY_MS_PROD,
+            poll_retry_max_ms: POLL_RETRY_MAX_DELAY_MS_PROD,
+        }
     }
 
     /// Test-only: build a [`LiveStream`] from a pre-loaded warmup
@@ -152,6 +216,7 @@ impl LiveStream {
         let starts_in_warmup = !warmup.is_empty();
         Self {
             warmup: warmup.into(),
+            broadcast_rx: None,
             ws: Some(ws),
             poll: Some(poll),
             state: if starts_in_warmup {
@@ -161,6 +226,9 @@ impl LiveStream {
             },
             last_yielded_ts: None,
             poll_failures: 0,
+            max_poll_failures: POLL_MAX_CONSECUTIVE_FAILURES_TEST,
+            poll_retry_base_ms: POLL_RETRY_BASE_DELAY_MS_TEST,
+            poll_retry_max_ms: POLL_RETRY_MAX_DELAY_MS_TEST,
         }
     }
 
@@ -174,6 +242,7 @@ impl LiveStream {
         let starts_in_warmup = !warmup.is_empty();
         Self {
             warmup: warmup.into(),
+            broadcast_rx: None,
             ws: None,
             poll: Some(poll),
             state: if starts_in_warmup {
@@ -183,6 +252,9 @@ impl LiveStream {
             },
             last_yielded_ts: None,
             poll_failures: 0,
+            max_poll_failures: POLL_MAX_CONSECUTIVE_FAILURES_PROD,
+            poll_retry_base_ms: POLL_RETRY_BASE_DELAY_MS_PROD,
+            poll_retry_max_ms: POLL_RETRY_MAX_DELAY_MS_PROD,
         }
     }
 
@@ -192,13 +264,25 @@ impl LiveStream {
         self.last_yielded_ts
     }
 
+    fn post_warmup_state(&self) -> LiveStreamState {
+        if self.broadcast_rx.is_some() {
+            LiveStreamState::Broadcast
+        } else if self.ws.is_some() {
+            LiveStreamState::WebsocketLive
+        } else if self.poll.is_some() {
+            LiveStreamState::PollFallback
+        } else {
+            LiveStreamState::Closed
+        }
+    }
+
     /// Drain historical warmup bars without yielding them as live
     /// decisions. The live executor uses these bars only as
     /// `bar_history` context for the first tradable websocket/poll bar.
     pub fn take_warmup(&mut self) -> Vec<Ohlcv> {
         let warmup = self.warmup.drain(..).collect();
         if self.state == LiveStreamState::Warmup {
-            self.state = LiveStreamState::WebsocketLive;
+            self.state = self.post_warmup_state();
         }
         warmup
     }
@@ -211,11 +295,46 @@ impl BarSource for LiveStream {
             match self.state {
                 LiveStreamState::Warmup => {
                     self.warmup.clear();
-                    self.state = LiveStreamState::WebsocketLive;
+                    self.state = self.post_warmup_state();
                     tracing::info!(
                         target: "xvision_engine::live_source",
-                        "LiveStream: warmup drained, entering websocket live"
+                        next_state = ?self.state,
+                        "LiveStream: warmup drained, entering live feed"
                     );
+                }
+                LiveStreamState::Broadcast => {
+                    let rx = match self.broadcast_rx.as_mut() {
+                        Some(rx) => rx,
+                        None => {
+                            self.state = LiveStreamState::Closed;
+                            continue;
+                        }
+                    };
+                    match rx.recv().await {
+                        Ok(ohlcv) => {
+                            if self.last_yielded_ts.is_some_and(|prev| ohlcv.timestamp <= prev) {
+                                continue;
+                            }
+                            self.last_yielded_ts = Some(ohlcv.timestamp);
+                            return Some(ohlcv);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                target: "xvision_engine::live_source",
+                                skipped,
+                                "LiveStream: shared broadcast subscriber lagged; continuing"
+                            );
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            tracing::info!(
+                                target: "xvision_engine::live_source",
+                                "LiveStream: shared broadcast feed closed"
+                            );
+                            self.broadcast_rx = None;
+                            self.state = LiveStreamState::Closed;
+                        }
+                    }
                 }
                 LiveStreamState::WebsocketLive => {
                     let ws = match self.ws.as_mut() {
@@ -293,24 +412,37 @@ impl BarSource for LiveStream {
                             // tests get a deterministic terminator.
                             self.state = LiveStreamState::Closed;
                         }
+                        Err(AlpacaPollError::RateLimited { retry_after_secs }) => {
+                            let delay_secs = retry_after_secs.clamp(2, 60);
+                            tracing::warn!(
+                                target: "xvision_engine::live_source",
+                                retry_after_secs,
+                                delay_secs,
+                                "LiveStream: polling rate limited (HTTP 429); backing off without closing"
+                            );
+                            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                        }
                         Err(e) if matches!(&e, AlpacaPollError::Network(_)) => {
                             self.poll_failures = self.poll_failures.saturating_add(1);
-                            if self.poll_failures >= POLL_MAX_CONSECUTIVE_FAILURES {
+                            if self.poll_failures >= self.max_poll_failures {
                                 tracing::error!(
                                     target: "xvision_engine::live_source",
                                     failures = self.poll_failures,
+                                    max_failures = self.max_poll_failures,
                                     error = %e,
                                     "LiveStream: polling fallback exceeded retry budget; closing stream"
                                 );
                                 self.state = LiveStreamState::Closed;
                             } else {
-                                let exponent = self.poll_failures.saturating_sub(1).min(4);
-                                let delay_ms = POLL_RETRY_BASE_DELAY_MS
+                                let exponent = self.poll_failures.saturating_sub(1).min(6);
+                                let delay_ms = self
+                                    .poll_retry_base_ms
                                     .saturating_mul(1u64 << exponent)
-                                    .min(POLL_RETRY_MAX_DELAY_MS);
+                                    .min(self.poll_retry_max_ms);
                                 tracing::warn!(
                                     target: "xvision_engine::live_source",
                                     failures = self.poll_failures,
+                                    max_failures = self.max_poll_failures,
                                     delay_ms,
                                     error = %e,
                                     "LiveStream: transient polling error; retrying"
@@ -459,4 +591,254 @@ fn tag_stream(asset: AssetSymbol, stream: LiveStream) -> BoxStream<'static, Tagg
     });
     let s: Pin<Box<dyn Stream<Item = TaggedBar> + Send>> = Box::pin(s);
     s
+}
+
+// ---------------------------------------------------------------------------
+// SharedLiveFeedHub — per-(venue, asset, granularity) broadcast fan-out
+// ---------------------------------------------------------------------------
+
+type FeedKey = (String, String, BarGranularity);
+
+/// In-process fan-out hub so N concurrent forward-test runs in the same daemon
+/// share **one** upstream `(venue, asset, granularity)` WebSocket or REST
+/// poller instead of opening N duplicate connections/pollers.
+///
+/// When the last subscriber drops, the background pump exits cleanly and
+/// removes its map entry so idle feeds do not leak tasks or sockets.
+pub struct SharedLiveFeedHub {
+    feeds: Arc<Mutex<HashMap<FeedKey, (u64, broadcast::Sender<Ohlcv>)>>>,
+    next_gen: AtomicU64,
+}
+
+impl Default for SharedLiveFeedHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedLiveFeedHub {
+    pub fn new() -> Self {
+        Self {
+            feeds: Arc::new(Mutex::new(HashMap::new())),
+            next_gen: AtomicU64::new(1),
+        }
+    }
+
+    /// Subscribe to an already-active upstream feed for `(venue, asset, granularity)`.
+    pub async fn subscribe_existing(
+        &self,
+        venue: &str,
+        asset: &str,
+        granularity: BarGranularity,
+    ) -> Option<broadcast::Receiver<Ohlcv>> {
+        let key = (venue.to_owned(), asset.to_owned(), granularity);
+        let guard = self.feeds.lock().await;
+        guard.get(&key).and_then(|(_, tx)| {
+            if tx.receiver_count() > 0 {
+                Some(tx.subscribe())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Publish `upstream` under `(venue, asset, granularity)` and return a
+    /// subscriber receiver. If another concurrent launch beat us to registering
+    /// an active feed for the same key, drops `upstream` and subscribes to the
+    /// existing feed instead.
+    pub async fn publish_or_subscribe(
+        &self,
+        venue: &str,
+        asset: &str,
+        granularity: BarGranularity,
+        mut upstream: LiveStream,
+    ) -> broadcast::Receiver<Ohlcv> {
+        let key = (venue.to_owned(), asset.to_owned(), granularity);
+        let mut guard = self.feeds.lock().await;
+        if let Some((_, existing_tx)) = guard.get(&key) {
+            if existing_tx.receiver_count() > 0 {
+                return existing_tx.subscribe();
+            }
+        }
+        let gen_id = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = broadcast::channel::<Ohlcv>(256);
+        guard.insert(key.clone(), (gen_id, tx.clone()));
+        drop(guard);
+
+        // Drain any warmup bars from the upstream handle — each subscriber
+        // holds its own warmup buffer.
+        let _ = upstream.take_warmup();
+        let feeds = Arc::clone(&self.feeds);
+        tokio::spawn(async move {
+            tracing::info!(
+                target: "xvision_engine::live_source",
+                venue = %key.0,
+                asset = %key.1,
+                granularity = ?key.2,
+                gen_id,
+                "SharedLiveFeedHub: started shared upstream pump"
+            );
+            while let Some(bar) = upstream.next_bar().await {
+                if tx.send(bar).is_err() {
+                    let mut guard = feeds.lock().await;
+                    if guard.get(&key).is_some_and(|(g, cur)| *g == gen_id && cur.receiver_count() == 0) {
+                        guard.remove(&key);
+                        break;
+                    }
+                }
+            }
+            let mut guard = feeds.lock().await;
+            if guard.get(&key).is_some_and(|(g, _)| *g == gen_id) {
+                guard.remove(&key);
+            }
+            tracing::info!(
+                target: "xvision_engine::live_source",
+                venue = %key.0,
+                asset = %key.1,
+                granularity = ?key.2,
+                gen_id,
+                "SharedLiveFeedHub: stopped shared upstream pump"
+            );
+        });
+        rx
+    }
+
+    /// Number of currently active shared upstream pumps (for diagnostics/tests).
+    pub async fn active_feed_count(&self) -> usize {
+        self.feeds.lock().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use xvision_data::alpaca_live_poll::LivePollFetcher;
+
+    struct CountingPollFetcher {
+        calls: Arc<AtomicUsize>,
+        batches: std::sync::Mutex<Vec<Result<Vec<MarketBar>, AlpacaPollError>>>,
+    }
+
+    #[async_trait]
+    impl LivePollFetcher for CountingPollFetcher {
+        async fn fetch_window(
+            &self,
+            _asset: &str,
+            _granularity: BarGranularity,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+        ) -> Result<Vec<MarketBar>, AlpacaPollError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut guard = self.batches.lock().expect("batches lock");
+            if guard.is_empty() {
+                Err(AlpacaPollError::Empty)
+            } else {
+                guard.remove(0)
+            }
+        }
+    }
+
+    fn make_bar(ts_secs: i64, close: f64) -> MarketBar {
+        MarketBar {
+            timestamp: DateTime::from_timestamp(ts_secs, 0).expect("valid ts"),
+            open: close,
+            high: close + 1.0,
+            low: close - 1.0,
+            close,
+            volume: 10.0,
+            funding_rate_8h: None,
+            open_interest: None,
+            mark_price: None,
+            mark_index_basis: None,
+            long_short_ratio: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_live_feed_hub_fans_out_single_upstream_to_two_subscribers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        // Gate delivery so both subscribers are registered before bars emit.
+        let (gate_tx, mut gate_rx) = tokio::sync::mpsc::channel::<()>(1);
+        struct GatedFetcher {
+            calls: Arc<AtomicUsize>,
+            gate: tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<()>>>,
+            bars: std::sync::Mutex<Vec<MarketBar>>,
+        }
+        #[async_trait]
+        impl LivePollFetcher for GatedFetcher {
+            async fn fetch_window(
+                &self,
+                _asset: &str,
+                _granularity: BarGranularity,
+                _start: DateTime<Utc>,
+                _end: DateTime<Utc>,
+            ) -> Result<Vec<MarketBar>, AlpacaPollError> {
+                if let Some(mut rx) = self.gate.lock().await.take() {
+                    let _ = rx.recv().await;
+                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut guard = self.bars.lock().expect("bars lock");
+                if guard.is_empty() {
+                    Err(AlpacaPollError::Empty)
+                } else {
+                    Ok(vec![guard.remove(0)])
+                }
+            }
+        }
+
+        let fetcher = Arc::new(GatedFetcher {
+            calls: Arc::clone(&calls),
+            gate: tokio::sync::Mutex::new(Some(gate_rx)),
+            bars: std::sync::Mutex::new(vec![make_bar(1_700_000_000, 100.0), make_bar(1_700_000_300, 105.0)]),
+        });
+        let poll = AlpacaLivePoll::new(fetcher, "BTC/USD".into(), BarGranularity::Minute5)
+            .with_poll_interval(std::time::Duration::ZERO);
+        let upstream = LiveStream::new_poll_only(vec![], poll);
+
+        let hub = SharedLiveFeedHub::new();
+        let rx1 = hub
+            .publish_or_subscribe("alpaca", "BTC/USD", BarGranularity::Minute5, upstream)
+            .await;
+        let rx2 = hub
+            .subscribe_existing("alpaca", "BTC/USD", BarGranularity::Minute5)
+            .await
+            .expect("second subscriber should attach to existing feed");
+        assert_eq!(hub.active_feed_count().await, 1);
+
+        let mut s1 = LiveStream::new_broadcast(vec![], rx1);
+        let mut s2 = LiveStream::new_broadcast(vec![], rx2);
+
+        // Release upstream pump.
+        let _ = gate_tx.send(()).await;
+
+        let b1_a = s1.next_bar().await.expect("sub1 bar1");
+        let b2_a = s2.next_bar().await.expect("sub2 bar1");
+        let b1_b = s1.next_bar().await.expect("sub1 bar2");
+        let b2_b = s2.next_bar().await.expect("sub2 bar2");
+        assert_eq!(b1_a.close, 100.0);
+        assert_eq!(b2_a.close, 100.0);
+        assert_eq!(b1_b.close, 105.0);
+        assert_eq!(b2_b.close, 105.0);
+        // Only one upstream fetcher ran (2 bars + 1 terminal Empty = 3 calls).
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn live_stream_rate_limited_does_not_close_stream() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher = Arc::new(CountingPollFetcher {
+            calls: Arc::clone(&calls),
+            batches: std::sync::Mutex::new(vec![
+                Err(AlpacaPollError::RateLimited { retry_after_secs: 0 }),
+                Ok(vec![make_bar(1_700_000_000, 42.0)]),
+            ]),
+        });
+        let poll = AlpacaLivePoll::new(fetcher, "BTC/USD".into(), BarGranularity::Minute5)
+            .with_poll_interval(std::time::Duration::ZERO);
+        let mut stream = LiveStream::new_poll_only(vec![], poll);
+        let bar = stream.next_bar().await.expect("should recover after 429");
+        assert_eq!(bar.close, 42.0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 }

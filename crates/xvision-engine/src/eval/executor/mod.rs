@@ -54,7 +54,7 @@ use crate::tools::ToolRegistry;
 pub use attest_hook::{clamp_every_n, is_attest_boundary, AttestHook, AttestSummary, NoopAttestHook};
 pub use backtest::Executor;
 pub use live_session::LiveSessionTracker;
-pub use live_source::{LiveStream, LiveStreamError, MultiLiveStream, TaggedBar};
+pub use live_source::{LiveStream, LiveStreamError, MultiLiveStream, SharedLiveFeedHub, TaggedBar};
 pub use real_broker_fills::RealBrokerFills;
 pub use trace_types::{
     AggressorSide, DecisionTrace, FeeSource, FillBranch, FillTrace, ToolCall, DECISIONS_SCHEMA_VERSION,

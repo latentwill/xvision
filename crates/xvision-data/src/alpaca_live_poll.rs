@@ -64,6 +64,10 @@ pub struct AlpacaLivePoll {
     /// granularity in seconds; tests can shrink this via
     /// [`AlpacaLivePoll::with_poll_interval`].
     poll_interval: std::time::Duration,
+    /// Consecutive empty polls where a newly closed bar was expected but not
+    /// yet indexed by Alpaca. Drives gentle short retry backoff (5s -> 30s)
+    /// rather than sleeping a full bar period (e.g. 4 hours).
+    empty_polls: u32,
 }
 
 impl AlpacaLivePoll {
@@ -76,6 +80,7 @@ impl AlpacaLivePoll {
             last_delivered: None,
             queued: std::collections::VecDeque::new(),
             poll_interval,
+            empty_polls: 0,
         }
     }
 
@@ -107,17 +112,61 @@ impl AlpacaLivePoll {
                 // Else: dedup — drop and keep draining.
             }
 
-            let end = completed_bar_end(Utc::now(), self.granularity);
-            let span_secs = (self.granularity.seconds().max(1) as i64) * 4;
+            let period_secs = self.granularity.seconds().max(1) as i64;
+            let now = Utc::now();
+            let end = completed_bar_end(now, self.granularity);
+            let latest_closed_open = end - chrono::Duration::seconds(period_secs);
+            let span_secs = period_secs * 4;
             let start = self
                 .last_delivered
                 .map(|ts| ts + chrono::Duration::seconds(1))
                 .unwrap_or_else(|| end - chrono::Duration::seconds(span_secs));
 
-            let mut bars = self
+            // Guard against querying Alpaca when the latest closed bar was
+            // already delivered or `start >= end` (which triggers HTTP 400
+            // Bad Request on Alpaca's historical bars endpoint).
+            if self.last_delivered.is_some_and(|ts| ts >= latest_closed_open) || start >= end {
+                if self.poll_interval.is_zero() {
+                    return Err(AlpacaPollError::Empty);
+                }
+                let next_bar_close = end + chrono::Duration::seconds(period_secs);
+                let sleep_dur = duration_until_next_close(&self.asset, self.granularity, now, next_bar_close);
+                tracing::debug!(
+                    target: "xvision_data::alpaca_live_poll",
+                    asset = %self.asset,
+                    last_delivered = ?self.last_delivered,
+                    latest_closed_open = %latest_closed_open,
+                    end = %end,
+                    sleep_secs = sleep_dur.as_secs_f64(),
+                    "alpaca live poll: latest closed bar already delivered; sleeping until next bar close"
+                );
+                tokio::time::sleep(sleep_dur).await;
+                continue;
+            }
+
+            let mut bars = match self
                 .fetcher
                 .fetch_window(&self.asset, self.granularity, start, end)
-                .await?;
+                .await
+            {
+                Ok(bars) => bars,
+                Err(AlpacaPollError::RateLimited { retry_after_secs }) => {
+                    if self.poll_interval.is_zero() {
+                        return Err(AlpacaPollError::RateLimited { retry_after_secs });
+                    }
+                    let backoff = rate_limit_backoff_duration(&self.asset, retry_after_secs);
+                    tracing::warn!(
+                        target: "xvision_data::alpaca_live_poll",
+                        asset = %self.asset,
+                        retry_after_secs,
+                        sleep_secs = backoff.as_secs_f64(),
+                        "alpaca live poll: HTTP 429 rate limited; backing off before retry"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
 
             // Alpaca normally returns oldest-first, but the polling
             // contract must not depend on upstream ordering. Canonicalise
@@ -137,7 +186,20 @@ impl AlpacaLivePoll {
                     // the test can drive the loop deterministically.
                     return Err(AlpacaPollError::Empty);
                 }
-                tokio::time::sleep(self.poll_interval).await;
+                self.empty_polls = self.empty_polls.saturating_add(1);
+                let retry_secs = match self.empty_polls {
+                    1 => 5,
+                    2 => 10,
+                    3 => 20,
+                    _ => 30,
+                };
+                let retry_sleep = self
+                    .poll_interval
+                    .min(std::time::Duration::from_secs(retry_secs))
+                    + std::time::Duration::from_millis(poll_jitter_ms(&self.asset, self.granularity));
+                tokio::time::sleep(retry_sleep).await;
+            } else {
+                self.empty_polls = 0;
             }
         }
     }
@@ -154,6 +216,35 @@ fn completed_bar_end(now: DateTime<Utc>, granularity: BarGranularity) -> DateTim
     let period_secs = granularity.seconds().max(1) as i64;
     let end_secs = now.timestamp().div_euclid(period_secs) * period_secs;
     DateTime::from_timestamp(end_secs, 0).expect("UTC bar boundary must be representable")
+}
+
+/// Deterministic small jitter (`0..1500ms`) derived from `(asset, granularity)`
+/// so multiple concurrent pollers do not stampede Alpaca at `.000s` on bar close.
+fn poll_jitter_ms(asset: &str, granularity: BarGranularity) -> u64 {
+    let mut hash: u64 = 1469598103934665603;
+    for b in asset.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash ^= granularity.seconds();
+    hash.wrapping_mul(1099511628211) % 1_500
+}
+
+fn duration_until_next_close(
+    asset: &str,
+    granularity: BarGranularity,
+    now: DateTime<Utc>,
+    next_bar_close: DateTime<Utc>,
+) -> std::time::Duration {
+    let target = next_bar_close + chrono::Duration::seconds(3);
+    let base_ms = (target - now).num_milliseconds().max(1_000) as u64;
+    std::time::Duration::from_millis(base_ms + poll_jitter_ms(asset, granularity))
+}
+
+fn rate_limit_backoff_duration(asset: &str, retry_after_secs: u64) -> std::time::Duration {
+    let base_secs = retry_after_secs.clamp(2, 60);
+    let jitter_ms = poll_jitter_ms(asset, BarGranularity::Minute1);
+    std::time::Duration::from_secs(base_secs) + std::time::Duration::from_millis(jitter_ms)
 }
 
 #[cfg(test)]
@@ -222,6 +313,49 @@ mod tests {
         );
         assert!(bar.timestamp < end);
     }
+
+    #[tokio::test]
+    async fn already_delivered_latest_closed_bar_does_not_call_fetcher() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingFetcher(AtomicUsize);
+        #[async_trait]
+        impl LivePollFetcher for CountingFetcher {
+            async fn fetch_window(
+                &self,
+                _asset: &str,
+                _granularity: BarGranularity,
+                _start: DateTime<Utc>,
+                _end: DateTime<Utc>,
+            ) -> Result<Vec<MarketBar>, AlpacaPollError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            }
+        }
+
+        let fetcher = Arc::new(CountingFetcher(AtomicUsize::new(0)));
+        let mut poll = AlpacaLivePoll::new(fetcher.clone(), "BTC/USD".to_string(), BarGranularity::Minute5)
+            .with_poll_interval(std::time::Duration::ZERO);
+        let latest_closed_open = completed_bar_end(Utc::now(), BarGranularity::Minute5)
+            - chrono::Duration::seconds(300);
+        poll.set_last_delivered(latest_closed_open);
+
+        let err = poll.next_bar().await.unwrap_err();
+        assert!(matches!(err, AlpacaPollError::Empty));
+        assert_eq!(
+            fetcher.0.load(Ordering::SeqCst),
+            0,
+            "must NOT issue HTTP request when latest closed bar was already delivered"
+        );
+    }
+
+    #[test]
+    fn rate_limited_fetch_error_maps_to_typed_poll_error() {
+        let err: AlpacaPollError = FetchError::RateLimited { retry_after_secs: 7 }.into();
+        assert!(matches!(
+            err,
+            AlpacaPollError::RateLimited { retry_after_secs: 7 }
+        ));
+    }
 }
 
 /// Production adapter wrapping [`AlpacaBarsFetcher::fetch_crypto_bars`].
@@ -279,6 +413,8 @@ pub fn production_fetcher(base_url: String, key_id: String, secret: String) -> A
 pub enum AlpacaPollError {
     #[error("alpaca live poll: auth failure: {0}")]
     Auth(String),
+    #[error("alpaca live poll: rate limited; retry after {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
     #[error("alpaca live poll: network failure: {0}")]
     Network(String),
     #[error("alpaca live poll: rejected: {0}")]
@@ -293,9 +429,9 @@ impl From<FetchError> for AlpacaPollError {
     fn from(value: FetchError) -> Self {
         match value {
             FetchError::Unauthorized => Self::Auth("401 from Alpaca historical".into()),
-            FetchError::RateLimited { retry_after_secs } => {
-                Self::Network(format!("rate limited; retry_after={retry_after_secs}s"))
-            }
+            FetchError::RateLimited { retry_after_secs } => Self::RateLimited {
+                retry_after_secs: u64::from(retry_after_secs),
+            },
             FetchError::AssetNotFound(asset) => Self::Rejected(format!("asset not found: {asset}")),
             FetchError::RangeOutsideHistory { earliest_available } => Self::Rejected(format!(
                 "range outside history (earliest_available={earliest_available})"
