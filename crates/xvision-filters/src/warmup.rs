@@ -98,6 +98,8 @@ fn check_operand(
             .as_ref()
             .and_then(|b| check_indicator_warmup(b, cadence_minutes, bars_per_day, available))
             .or_else(|| check_indicator_warmup(&s.indicator, cadence_minutes, bars_per_day, available)),
+        Operand::Expr(e) => check_operand(&e.lhs, cadence_minutes, bars_per_day, available)
+            .or_else(|| check_operand(&e.rhs, cadence_minutes, bars_per_day, available)),
         Operand::Numeric(_) | Operand::Range(_, _) => None,
     }
 }

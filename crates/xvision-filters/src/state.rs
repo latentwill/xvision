@@ -204,6 +204,10 @@ fn collect_from_operand(o: &Operand, out: &mut Vec<IndicatorRef>) {
             }
             out.push(s.indicator.clone());
         }
+        Operand::Expr(e) => {
+            collect_from_operand(&e.lhs, out);
+            collect_from_operand(&e.rhs, out);
+        }
         Operand::Numeric(_) | Operand::Range(_, _) => {}
     }
 }

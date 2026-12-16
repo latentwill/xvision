@@ -208,6 +208,7 @@ pub enum IndicatorName {
     Ema,
     Sma,
     Wma,
+    Stdev,
     Rsi,
     Atr,
     AtrPct,
@@ -358,6 +359,7 @@ impl IndicatorName {
             IndicatorName::Ema => "ema",
             IndicatorName::Sma => "sma",
             IndicatorName::Wma => "wma",
+            IndicatorName::Stdev => "stdev",
             IndicatorName::Rsi => "rsi",
             IndicatorName::Atr => "atr",
             IndicatorName::AtrPct => "atr_pct",
@@ -481,6 +483,7 @@ impl IndicatorName {
             | IndicatorName::MarkIndexBasis
             | IndicatorName::LongShortRatio => None,
             IndicatorName::Ema | IndicatorName::Sma | IndicatorName::Wma => Some((2, 500)),
+            IndicatorName::Stdev => Some((2, 200)),
             IndicatorName::Rsi
             | IndicatorName::Atr
             | IndicatorName::AtrPct
@@ -820,6 +823,7 @@ impl IndicatorRef {
             ("lowest", IndicatorName::Lowest),
             ("rvol", IndicatorName::Rvol),
             ("vwap", IndicatorName::Vwap),
+            ("stdev", IndicatorName::Stdev),
             ("wma", IndicatorName::Wma),
             ("ema", IndicatorName::Ema),
             ("sma", IndicatorName::Sma),
@@ -1307,6 +1311,55 @@ fn split_linear_terms(expr: &str) -> Option<Vec<(f64, &str)>> {
 
 /// One side of a `Condition`. Discriminates by JSON/TOML type — see
 /// module docs. `Serialize` emits strings for `Indicator` and
+/// Maximum allowed nesting depth for [`BinaryExpr`] operands.
+/// Depth 1 = single binary op (`atr_14 / atr_50`),
+/// Depth 2 = nested binary op (`(close - vwap_20) / atr_14`).
+pub const MAX_EXPR_DEPTH: usize = 2;
+
+/// Binary arithmetic operator for [`BinaryExpr`] operands.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl ArithOp {
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            ArithOp::Add => "+",
+            ArithOp::Sub => "-",
+            ArithOp::Mul => "*",
+            ArithOp::Div => "/",
+        }
+    }
+}
+
+/// Binary arithmetic expression over two [`Operand`]s.
+///
+/// Canonical wire shape inside [`Operand::Expr`]:
+/// `{"expr": {"op": "div", "lhs": "atr_14", "rhs": "atr_50"}}`.
+/// Flat string shorthands `"atr_14 / atr_50"` and `"atr_pct_14 * rvol_20"`
+/// also deserialize into this AST.
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts-export",
+    ts(export, export_to = "../../../frontend/web/src/api/types.gen/")
+)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BinaryExpr {
+    pub op: ArithOp,
+    pub lhs: Box<Operand>,
+    pub rhs: Box<Operand>,
+}
+
 /// `ScaledIndicator` DSL expressions; `Deserialize` is hand-rolled via
 /// `OperandVisitor` so failures surface per-shape.
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
@@ -1322,6 +1375,9 @@ pub enum Operand {
     /// Linearly scaled/shifted indicator: `"1.5 * volume_sma_20"`,
     /// `"ema_20 + 2 * atr_14"`, or struct map form.
     ScaledIndicator(ScaledIndicator),
+    /// Binary arithmetic expression: `{"expr": {"op": "div", "lhs": ..., "rhs": ...}}`
+    /// or flat string shorthand `"atr_14 / atr_50"`.
+    Expr(Box<BinaryExpr>),
     /// Numeric literal: `0.6`, `50.0`, …
     Numeric(f64),
     /// Two-element ascending range: `[50.0, 70.0]`. Only valid with
@@ -1331,9 +1387,14 @@ pub enum Operand {
 
 impl Serialize for Operand {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct ExprWrapper<'a> {
+            expr: &'a BinaryExpr,
+        }
         match self {
             Operand::Indicator(ind) => ind.serialize(s),
             Operand::ScaledIndicator(scaled) => s.serialize_str(&scaled.to_dsl()),
+            Operand::Expr(expr) => ExprWrapper { expr }.serialize(s),
             Operand::Numeric(n) => s.serialize_f64(*n),
             Operand::Range(lo, hi) => (lo, hi).serialize(s),
         }
@@ -1346,10 +1407,56 @@ impl Operand {
         match self {
             Operand::Indicator(_) => "indicator",
             Operand::ScaledIndicator(_) => "scaled_indicator",
+            Operand::Expr(_) => "expr",
             Operand::Numeric(_) => "numeric",
             Operand::Range(_, _) => "range",
         }
     }
+}
+
+fn parse_simple_expr_atom(token: &str) -> Option<Operand> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        return Some(Operand::Numeric(n));
+    }
+    if let Ok(ind) = IndicatorRef::parse_dsl(trimmed) {
+        return Some(Operand::Indicator(ind));
+    }
+    None
+}
+
+fn parse_flat_binary_expr(v: &str) -> Option<BinaryExpr> {
+    // Unambiguous division shorthand: `"atr_14 / atr_50"`, `"atr_14 / 2.0"`, etc.
+    if let Some((lhs_raw, rhs_raw)) = v.split_once('/') {
+        if !rhs_raw.contains('/') {
+            let lhs = parse_simple_expr_atom(lhs_raw)?;
+            let rhs = parse_simple_expr_atom(rhs_raw)?;
+            return Some(BinaryExpr {
+                op: ArithOp::Div,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            });
+        }
+    }
+    // Indicator * Indicator product shorthand (ScaledIndicator already handles scalar * indicator).
+    if let Some((lhs_raw, rhs_raw)) = v.split_once('*') {
+        if !rhs_raw.contains('*') {
+            if let (Ok(lhs_ind), Ok(rhs_ind)) = (
+                IndicatorRef::parse_dsl(lhs_raw.trim()),
+                IndicatorRef::parse_dsl(rhs_raw.trim()),
+            ) {
+                return Some(BinaryExpr {
+                    op: ArithOp::Mul,
+                    lhs: Box::new(Operand::Indicator(lhs_ind)),
+                    rhs: Box::new(Operand::Indicator(rhs_ind)),
+                });
+            }
+        }
+    }
+    None
 }
 
 impl<'de> Deserialize<'de> for Operand {
@@ -1365,8 +1472,8 @@ impl<'de> serde::de::Visitor<'de> for OperandVisitor {
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(
-            "an indicator DSL string (e.g. \"ema_20\", \"close[1]\", \"ema_20 + 2 * atr_14\"), \
-             a scaled-indicator object, \
+            "an indicator DSL string (e.g. \"ema_20\", \"close[1]\", \"ema_20 + 2 * atr_14\", \"atr_14 / atr_50\"), \
+             a scaled-indicator or binary-expr object, \
              a numeric literal, \
              or a two-element numeric range array (e.g. [50.0, 70.0])",
         )
@@ -1393,6 +1500,11 @@ impl<'de> serde::de::Visitor<'de> for OperandVisitor {
                         return Ok(Operand::ScaledIndicator(scaled));
                     }
                 }
+                if v.contains('/') || v.contains('*') {
+                    if let Some(expr) = parse_flat_binary_expr(v) {
+                        return Ok(Operand::Expr(Box::new(expr)));
+                    }
+                }
                 match err {
                     ParseError::IndicatorDsl { token, .. } => {
                         Err(E::custom(format!("invalid indicator DSL token '{}'", token)))
@@ -1407,11 +1519,23 @@ impl<'de> serde::de::Visitor<'de> for OperandVisitor {
         self.visit_str(&v)
     }
 
-    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
     where
         A: serde::de::MapAccess<'de>,
     {
-        let scaled = ScaledIndicator::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+        let mut entries = serde_json::Map::new();
+        while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+            entries.insert(k, v);
+        }
+        if entries.len() == 1 {
+            if let Some(expr_val) = entries.remove("expr") {
+                let expr: BinaryExpr =
+                    serde_json::from_value(expr_val).map_err(serde::de::Error::custom)?;
+                return Ok(Operand::Expr(Box::new(expr)));
+            }
+        }
+        let scaled: ScaledIndicator =
+            serde_json::from_value(serde_json::Value::Object(entries)).map_err(serde::de::Error::custom)?;
         Ok(Operand::ScaledIndicator(scaled))
     }
 

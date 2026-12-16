@@ -275,6 +275,7 @@ enum Instance {
     Sma(SmaState),
     Ema(EmaState),
     Wma(WindowState),
+    Stdev(WindowState),
     Rsi(RsiState),
     Atr(AtrState),
     AtrPct(AtrState),
@@ -338,6 +339,7 @@ impl IndicatorEngine {
                 IndicatorName::Sma => Instance::Sma(SmaState::new(key.period as usize)),
                 IndicatorName::Ema => Instance::Ema(EmaState::new(key.period as usize)),
                 IndicatorName::Wma => Instance::Wma(WindowState::new(key.period as usize)),
+                IndicatorName::Stdev => Instance::Stdev(WindowState::new(key.period as usize)),
                 IndicatorName::Rsi => Instance::Rsi(RsiState::new(key.period as usize)),
                 IndicatorName::Atr => Instance::Atr(AtrState::new(key.period as usize)),
                 IndicatorName::AtrPct => Instance::AtrPct(AtrState::new(key.period as usize)),
@@ -478,6 +480,7 @@ impl IndicatorEngine {
                 Instance::Sma(s) => s.push(bar.close),
                 Instance::Ema(s) => s.push(bar.close),
                 Instance::Wma(s) => s.push(bar.close),
+                Instance::Stdev(s) => s.push(bar.close),
                 Instance::Rsi(s) => s.push(bar.close),
                 Instance::Atr(s) | Instance::AtrPct(s) => s.push(bar.high, bar.low, bar.close, prev_close),
                 Instance::Roc(s) => s.push(bar.close),
@@ -613,6 +616,7 @@ impl IndicatorEngine {
             Instance::Sma(s) => s.value(),
             Instance::Ema(s) => s.value(),
             Instance::Wma(s) => s.wma(),
+            Instance::Stdev(s) => s.stddev(),
             Instance::Rsi(s) => s.value(),
             Instance::Atr(s) => s.value(),
             Instance::AtrPct(s) => match (s.value(), self.last_close) {
@@ -712,6 +716,7 @@ impl IndicatorEngine {
                 Instance::Sma(_)
                 | Instance::Ema(_)
                 | Instance::Wma(_)
+                | Instance::Stdev(_)
                 | Instance::Bollinger(_)
                 | Instance::Vwap(_)
                 | Instance::VolumeSma(_)

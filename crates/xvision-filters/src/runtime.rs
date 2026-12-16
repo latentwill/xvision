@@ -561,6 +561,22 @@ fn resolve_numeric(o: &Operand, engine: &crate::indicators::IndicatorEngine) -> 
             };
             Some(base + s.scale * val + s.offset)
         }
+        Operand::Expr(expr) => {
+            let a = resolve_numeric(&expr.lhs, engine)?;
+            let b = resolve_numeric(&expr.rhs, engine)?;
+            let res = match expr.op {
+                crate::types::ArithOp::Add => a + b,
+                crate::types::ArithOp::Sub => a - b,
+                crate::types::ArithOp::Mul => a * b,
+                crate::types::ArithOp::Div => {
+                    if b.abs() <= f64::EPSILON {
+                        return None;
+                    }
+                    a / b
+                }
+            };
+            res.is_finite().then_some(res)
+        }
         Operand::Range(_, _) => None,
     }
 }
@@ -1642,5 +1658,150 @@ mod tests {
             None,
         );
         assert!(RuntimeFilter::new(&f).is_err());
+    }
+
+    #[test]
+    fn binary_expr_parse_roundtrip_and_shorthand() {
+        // Canonical tagged struct vs flat string shorthand deserialize to identical AST.
+        let canonical: Operand = serde_json::from_value(serde_json::json!({
+            "expr": { "op": "div", "lhs": "atr_14", "rhs": "atr_50" }
+        }))
+        .unwrap();
+        let shorthand: Operand = serde_json::from_value(serde_json::json!("atr_14 / atr_50")).unwrap();
+        assert_eq!(canonical, shorthand);
+
+        // Round-trip serializes back to canonical tagged form.
+        let ser = serde_json::to_value(&shorthand).unwrap();
+        assert_eq!(
+            ser,
+            serde_json::json!({ "expr": { "op": "div", "lhs": "atr_14", "rhs": "atr_50" } })
+        );
+        let back: Operand = serde_json::from_value(ser).unwrap();
+        assert_eq!(back, canonical);
+
+        // Indicator * indicator product shorthand.
+        let prod: Operand = serde_json::from_value(serde_json::json!("atr_pct_14 * rvol_20")).unwrap();
+        assert!(matches!(
+            prod,
+            Operand::Expr(ref e) if e.op == crate::types::ArithOp::Mul
+        ));
+    }
+
+    #[test]
+    fn binary_expr_depth2_evaluates_zscore_and_guards_div_by_zero() {
+        // (close - sma_4) / stdev_4 > 1.0
+        let z_expr: Operand = serde_json::from_value(serde_json::json!({
+            "expr": {
+                "op": "div",
+                "lhs": { "expr": { "op": "sub", "lhs": "close", "rhs": "sma_4" } },
+                "rhs": "stdev_4"
+            }
+        }))
+        .unwrap();
+        let f = mk_filter(
+            ConditionTree::All(vec![ConditionItem::Leaf(Condition {
+                lhs: z_expr,
+                op: Operator::Gt,
+                rhs: Operand::Numeric(1.0),
+            })]),
+            0,
+            None,
+        );
+        let rt = RuntimeFilter::new(&f).expect("valid depth-2 binary expr");
+        let mut state = FilterState::new(&f);
+        let ctx = EvalContext {
+            ts: chrono::Utc::now(),
+            in_position: false,
+        };
+
+        // First 3 flat bars are warming; bars 4..5 are warm with stdev_4 == 0.0 -> div by zero
+        // must safely evaluate false (Inactive), never NaN.
+        for i in 0..5 {
+            let o = rt.evaluate(&mut state, &Bar::new(100.0, 100.0, 100.0, 100.0), ctx);
+            if i < 3 {
+                assert!(matches!(o.decision, ActivationDecision::Warming { .. }));
+            } else {
+                assert_eq!(o.decision, ActivationDecision::Inactive);
+            }
+        }
+
+        // Sharp jump to 110 -> window [100, 100, 100, 110], mean=102.5, pop stdev=sqrt(18.75)=4.3301,
+        // (110 - 102.5) / 4.3301 = 1.732 > 1.0 -> Trip!
+        let o5 = rt.evaluate(&mut state, &Bar::new(110.0, 110.0, 110.0, 110.0), ctx);
+        assert!(o5.decision.is_trip(), "expected Trip on z=1.732, got {:?}", o5.decision);
+    }
+
+    #[test]
+    fn binary_expr_validation_rejects_depth_const_divzero_and_range() {
+        // 1. Exceeds MAX_EXPR_DEPTH (depth 3)
+        let deep: Operand = serde_json::from_value(serde_json::json!({
+            "expr": {
+                "op": "add",
+                "lhs": {
+                    "expr": {
+                        "op": "div",
+                        "lhs": { "expr": { "op": "sub", "lhs": "close", "rhs": "sma_5" } },
+                        "rhs": "atr_14"
+                    }
+                },
+                "rhs": 1.0
+            }
+        }))
+        .unwrap();
+        let f_deep = mk_filter(
+            ConditionTree::All(vec![ConditionItem::Leaf(Condition {
+                lhs: deep,
+                op: Operator::Gt,
+                rhs: Operand::Numeric(0.0),
+            })]),
+            0,
+            None,
+        );
+        assert!(RuntimeFilter::new(&f_deep).is_err());
+
+        // 2. Pure constant expression in LHS slot
+        let pure_const: Operand = serde_json::from_value(serde_json::json!({
+            "expr": { "op": "div", "lhs": 10.0, "rhs": 2.0 }
+        }))
+        .unwrap();
+        let f_const = mk_filter(
+            ConditionTree::All(vec![ConditionItem::Leaf(Condition {
+                lhs: pure_const,
+                op: Operator::Gt,
+                rhs: Operand::Numeric(1.0),
+            })]),
+            0,
+            None,
+        );
+        assert!(RuntimeFilter::new(&f_const).is_err());
+
+        // 3. Static division by zero
+        let div_zero: Operand = serde_json::from_value(serde_json::json!("atr_14 / 0")).unwrap();
+        let f_div0 = mk_filter(
+            ConditionTree::All(vec![ConditionItem::Leaf(Condition {
+                lhs: div_zero,
+                op: Operator::Gt,
+                rhs: Operand::Numeric(1.0),
+            })]),
+            0,
+            None,
+        );
+        assert!(RuntimeFilter::new(&f_div0).is_err());
+
+        // 4. Range inside BinaryExpr
+        let with_range: Operand = serde_json::from_value(serde_json::json!({
+            "expr": { "op": "add", "lhs": "close", "rhs": [10.0, 20.0] }
+        }))
+        .unwrap();
+        let f_range = mk_filter(
+            ConditionTree::All(vec![ConditionItem::Leaf(Condition {
+                lhs: with_range,
+                op: Operator::Gt,
+                rhs: Operand::Numeric(1.0),
+            })]),
+            0,
+            None,
+        );
+        assert!(RuntimeFilter::new(&f_range).is_err());
     }
 }

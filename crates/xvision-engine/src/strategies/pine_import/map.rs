@@ -410,7 +410,10 @@ fn map_expr_to_condition(
             if let Some(op) = xvision_op {
                 let lhs = map_expr_to_operand(left, indicator_table, period_defaults)?;
                 // lhs must be an indicator (or scaled indicator) for the filter validator
-                if !matches!(lhs, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
+                if !matches!(
+                lhs,
+                Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Expr(_)
+            ) {
                     return None;
                 }
                 let rhs = map_expr_to_operand(right, indicator_table, period_defaults)?;
@@ -428,7 +431,10 @@ fn map_expr_to_condition(
             let lhs_expr = args.first()?;
             let rhs_expr = args.get(1)?;
             let lhs = map_expr_to_operand(lhs_expr, indicator_table, period_defaults)?;
-            if !matches!(lhs, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
+            if !matches!(
+                lhs,
+                Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Expr(_)
+            ) {
                 return None;
             }
             let rhs = map_expr_to_operand(rhs_expr, indicator_table, period_defaults)?;
@@ -446,7 +452,10 @@ fn map_expr_to_condition(
             let lhs_expr = args.first()?;
             let rhs_expr = args.get(1)?;
             let lhs = map_expr_to_operand(lhs_expr, indicator_table, period_defaults)?;
-            if !matches!(lhs, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
+            if !matches!(
+                lhs,
+                Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Expr(_)
+            ) {
                 return None;
             }
             let rhs = map_expr_to_operand(rhs_expr, indicator_table, period_defaults)?;
@@ -1431,7 +1440,10 @@ fn extract_period_arg_lossy(
 /// actually constructing the full Filter (saves allocations).
 fn validate_condition_ok(cond: &Condition) -> bool {
     // lhs must be Indicator or ScaledIndicator
-    if !matches!(cond.lhs, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
+    if !matches!(
+        cond.lhs,
+        Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Expr(_)
+    ) {
         return false;
     }
     // rhs must not be Range for non-Between operators

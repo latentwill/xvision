@@ -36,10 +36,10 @@ pub use runtime::{
 };
 pub use state::{collect_filter_indicator_refs, collect_indicator_refs, FilterState};
 pub use types::{
-    ActivationMode, AgentContextTemplateId, Condition, ConditionGroup, ConditionItem, ConditionTree, Filter,
-    FilterFire, FilterId, FilterStatus, IndicatorName, IndicatorRef, Operand, Operator, ScaledIndicator,
-    ScanCadence, StrategyId, Symbol, Timeframe, WakeInPosition, DEFAULT_AGENT_CONTEXT_TEMPLATE,
-    MAX_BAR_OFFSET,
+    ActivationMode, AgentContextTemplateId, ArithOp, BinaryExpr, Condition, ConditionGroup, ConditionItem,
+    ConditionTree, Filter, FilterFire, FilterId, FilterStatus, IndicatorName, IndicatorRef, Operand,
+    Operator, ScaledIndicator, ScanCadence, StrategyId, Symbol, Timeframe, WakeInPosition,
+    DEFAULT_AGENT_CONTEXT_TEMPLATE, MAX_BAR_OFFSET, MAX_EXPR_DEPTH,
 };
 pub use validate::{validate, validate_condition_tree};
 pub use warmup::{check_filter_warmup, WarmupWarning};

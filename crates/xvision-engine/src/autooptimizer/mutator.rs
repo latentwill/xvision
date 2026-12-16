@@ -588,7 +588,7 @@ fn collect_condition_paths(
             paths.push((format!("{prefix}.lhs.range.lo"), serde_json::json!(lo)));
             paths.push((format!("{prefix}.lhs.range.hi"), serde_json::json!(hi)));
         }
-        Operand::Indicator(_) | Operand::ScaledIndicator(_) => {}
+        Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Expr(_) => {}
     }
     match &cond.rhs {
         Operand::Numeric(v) => {
@@ -598,7 +598,7 @@ fn collect_condition_paths(
             paths.push((format!("{prefix}.rhs.range.lo"), serde_json::json!(lo)));
             paths.push((format!("{prefix}.rhs.range.hi"), serde_json::json!(hi)));
         }
-        Operand::Indicator(_) | Operand::ScaledIndicator(_) => {}
+        Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Expr(_) => {}
     }
     match cond.op {
         Operator::AboveFor(n) => {

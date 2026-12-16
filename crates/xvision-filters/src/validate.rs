@@ -219,7 +219,73 @@ fn validate_operand_indicators(
             }
             validate_indicator_ref(&scaled.indicator, path, Some(filter_timeframe))?;
         }
+        Operand::Expr(expr) => {
+            validate_binary_expr(expr, path, filter_timeframe, 1)?;
+        }
         Operand::Numeric(_) | Operand::Range(_, _) => {}
+    }
+    Ok(())
+}
+
+fn expr_contains_dynamic(operand: &Operand) -> bool {
+    match operand {
+        Operand::Indicator(_) | Operand::ScaledIndicator(_) => true,
+        Operand::Expr(e) => expr_contains_dynamic(&e.lhs) || expr_contains_dynamic(&e.rhs),
+        Operand::Numeric(_) | Operand::Range(_, _) => false,
+    }
+}
+
+fn validate_binary_expr(
+    expr: &crate::types::BinaryExpr,
+    path: &str,
+    filter_timeframe: &crate::types::Timeframe,
+    depth: usize,
+) -> Result<(), ValidationError> {
+    if depth > crate::types::MAX_EXPR_DEPTH {
+        return Err(ValidationError::OperandType {
+            path: path.to_string(),
+            detail: format!(
+                "binary expression nesting depth {} exceeds maximum {}",
+                depth,
+                crate::types::MAX_EXPR_DEPTH
+            ),
+        });
+    }
+    if expr.op == crate::types::ArithOp::Div {
+        if let Operand::Numeric(v) = *expr.rhs {
+            if !v.is_finite() || v.abs() <= f64::EPSILON {
+                return Err(ValidationError::NumericBounds {
+                    path: format!("{path}/expr/rhs"),
+                    detail: format!("division by zero or non-finite scalar ({v})"),
+                });
+            }
+        }
+    }
+    for (side, op) in [("lhs", expr.lhs.as_ref()), ("rhs", expr.rhs.as_ref())] {
+        let side_path = format!("{path}/expr/{side}");
+        match op {
+            Operand::Range(_, _) => {
+                return Err(ValidationError::OperandType {
+                    path: side_path,
+                    detail: "range operand is not permitted inside binary arithmetic expression"
+                        .to_string(),
+                });
+            }
+            Operand::Numeric(v) => {
+                if !v.is_finite() {
+                    return Err(ValidationError::NumericBounds {
+                        path: side_path,
+                        detail: format!("binary expression scalar must be finite; got {v}"),
+                    });
+                }
+            }
+            Operand::Expr(nested) => {
+                validate_binary_expr(nested, &side_path, filter_timeframe, depth + 1)?;
+            }
+            other => {
+                validate_operand_indicators(other, &side_path, filter_timeframe)?;
+            }
+        }
     }
     Ok(())
 }
@@ -370,7 +436,10 @@ fn validate_operand_types(cond: &Condition, base: &str) -> Result<(), Validation
         | Operator::WithinPct(_) => {
             require_indicator(&cond.lhs, &lhs_path, cond.op)?;
             match &cond.rhs {
-                Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Numeric(_) => {}
+                Operand::Indicator(_)
+                | Operand::ScaledIndicator(_)
+                | Operand::Expr(_)
+                | Operand::Numeric(_) => {}
                 Operand::Range(_, _) => {
                     return Err(ValidationError::OperandType {
                         path: rhs_path,
@@ -390,7 +459,10 @@ fn validate_operand_types(cond: &Condition, base: &str) -> Result<(), Validation
         | Operator::CrossedBelow(_) => {
             require_indicator(&cond.lhs, &lhs_path, cond.op)?;
             match &cond.rhs {
-                Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Numeric(_) => {}
+                Operand::Indicator(_)
+                | Operand::ScaledIndicator(_)
+                | Operand::Expr(_)
+                | Operand::Numeric(_) => {}
                 Operand::Range(_, _) => {
                     return Err(ValidationError::OperandType {
                         path: rhs_path,
@@ -435,17 +507,24 @@ fn validate_operand_types(cond: &Condition, base: &str) -> Result<(), Validation
 }
 
 fn require_indicator(operand: &Operand, path: &str, op: Operator) -> Result<(), ValidationError> {
-    if matches!(operand, Operand::Indicator(_) | Operand::ScaledIndicator(_)) {
-        Ok(())
-    } else {
-        Err(ValidationError::OperandType {
+    match operand {
+        Operand::Indicator(_) | Operand::ScaledIndicator(_) => Ok(()),
+        Operand::Expr(_) if expr_contains_dynamic(operand) => Ok(()),
+        Operand::Expr(_) => Err(ValidationError::OperandType {
+            path: path.to_string(),
+            detail: format!(
+                "operator '{}' requires expression operand to reference at least one indicator",
+                op.dsl_token(),
+            ),
+        }),
+        _ => Err(ValidationError::OperandType {
             path: path.to_string(),
             detail: format!(
                 "operator '{}' requires this operand to be an indicator, got {}",
                 op.dsl_token(),
                 operand.kind_name()
             ),
-        })
+        }),
     }
 }
 
@@ -487,7 +566,7 @@ fn validate_numeric_bounds(cond: &Condition, base: &str) -> Result<(), Validatio
                 check_numeric_for_indicator(ind, *lo, &format!("{}/rhs", base))?;
                 check_numeric_for_indicator(ind, *hi, &format!("{}/rhs", base))?;
             }
-            Operand::Indicator(_) | Operand::ScaledIndicator(_) => {}
+            Operand::Indicator(_) | Operand::ScaledIndicator(_) | Operand::Expr(_) => {}
         }
     }
     Ok(())
