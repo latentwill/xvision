@@ -46,7 +46,6 @@ import {
   listProviders,
   settingsKeys,
 } from "@/api/settings";
-import { featureKeys, getFeatureFlags } from "@/api/features";
 import {
   getStrategy,
   listStrategies,
@@ -791,12 +790,6 @@ function StartEvalPanel({
     queryKey: settingsKeys.brokers(),
     queryFn: getBrokers,
   });
-  const featuresQ = useQuery({
-    queryKey: featureKeys.all,
-    queryFn: getFeatureFlags,
-    retry: false,
-    staleTime: 60_000,
-  });
 
   const [agentId, setAgentId] = useState<string>(initialAgentId);
   const [scenarioId, setScenarioId] = useState<string>(initialScenarioId);
@@ -1004,44 +997,6 @@ function StartEvalPanel({
               on its detail page so you can watch progress.
             </p>
           </div>
-
-          {(featuresQ.data || selectedStrategy) ? (
-            <div
-              data-testid="eval-runtime-banner"
-              className="rounded border border-border-soft bg-surface-elev/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono"
-            >
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-text-3 uppercase tracking-wider">0.40 Runtime:</span>
-                {selectedStrategy ? (
-                  <Pill tone={selectedStrategy.decision_mode === "mechanistic" ? "gold" : "info"}>
-                    {selectedStrategy.decision_mode ?? "agentic"}
-                  </Pill>
-                ) : null}
-                {selectedStrategyDetailQ.data?.mechanistic_config?.veto_backend?.enabled ? (
-                  <Pill tone="gold">
-                    {selectedStrategyDetailQ.data.mechanistic_config.veto_backend.kind === "onnx_meta_model"
-                      ? "ONNX veto"
-                      : "LLM veto"}
-                  </Pill>
-                ) : null}
-                {featuresQ.data?.flags.decoupled_exit_engine ? (
-                  <Pill tone="info">Exit Engine ON</Pill>
-                ) : null}
-                {featuresQ.data?.flags.execution_policy ? (
-                  <Pill tone="info">Maker/Taker Policy ON</Pill>
-                ) : null}
-                {featuresQ.data?.flags.regime_router ? (
-                  <Pill tone="default">Regime Router ON</Pill>
-                ) : null}
-              </div>
-              <Link
-                to="/settings/features"
-                className="text-text-3 hover:text-text underline underline-offset-2"
-              >
-                Flags
-              </Link>
-            </div>
-          ) : null}
 
           <div>
             <div className="block text-[12px] text-text-2 mb-1">Strategy</div>

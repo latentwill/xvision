@@ -37,6 +37,7 @@ import { agentRunKeys, listAgentRuns } from "@/api/agent-runs";
 import {
   classifyRunLiveness,
   deriveStripStatus,
+  isLiveLineage,
   isLiveRun,
 } from "@/features/live/strip-status";
 
@@ -59,12 +60,22 @@ export function LiveSummaryStrip() {
   });
 
   const runs = data ?? [];
-  // Live = live money ONLY (backend is_live_money + non-terminal parent).
-  const live = runs.filter(isLiveRun);
+  // Active forward-test runs: includes both real-money live runs and active
+  // paper/testnet forward-test deployments (eval_mode === "fwd", non-terminal,
+  // not stale). Backtests / parentless runs stay in `nonLiveCount`.
+  const live = runs.filter(
+    (r) =>
+      isLiveRun(r) ||
+      (isLiveLineage(r) &&
+        (deriveStripStatus(r) === "ACTIVE" || deriveStripStatus(r) === "PAUSED")),
+  );
   const activeCount = live.filter((r) => deriveStripStatus(r) === "ACTIVE").length;
   const pausedCount = live.filter((r) => deriveStripStatus(r) === "PAUSED").length;
-  // Honest companions: running-but-not-live-money, and stale orphans.
-  const nonLiveCount = runs.filter((r) => classifyRunLiveness(r) === "paper").length;
+  // Honest companions: running-but-not-forward-test rows (backtests / legacy),
+  // and stale orphans.
+  const nonLiveCount = runs.filter(
+    (r) => classifyRunLiveness(r) === "paper" && !isLiveLineage(r),
+  ).length;
   const staleCount = runs.filter((r) => classifyRunLiveness(r) === "stale").length;
   const hasLive = live.length > 0;
   const hasAny = hasLive || nonLiveCount > 0 || staleCount > 0;

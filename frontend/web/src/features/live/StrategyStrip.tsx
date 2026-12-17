@@ -20,9 +20,9 @@ import { ConnectionDot } from "./ConnectionDot";
 import { TransportControls } from "./TransportControls";
 import {
   filterRunsForStrip,
-  isLiveRun,
   isLiveLineage,
   STRIP_FILTERS,
+  stripFilterBucket,
   stripFilterCounts,
   deriveStripStatus,
   type StripStatus,
@@ -166,7 +166,7 @@ export function StrategyStrip({
                   connStatus={
                     isSelected
                       ? selectedConnStatus
-                      : isLiveRun(run)
+                      : stripFilterBucket(run) === "LIVE"
                         ? "snapshot"
                         : "closed"
                   }

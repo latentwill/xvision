@@ -189,6 +189,9 @@ pub struct ExecutionTruth {
     pub daily_loss_budget_usd: Option<f64>,
     /// Wall-clock deadline for time-bounded stop policies.
     pub stop_at: Option<String>,
+    /// Per-run mark-to-market fallback from `live_run_state` when
+    /// `eval_runs.unrealized_pnl_usd` has not yet been flushed.
+    pub unrealized_pnl_usd: Option<f64>,
     /// Live reachability probe. `false` ⇒ capital fields are forced `null`.
     pub venue_connected: bool,
     /// Why the venue is unavailable / no snapshot (connection-as-data).
@@ -281,6 +284,9 @@ pub fn project_deployment(run: Run, truth: ExecutionTruth) -> LiveDeploymentSumm
     } else {
         (None, None, None)
     };
+    let unrealized_pnl_usd = run
+        .unrealized_pnl_usd
+        .or(if truth.venue_connected { truth.unrealized_pnl_usd } else { None });
 
     LiveDeploymentSummary {
         deployment_id: run.id,
@@ -294,7 +300,7 @@ pub fn project_deployment(run: Run, truth: ExecutionTruth) -> LiveDeploymentSumm
         venue_connected: truth.venue_connected,
         deployed_capital_usd,
         realized_pnl_usd: truth.realized_pnl_usd,
-        unrealized_pnl_usd: run.unrealized_pnl_usd,
+        unrealized_pnl_usd,
         drawdown_pct,
         daily_loss_limit_remaining_usd,
         daily_loss_budget_usd: truth.daily_loss_budget_usd,
@@ -357,6 +363,7 @@ pub async fn list_live_deployments(
         })
         .await?;
 
+    let live_state_store = crate::eval::live_run_state::LiveStateStore::new(store.pool().clone());
     let mut out = Vec::new();
     for run in runs.into_iter().filter(|r| r.mode == RunMode::Forward) {
         let last_decision_at = store.max_decision_timestamp(&run.id).await.unwrap_or(None);
@@ -368,21 +375,41 @@ pub async fn list_live_deployments(
             Some(since) => store.count_risk_vetoes_since(&run.id, since).await.ok(),
             None => None,
         };
-        // The poll path has no attached live snapshot, so deployed capital /
-        // drawdown / daily-loss stay `None` and the venue is reported as not
-        // having a live snapshot. Per-tick values stream via the SSE path.
-        let truth = ExecutionTruth {
-            last_decision_at,
-            realized_pnl_usd,
-            deployed_capital_usd: None,
-            drawdown_pct: None,
-            daily_loss_limit_remaining_usd: None,
-            daily_loss_budget_usd: None,
-            stop_at: None,
-            venue_connected: false,
-            unavailable_reason: Some("no live snapshot (poll path)".to_string()),
-            global_safety_paused,
-            risk_veto_count_since_last_visit,
+        let fallback_stop_at = run
+            .live_config
+            .as_ref()
+            .and_then(|c| c.stop_policy.time_limit_secs)
+            .map(|secs| (run.started_at + chrono::Duration::seconds(secs as i64)).to_rfc3339());
+        let snap = live_state_store.get(&run.id).await.unwrap_or(None);
+        let truth = match snap {
+            Some(s) => ExecutionTruth {
+                last_decision_at: last_decision_at.or(s.last_decision_at),
+                realized_pnl_usd,
+                deployed_capital_usd: Some(s.deployed_capital_usd),
+                drawdown_pct: s.drawdown_pct,
+                daily_loss_limit_remaining_usd: s.daily_loss_remaining_usd,
+                daily_loss_budget_usd: s.daily_loss_budget_usd,
+                stop_at: s.stop_at.or(fallback_stop_at),
+                unrealized_pnl_usd: s.unrealized_pnl_usd,
+                venue_connected: true,
+                unavailable_reason: None,
+                global_safety_paused,
+                risk_veto_count_since_last_visit,
+            },
+            None => ExecutionTruth {
+                last_decision_at,
+                realized_pnl_usd,
+                deployed_capital_usd: None,
+                drawdown_pct: None,
+                daily_loss_limit_remaining_usd: None,
+                daily_loss_budget_usd: None,
+                stop_at: fallback_stop_at,
+                unrealized_pnl_usd: None,
+                venue_connected: false,
+                unavailable_reason: Some("no live snapshot (poll path)".to_string()),
+                global_safety_paused,
+                risk_veto_count_since_last_visit,
+            },
         };
         out.push(project_deployment(run, truth));
     }
@@ -420,18 +447,42 @@ pub async fn get_live_deployment(
         Some(since) => store.count_risk_vetoes_since(run_id, since).await.ok(),
         None => None,
     };
-    let truth = ExecutionTruth {
-        last_decision_at,
-        realized_pnl_usd,
-        deployed_capital_usd: None,
-        drawdown_pct: None,
-        daily_loss_limit_remaining_usd: None,
-        daily_loss_budget_usd: None,
-        stop_at: None,
-        venue_connected: false,
-        unavailable_reason: Some("no live snapshot (poll path)".to_string()),
-        global_safety_paused,
-        risk_veto_count_since_last_visit,
+    let live_state_store = crate::eval::live_run_state::LiveStateStore::new(store.pool().clone());
+    let fallback_stop_at = run
+        .live_config
+        .as_ref()
+        .and_then(|c| c.stop_policy.time_limit_secs)
+        .map(|secs| (run.started_at + chrono::Duration::seconds(secs as i64)).to_rfc3339());
+    let snap = live_state_store.get(run_id).await.unwrap_or(None);
+    let truth = match snap {
+        Some(s) => ExecutionTruth {
+            last_decision_at: last_decision_at.or(s.last_decision_at),
+            realized_pnl_usd,
+            deployed_capital_usd: Some(s.deployed_capital_usd),
+            drawdown_pct: s.drawdown_pct,
+            daily_loss_limit_remaining_usd: s.daily_loss_remaining_usd,
+            daily_loss_budget_usd: s.daily_loss_budget_usd,
+            stop_at: s.stop_at.or(fallback_stop_at),
+            unrealized_pnl_usd: s.unrealized_pnl_usd,
+            venue_connected: true,
+            unavailable_reason: None,
+            global_safety_paused,
+            risk_veto_count_since_last_visit,
+        },
+        None => ExecutionTruth {
+            last_decision_at,
+            realized_pnl_usd,
+            deployed_capital_usd: None,
+            drawdown_pct: None,
+            daily_loss_limit_remaining_usd: None,
+            daily_loss_budget_usd: None,
+            stop_at: fallback_stop_at,
+            unrealized_pnl_usd: None,
+            venue_connected: false,
+            unavailable_reason: Some("no live snapshot (poll path)".to_string()),
+            global_safety_paused,
+            risk_veto_count_since_last_visit,
+        },
     };
     Ok(Some(project_deployment(run, truth)))
 }
@@ -886,5 +937,49 @@ mod tests {
         assert!(v.get("deployed_capital_usd").is_none());
         assert!(v.get("realized_pnl_usd").is_none());
         assert!(v.get("last_decision_at").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_surfaces_live_run_state_snapshot_when_present() {
+        let pool = fresh_pool().await;
+        seed_scenario(&pool, "scn").await;
+        seed_run(&pool, "live1", "live", "human").await;
+
+        let live_state = crate::eval::live_run_state::LiveStateStore::new(pool.clone());
+        live_state
+            .upsert(&crate::eval::live_run_state::LiveRunState {
+                run_id: "live1".into(),
+                strategy_id: Some("strat_a".into()),
+                strategy_name: Some("Strategy A".into()),
+                deployed_capital_usd: 1_250.0,
+                equity_usd: Some(2_540.0),
+                unrealized_pnl_usd: Some(40.0),
+                realized_pnl_usd: None,
+                realized_today_usd: Some(0.0),
+                daily_loss_remaining_usd: Some(250.0),
+                drawdown_pct: Some(1.2),
+                peak_equity_usd: Some(2_570.0),
+                risk_veto_count: 0,
+                last_decision_at: None,
+                updated_at: "2026-06-13T01:00:00Z".into(),
+                daily_loss_budget_usd: Some(250.0),
+                stop_at: Some("2026-07-13T00:00:00+00:00".into()),
+            })
+            .await
+            .unwrap();
+
+        let store = RunStore::new(pool);
+        let deps = list_live_deployments(&store, None, false, None).await.unwrap();
+        assert_eq!(deps.len(), 1);
+        let d = &deps[0];
+        assert!(d.venue_connected);
+        assert_eq!(d.unavailable_reason, None);
+        assert_eq!(d.deployed_capital_usd, Some(1_250.0));
+        assert_eq!(d.unrealized_pnl_usd, Some(40.0));
+        assert_eq!(d.drawdown_pct, Some(1.2));
+        assert_eq!(d.daily_loss_limit_remaining_usd, Some(250.0));
+        assert_eq!(d.daily_loss_budget_usd, Some(250.0));
+        assert_eq!(d.stop_at.as_deref(), Some("2026-07-13T00:00:00+00:00"));
+        assert_eq!(d.last_decision_at, None);
     }
 }

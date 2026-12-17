@@ -29,8 +29,8 @@ export type RiskTone = "gold" | "warn" | "danger" | "neutral";
  * `drawdown_pct` is a percentage in the range 0–100 on the wire contract,
  * where 0 = no drawdown and 100 = full capital lost.
  */
-export function drawdownTone(drawdownPct: number | null): RiskTone {
-  if (drawdownPct === null) return "neutral";
+export function drawdownTone(drawdownPct: number | null | undefined): RiskTone {
+  if (drawdownPct == null || !Number.isFinite(drawdownPct)) return "neutral";
   if (drawdownPct < 5) return "gold";
   if (drawdownPct < 15) return "warn";
   return "danger";
@@ -55,11 +55,14 @@ export function runningPnl(d: LiveDeploymentSummary): {
   const unrealized = d.unrealized_pnl_usd;
   const realized = d.realized_pnl_usd;
 
-  if (unrealized === null && realized === null) {
+  if (unrealized == null && realized == null) {
     return { value: null, tone: "neutral", glyph: "—" };
   }
 
   const value = (unrealized ?? 0) + (realized ?? 0);
+  if (!Number.isFinite(value)) {
+    return { value: null, tone: "neutral", glyph: "—" };
+  }
   if (value >= 0) {
     return { value, tone: "gold", glyph: "▲" };
   }
@@ -80,9 +83,12 @@ export function runningPnl(d: LiveDeploymentSummary): {
  *   r > 0 && r ≤ 0.25     → "warn"    (≤25% remaining)
  *   r ≤ 0                  → "danger"  (breached)
  */
-export function dailyLossBufferTone(remainingUsd: number | null, budgetUsd: number | null): RiskTone {
-  if (budgetUsd === null || budgetUsd <= 0) return "neutral";
-  if (remainingUsd === null) return "neutral";
+export function dailyLossBufferTone(
+  remainingUsd: number | null | undefined,
+  budgetUsd: number | null | undefined,
+): RiskTone {
+  if (budgetUsd == null || !Number.isFinite(budgetUsd) || budgetUsd <= 0) return "neutral";
+  if (remainingUsd == null || !Number.isFinite(remainingUsd)) return "neutral";
   const r = remainingUsd / budgetUsd;
   if (r > 0.5) return "gold";
   if (r > 0.25) return "neutral";
@@ -104,9 +110,14 @@ export function dailyLossBufferTone(remainingUsd: number | null, budgetUsd: numb
  *
  * `nowMs` is injectable for deterministic tests (defaults to `Date.now()`).
  */
-export function formatEta(stopAt: string | null, nowMs?: number): string | null {
-  if (stopAt === null) return null;
-  const ms = Date.parse(stopAt) - (nowMs ?? Date.now());
+export function formatEta(
+  stopAt: string | null | undefined,
+  nowMs?: number,
+): string | null {
+  if (!stopAt) return null;
+  const parsed = Date.parse(stopAt);
+  if (!Number.isFinite(parsed)) return null;
+  const ms = parsed - (nowMs ?? Date.now());
   if (ms <= 0) return "overdue";
   const totalSecs = Math.floor(ms / 1000);
   const hours = Math.floor(totalSecs / 3600);
@@ -135,8 +146,8 @@ export function toneGlyph(tone: RiskTone): "✓" | "⚠" | "✗" | "—" {
  * Plain unsigned USD with thousands separators, no cents (e.g. `"$10,000"`).
  * Returns `"—"` for null. Negative values render as `"-$500"`.
  */
-export function formatUsd(n: number | null): string {
-  if (n === null) return "—";
+export function formatUsd(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return "—";
   const abs = Math.abs(n);
   const formatted = `$${abs.toLocaleString("en-US", {
     minimumFractionDigits: 0,
@@ -149,8 +160,8 @@ export function formatUsd(n: number | null): string {
  * Percentage with one decimal place (e.g. `"4.2%"`). Returns `"—"` for null.
  * Input is a percentage value (0–100), not a fraction.
  */
-export function formatPct(n: number | null): string {
-  if (n === null) return "—";
+export function formatPct(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n)) return "—";
   // Use toPrecision-style via toLocaleString to avoid floating-point drift;
   // one decimal place, strip trailing zeros for whole numbers.
   const formatted = n.toLocaleString("en-US", {

@@ -136,10 +136,12 @@ export function EvalTelemetryDeck({
       });
   }, [summary.baselines]);
 
+  const showStageB = stats.stageBWakeups > 0;
+
   return (
     <div
       data-testid="eval-telemetry-deck"
-      className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3"
+      className={`grid grid-cols-1 md:grid-cols-2 ${showStageB ? "xl:grid-cols-4" : "xl:grid-cols-3"} gap-3`}
     >
       {/* Card 1: Execution Quality */}
       <Card className="p-4 space-y-2.5 border-border-soft bg-surface-card">
@@ -195,15 +197,14 @@ export function EvalTelemetryDeck({
         ) : null}
       </Card>
 
-      {/* Card 2: Stage-B Gate & ONNX */}
+      {/* Card 2: Stage-B Gate & ONNX — only shown when actually active on the run */}
+      {showStageB ? (
       <Card className="p-4 space-y-2.5 border-border-soft bg-surface-card">
         <div className="flex items-center justify-between gap-2">
           <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-text-3">
             Stage-B Gate / ONNX
           </span>
-          <Pill tone={stats.stageBWakeups > 0 ? "info" : "default"}>
-            {stats.stageBWakeups > 0 ? `${stats.stageBWakeups} scored` : "inactive"}
-          </Pill>
+          <Pill tone="info">{`${stats.stageBWakeups} scored`}</Pill>
         </div>
 
         <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums">
@@ -231,6 +232,7 @@ export function EvalTelemetryDeck({
           {stats.avgSizeMult != null ? `${stats.avgSizeMult.toFixed(2)}×` : "—"}
         </div>
       </Card>
+      ) : null}
 
       {/* Card 3: Exit Engine Breakdown */}
       <Card className="p-4 space-y-2 border-border-soft bg-surface-card">

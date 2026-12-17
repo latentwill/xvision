@@ -50,23 +50,24 @@ export function StrategyPipelineStrip({ strategy }: { strategy: Strategy }) {
   const execEnabled = Boolean(strategy.execution_policy?.enabled);
   const exitEnabled = Boolean(strategy.exit_policy?.enabled);
 
-  const stages: StageNode[] = [
-    {
-      key: "regime",
-      step: "01",
-      title: "Regime Binding",
-      subtitle:
-        boundRegimes.length > 0
-          ? boundRegimes.join(" · ")
-          : "Unbound (standalone)",
-      active: boundRegimes.length > 0,
-      tone: boundRegimes.length > 0 ? "violet" : "muted",
-      targetId: "strategy-manifest",
-    },
+  const rawStages: StageNode[] = [
+    ...(boundRegimes.length > 0
+      ? [
+          {
+            key: "regime",
+            step: "01",
+            title: "Regime Binding",
+            subtitle: boundRegimes.join(" · "),
+            active: true,
+            tone: "violet" as const,
+            targetId: "strategy-manifest",
+          },
+        ]
+      : []),
     {
       key: "stage_a",
-      step: "02",
-      title: "Stage-A Signal",
+      step: "01",
+      title: "Entry Signal",
       subtitle: isMechanistic
         ? `${strategy.mechanistic_config?.entry_rules.length ?? 0} mechanistic rules`
         : strategy.filter
@@ -76,24 +77,22 @@ export function StrategyPipelineStrip({ strategy }: { strategy: Strategy }) {
       tone: isMechanistic ? "emerald" : "cyan",
       targetId: isMechanistic ? "strategy-mechanistic" : "strategy-filter",
     },
-    {
-      key: "stage_b",
-      step: "03",
-      title: "Stage-B Gate",
-      subtitle: hasOnnxVeto
-        ? "ONNX meta (<1ms)"
-        : hasLlmVeto
-          ? "DSPy LLM veto"
-          : isMechanistic
-            ? "No veto overlay"
-            : "Agent direct",
-      active: hasOnnxVeto || hasLlmVeto,
-      tone: hasOnnxVeto ? "emerald" : hasLlmVeto ? "amber" : "muted",
-      targetId: isMechanistic ? "strategy-mechanistic" : "strategy-agents",
-    },
+    ...(hasOnnxVeto || hasLlmVeto
+      ? [
+          {
+            key: "stage_b",
+            step: "02",
+            title: "Veto Gate",
+            subtitle: hasOnnxVeto ? "ONNX meta (<1ms)" : "LLM veto",
+            active: true,
+            tone: hasOnnxVeto ? ("emerald" as const) : ("amber" as const),
+            targetId: isMechanistic ? "strategy-mechanistic" : "strategy-agents",
+          },
+        ]
+      : []),
     {
       key: "exec",
-      step: "04",
+      step: "03",
       title: "Execution Policy",
       subtitle: execEnabled
         ? `${strategy.execution_policy?.mode ?? "auto"}${strategy.execution_policy?.post_only ? " · post-only" : ""}`
@@ -104,8 +103,8 @@ export function StrategyPipelineStrip({ strategy }: { strategy: Strategy }) {
     },
     {
       key: "exit",
-      step: "05",
-      title: "Exit Engine",
+      step: "04",
+      title: "Exit Policy",
       subtitle: exitEnabled
         ? `${strategy.exit_policy?.partial_tp_legs.length ?? 0} TP legs${strategy.exit_policy?.atr_trailing_stop?.enabled ? " + ATR trail" : ""}`
         : "Strategy-inline exits",
@@ -114,6 +113,10 @@ export function StrategyPipelineStrip({ strategy }: { strategy: Strategy }) {
       targetId: "strategy-exit-policy",
     },
   ];
+  const stages: StageNode[] = rawStages.map((stage, i) => ({
+    ...stage,
+    step: String(i + 1).padStart(2, "0"),
+  }));
 
   function scrollTo(targetId: string) {
     const el = document.getElementById(targetId);
@@ -128,7 +131,7 @@ export function StrategyPipelineStrip({ strategy }: { strategy: Strategy }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono text-[10.5px] uppercase tracking-[0.14em] text-text-3">
-            0.40 Execution Architecture
+            Execution Pipeline
           </span>
           {boundRegimes.length > 0 ? (
             <Link
@@ -136,17 +139,10 @@ export function StrategyPipelineStrip({ strategy }: { strategy: Strategy }) {
               className="inline-flex items-center gap-1 hover:opacity-80"
             >
               <Pill tone="info">
-                Regime Router: {boundRegimes.join(", ")}
+                Regime: {boundRegimes.join(", ")}
               </Pill>
             </Link>
-          ) : (
-            <Link
-              to="/regime-router"
-              className="text-[11px] font-mono text-text-3 hover:text-text underline underline-offset-2"
-            >
-              Bind in Regime Router →
-            </Link>
-          )}
+          ) : null}
         </div>
 
         <Link
@@ -157,7 +153,15 @@ export function StrategyPipelineStrip({ strategy }: { strategy: Strategy }) {
         </Link>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+      <div
+        className={`grid grid-cols-1 sm:grid-cols-2 ${
+          stages.length >= 5
+            ? "lg:grid-cols-5"
+            : stages.length === 4
+              ? "lg:grid-cols-4"
+              : "lg:grid-cols-3"
+        } gap-2`}
+      >
         {stages.map((stage, idx) => (
           <button
             key={stage.key}

@@ -49,11 +49,9 @@ const TABS = [
   { to: "brokers", label: "Brokers" },
   { to: "wallet", label: "Wallet" },
   { to: "autoresearcher", label: "Autoresearcher" },
-  { to: "decision-models", label: "Decision Models" },
-  { to: "features", label: "Features" },
-  // Marketplace tab removed (QA) — opt-in marketplace settings live on the
-  // marketplace surface itself; the `/settings/marketplace` route is kept
-  // registered so the legacy `identity` redirect and deep links still resolve.
+  // Experimental / unconfigured tabs (Decision Models, Features, Marketplace)
+  // are omitted from the main tab bar while their routes remain registered for
+  // direct deep links.
   { to: "tools", label: "Tools" },
   { to: "danger", label: "Danger zone" },
 ];

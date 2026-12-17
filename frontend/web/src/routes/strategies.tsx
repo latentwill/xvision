@@ -53,14 +53,11 @@ const SHAPE_FILTER: FilterDef = {
 
 const CAPABILITY_FILTER: FilterDef = {
   id: "capability",
-  label: "0.40 stack",
+  label: "Decision mode",
   options: [
-    { value: "all", label: "All stacks" },
+    { value: "all", label: "All modes" },
     { value: "mechanistic", label: "Mechanistic" },
     { value: "agentic", label: "Agentic" },
-    { value: "onnx", label: "ONNX Veto" },
-    { value: "exit", label: "Exit Engine" },
-    { value: "exec", label: "Exec Policy" },
   ],
 };
 

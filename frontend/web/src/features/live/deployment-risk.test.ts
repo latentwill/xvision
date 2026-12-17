@@ -172,6 +172,12 @@ describe("formatEta", () => {
     expect(formatEta(null, NOW)).toBeNull();
   });
 
+  it("undefined or invalid stopAt → null (never '~NaNs left')", () => {
+    expect(formatEta(undefined, NOW)).toBeNull();
+    expect(formatEta("", NOW)).toBeNull();
+    expect(formatEta("not-a-date", NOW)).toBeNull();
+  });
+
   it("past stopAt → 'overdue'", () => {
     const past = new Date(NOW - 60_000).toISOString();
     expect(formatEta(past, NOW)).toBe("overdue");
@@ -217,6 +223,10 @@ describe("toneGlyph", () => {
 
 describe("formatUsd", () => {
   it("null → —", () => expect(formatUsd(null)).toBe("—"));
+  it("undefined / NaN → —", () => {
+    expect(formatUsd(undefined)).toBe("—");
+    expect(formatUsd(Number.NaN)).toBe("—");
+  });
   it("0 → $0", () => expect(formatUsd(0)).toBe("$0"));
   it("10000 → $10,000", () => expect(formatUsd(10000)).toBe("$10,000"));
   it("1234567 → $1,234,567", () => expect(formatUsd(1234567)).toBe("$1,234,567"));
@@ -227,6 +237,10 @@ describe("formatUsd", () => {
 
 describe("formatPct", () => {
   it("null → —", () => expect(formatPct(null)).toBe("—"));
+  it("undefined / NaN → —", () => {
+    expect(formatPct(undefined)).toBe("—");
+    expect(formatPct(Number.NaN)).toBe("—");
+  });
   it("4.2 → 4.2%", () => expect(formatPct(4.2)).toBe("4.2%"));
   it("0 → 0%", () => expect(formatPct(0)).toBe("0%"));
   it("15 → 15%", () => expect(formatPct(15)).toBe("15%"));

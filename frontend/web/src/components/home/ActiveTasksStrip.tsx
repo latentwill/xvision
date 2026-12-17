@@ -67,6 +67,9 @@ function formatElapsed(startedAt: string | null | undefined): string {
 }
 
 function isStuck(run: RunSummary): boolean {
+  // Forward-test runs are intentionally long-lived (days/months); the 2h
+  // backtest stuck heuristic must never flag them.
+  if (run.mode === "fwd") return false;
   if (run.status !== "running") return false;
   if (!run.started_at) return false;
   return Date.now() - new Date(run.started_at).getTime() > TWO_HOURS_MS;
@@ -127,7 +130,10 @@ function RunRow({ run }: { run: RunSummary }) {
   });
 
   const strategyName =
-    run.strategy?.display_name?.trim() || "Unknown strategy";
+    run.strategy?.display_name?.trim() ||
+    run.live_config?.display_name?.trim() ||
+    run.agent_id?.trim() ||
+    "Unknown strategy";
   const stuck = isStuck(run);
 
   return (
@@ -426,14 +432,20 @@ export function ActiveTasksStrip({ deployments }: ActiveTasksStripProps = {}) {
     session !== null && (session.state === "running" || session.state === "paused");
   const activeCycleId = status?.active_cycle_id ?? null;
 
-  // Filter to only inflight runs (defence-in-depth, server should already filter)
-  const inflight = (data ?? []).filter(
-    (r) => r.status === "queued" || r.status === "running",
-  );
-
   // n0k: live/paper deployment rows. Empty => no live group at all.
   const liveDeployments = deployments ?? [];
   const showLive = liveDeployments.length > 0;
+  const liveIds = new Set(liveDeployments.map((d) => d.deployment_id));
+
+  // Filter to only inflight non-forward eval runs (defence-in-depth, server
+  // should already filter status). Forward-test runs belong exclusively to the
+  // "Forward Test · Paper" group above and must not be duplicated here.
+  const inflight = (data ?? []).filter(
+    (r) =>
+      (r.status === "queued" || r.status === "running") &&
+      r.mode !== "fwd" &&
+      !liveIds.has(r.id),
+  );
 
   // While the eval list is still loading AND there's no optimizer cycle AND no
   // live deployments to show, skip render entirely. A live cycle or a live

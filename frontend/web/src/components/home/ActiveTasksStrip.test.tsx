@@ -796,4 +796,69 @@ describe("ActiveTasksStrip — ETA display (awm / stop_at)", () => {
     await screen.findByTestId("deployment-row-dep-noeta");
     expect(screen.queryByTestId("deployment-eta-dep-noeta")).toBeNull();
   });
+
+  it("does NOT render '~NaNs left' when stop_at is omitted (undefined on wire)", async () => {
+    vi.mocked(evalApi.listRuns).mockResolvedValue([]);
+    setStatus(null);
+
+    renderStrip([
+      makeDeployment({
+        deployment_id: "dep-undef-eta",
+        status: "running",
+        stop_at: undefined as unknown as null,
+      }),
+    ]);
+
+    await screen.findByTestId("deployment-row-dep-undef-eta");
+    expect(screen.queryByTestId("deployment-eta-dep-undef-eta")).toBeNull();
+    expect(screen.queryByText(/NaN/)).toBeNull();
+  });
+});
+
+describe("ActiveTasksStrip — forward-test deduplication & strategy name fallback", () => {
+  it("excludes mode='fwd' runs from the eval queue so they are not duplicated or flagged stuck", async () => {
+    const oldStarted = new Date(Date.now() - 14 * 60 * 60 * 1000).toISOString();
+    vi.mocked(evalApi.listRuns).mockResolvedValue([
+      {
+        ...makeRun({
+          id: "fwd-1",
+          agent_id: "s15v2_kelt_htf_c2r_20",
+          strategy: null,
+          started_at: oldStarted,
+        }),
+        mode: "fwd",
+      },
+    ]);
+    setStatus(null);
+
+    renderStrip([
+      makeDeployment({
+        deployment_id: "fwd-1",
+        strategy_id: "s15v2_kelt_htf_c2r_20",
+        strategy_name: "Live Aster Testnet s15v2_kelt_htf_c2r_20",
+        status: "running",
+      }),
+    ]);
+
+    await screen.findByTestId("deployment-row-fwd-1");
+    expect(screen.queryByText(/Unknown strategy/)).toBeNull();
+    expect(screen.queryByText(/may be stuck/)).toBeNull();
+    expect(screen.getByText("1 in flight")).toBeInTheDocument();
+  });
+
+  it("falls back to agent_id when run.strategy is null on an eval queue row", async () => {
+    vi.mocked(evalApi.listRuns).mockResolvedValue([
+      makeRun({
+        id: "bt-1",
+        agent_id: "my_backtest_strat",
+        strategy: null,
+      }),
+    ]);
+    setStatus(null);
+
+    renderStrip([]);
+
+    expect(await screen.findByText("my_backtest_strat")).toBeInTheDocument();
+    expect(screen.queryByText("Unknown strategy")).toBeNull();
+  });
 });

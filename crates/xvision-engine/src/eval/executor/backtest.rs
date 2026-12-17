@@ -4399,13 +4399,19 @@ impl Executor {
         let mut latest_unrealized_pnl: Option<f64> = None;
 
         // CT5: per-bar live_run_state upsert. One SQLite row per live run,
-        // written best-effort after each bar so the dashboard can display
-        // capital-risk state without waiting for the run to finish.
+        // written best-effort on loop start and after every live bar (including
+        // filter-gated bars) so the dashboard always displays honest
+        // capital-risk state and stop ETA without waiting for the first fill.
         let mut risk_veto_count: i64 = 0;
         let live_state = crate::eval::live_run_state::LiveStateStore::new(store.pool().clone());
-        let deployed_capital = initial;
         let strategy_id = run.live_config.as_ref().map(|c| c.strategy_id.clone());
         let strategy_name = run.live_config.as_ref().map(|c| c.display_name.clone());
+        let stop_at_iso = run
+            .live_config
+            .as_ref()
+            .and_then(|c| c.stop_policy.time_limit_secs)
+            .map(|secs| (run.started_at + chrono::Duration::seconds(secs as i64)).to_rfc3339());
+        let mut last_decision_at_iso = store.max_decision_timestamp(&run.id).await.unwrap_or(None);
 
         // Pull the runtime out of the executor for the duration of the
         // loop. The `Mutex` is held across `.await`s on the stream + fills;
@@ -4596,6 +4602,50 @@ impl Executor {
         let mut last_partial_persist = Instant::now();
         let mut last_heartbeat = Instant::now();
         let _ = store.touch_heartbeat(&run.id, std::process::id()).await;
+        // Seed an initial live_run_state snapshot immediately before awaiting
+        // the first live bar so long-cadence runs (15m / 1h / 4h) surface
+        // honest equity, drawdown, daily-loss buffer, and stop_at right away.
+        {
+            let open_notional: f64 = book
+                .open_legs()
+                .iter()
+                .map(|(_, pos, _entry, last_mark)| pos.abs() * *last_mark)
+                .sum();
+            let unrealized: f64 = book
+                .open_legs()
+                .iter()
+                .map(|(_, pos, entry, last_mark)| pos * (last_mark - entry))
+                .sum();
+            let realized_today = book.realized() - daily_realized_at_day_start;
+            let kill_pct = strategy.risk.daily_loss_kill_pct;
+            let (daily_loss_budget_usd, daily_loss_remaining_usd) = if kill_pct > 0.0 {
+                let budget = kill_pct * initial;
+                (Some(budget), Some((budget + realized_today).max(0.0)))
+            } else {
+                (None, None)
+            };
+            latest_unrealized_pnl = Some(unrealized);
+            let _ = store.set_unrealized_pnl(&run.id, latest_unrealized_pnl).await;
+            let snap = crate::eval::live_run_state::LiveRunState {
+                run_id: run.id.clone(),
+                strategy_id: strategy_id.clone(),
+                strategy_name: strategy_name.clone(),
+                deployed_capital_usd: open_notional,
+                equity_usd: Some(equity),
+                unrealized_pnl_usd: Some(unrealized),
+                realized_pnl_usd: if n_trades > 0 { Some(book.realized()) } else { None },
+                realized_today_usd: Some(realized_today),
+                daily_loss_remaining_usd,
+                drawdown_pct: Some(session_tracker.drawdown_pct(equity).unwrap_or(0.0)),
+                peak_equity_usd: Some(peak_equity),
+                risk_veto_count,
+                last_decision_at: last_decision_at_iso.clone(),
+                updated_at: chrono::Utc::now().to_rfc3339(),
+                daily_loss_budget_usd,
+                stop_at: stop_at_iso.clone(),
+            };
+            let _ = live_state.upsert(&snap).await;
+        }
         let mut live_bar_count: u32 = 0;
         loop {
             // (c) cancellation / external stop.
@@ -5098,6 +5148,48 @@ impl Executor {
                 }
             }
             if outcome.filter_gated {
+                // Keep live_run_state and unrealized_pnl fresh on filter-gated
+                // bars too (the common case between setups), without touching
+                // `last_decision_at` since no decision was dispatched.
+                let open_notional: f64 = book
+                    .open_legs()
+                    .iter()
+                    .map(|(_, pos, _entry, last_mark)| pos.abs() * *last_mark)
+                    .sum();
+                let unrealized: f64 = book
+                    .open_legs()
+                    .iter()
+                    .map(|(_, pos, entry, last_mark)| pos * (last_mark - entry))
+                    .sum();
+                let realized_today = book.realized() - daily_realized_at_day_start;
+                let kill_pct = strategy.risk.daily_loss_kill_pct;
+                let (daily_loss_budget_usd, daily_loss_remaining_usd) = if kill_pct > 0.0 {
+                    let budget = kill_pct * initial;
+                    (Some(budget), Some((budget + realized_today).max(0.0)))
+                } else {
+                    (None, None)
+                };
+                let dd_pct = session_tracker.drawdown_pct(equity).unwrap_or(0.0);
+                latest_unrealized_pnl = Some(unrealized);
+                let snap = crate::eval::live_run_state::LiveRunState {
+                    run_id: run.id.clone(),
+                    strategy_id: strategy_id.clone(),
+                    strategy_name: strategy_name.clone(),
+                    deployed_capital_usd: open_notional,
+                    equity_usd: Some(equity),
+                    unrealized_pnl_usd: Some(unrealized),
+                    realized_pnl_usd: if n_trades > 0 { Some(book.realized()) } else { None },
+                    realized_today_usd: Some(realized_today),
+                    daily_loss_remaining_usd,
+                    drawdown_pct: Some(dd_pct),
+                    peak_equity_usd: Some(peak_equity),
+                    risk_veto_count,
+                    last_decision_at: last_decision_at_iso.clone(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                    daily_loss_budget_usd,
+                    stop_at: stop_at_iso.clone(),
+                };
+                let _ = live_state.upsert(&snap).await;
                 continue;
             }
 
@@ -5226,10 +5318,21 @@ impl Executor {
             if outcome.risk_vetoed {
                 risk_veto_count += 1;
             }
+            last_decision_at_iso = Some(decision_ts.to_rfc3339());
             {
                 let realized_today = book.realized() - daily_realized_at_day_start;
                 let kill_pct = strategy.risk.daily_loss_kill_pct;
-                let daily_loss_remaining = (kill_pct * initial + realized_today).max(0.0);
+                let (daily_loss_budget_usd, daily_loss_remaining_usd) = if kill_pct > 0.0 {
+                    let budget = kill_pct * initial;
+                    (Some(budget), Some((budget + realized_today).max(0.0)))
+                } else {
+                    (None, None)
+                };
+                let open_notional: f64 = book
+                    .open_legs()
+                    .iter()
+                    .map(|(_, pos, _entry, last_mark)| pos.abs() * *last_mark)
+                    .sum();
                 let unrealized: f64 = book
                     .open_legs()
                     .iter()
@@ -5239,23 +5342,19 @@ impl Executor {
                     run_id: run.id.clone(),
                     strategy_id: strategy_id.clone(),
                     strategy_name: strategy_name.clone(),
-                    deployed_capital_usd: deployed_capital,
+                    deployed_capital_usd: open_notional,
                     equity_usd: Some(equity),
                     unrealized_pnl_usd: Some(unrealized),
-                    realized_pnl_usd: Some(book.realized()),
+                    realized_pnl_usd: if n_trades > 0 { Some(book.realized()) } else { None },
                     realized_today_usd: Some(realized_today),
-                    daily_loss_remaining_usd: Some(daily_loss_remaining),
+                    daily_loss_remaining_usd,
                     drawdown_pct: Some(drawdown_pct),
                     peak_equity_usd: Some(peak_equity),
                     risk_veto_count,
-                    last_decision_at: Some(decision_ts.to_rfc3339()),
+                    last_decision_at: last_decision_at_iso.clone(),
                     updated_at: chrono::Utc::now().to_rfc3339(),
-                    daily_loss_budget_usd: Some(kill_pct * initial),
-                    stop_at: run
-                        .live_config
-                        .as_ref()
-                        .and_then(|c| c.stop_policy.time_limit_secs)
-                        .map(|secs| (run.started_at + chrono::Duration::seconds(secs as i64)).to_rfc3339()),
+                    daily_loss_budget_usd,
+                    stop_at: stop_at_iso.clone(),
                 };
                 let _ = live_state.upsert(&snap).await;
                 // CT5 Task 8: broadcast the per-bar state snapshot over SSE so

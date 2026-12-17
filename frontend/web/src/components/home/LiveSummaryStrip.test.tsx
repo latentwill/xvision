@@ -234,4 +234,29 @@ describe("LiveSummaryStrip", () => {
     // The live-count span must include the paper qualifier.
     expect(liveCount.textContent).toMatch(/paper/i);
   });
+
+  it("counts active paper/testnet forward-test runs (eval_mode='fwd', is_live_money=false) as forward-test · paper, not non-live", async () => {
+    vi.mocked(agentRunsApi.listAgentRuns).mockResolvedValue([
+      paper({
+        run_id: "aster-1",
+        eval_mode: "fwd",
+        eval_run_status: "running",
+        is_live_money: false,
+      }),
+      paper({
+        run_id: "aster-2",
+        eval_mode: "fwd",
+        eval_run_status: "running",
+        is_live_money: false,
+      }),
+    ]);
+
+    renderStrip();
+
+    const liveCount = await screen.findByTestId("live-count");
+    expect(liveCount).toHaveTextContent("2");
+    expect(liveCount).toHaveTextContent(/forward-test/i);
+    expect(liveCount).toHaveTextContent(/paper/i);
+    expect(screen.queryByTestId("non-live-count")).toBeNull();
+  });
 });
