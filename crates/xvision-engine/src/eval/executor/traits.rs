@@ -282,6 +282,46 @@ pub struct FillRequest {
     /// `latency_fraction = decision_to_fill_ms / bar_duration_ms`.
     /// `0` → treated as zero latency.
     pub bar_duration_ms: u64,
+    /// Optional stop-loss distance in percent (e.g. `3.0` for 3%).
+    /// When set, `risk_pct * equity` is divided by `stop_loss_pct / 100.0`
+    /// to obtain risk-based notional instead of treating risk budget as raw notional.
+    pub stop_loss_pct: Option<f64>,
+    /// Optional cap on single-position notional as a percent of equity
+    /// (e.g. `25.0` for 25% of NAV).
+    pub max_position_pct_nav: Option<f64>,
+}
+
+/// Compute target base-asset units for an entry fill.
+///
+/// When `stop_loss_pct` is present and positive, sizes by risk:
+/// `notional = (equity * risk_pct) / (stop_loss_pct / 100.0)`.
+/// Otherwise preserves the legacy fallback `notional = equity * risk_pct`.
+/// When `max_position_pct_nav` is present and positive, caps notional at
+/// `equity * (max_position_pct_nav / 100.0)`.
+pub fn compute_entry_units(
+    equity: f64,
+    risk_pct: f64,
+    entry_price: f64,
+    stop_loss_pct: Option<f64>,
+    max_position_pct_nav: Option<f64>,
+) -> f64 {
+    if !equity.is_finite()
+        || !risk_pct.is_finite()
+        || !entry_price.is_finite()
+        || entry_price <= 0.0
+    {
+        return 0.0;
+    }
+    let usd_at_risk = (equity * risk_pct).max(0.0);
+    let raw_notional = match stop_loss_pct.filter(|s| s.is_finite() && *s > 0.0) {
+        Some(sl_pct) => usd_at_risk / (sl_pct / 100.0),
+        None => usd_at_risk,
+    };
+    let capped_notional = match max_position_pct_nav.filter(|c| c.is_finite() && *c > 0.0) {
+        Some(pct) => raw_notional.min((equity * (pct / 100.0)).max(0.0)),
+        None => raw_notional,
+    };
+    (capped_notional / entry_price).max(0.0)
 }
 
 /// The fill outcome returned by `FillSink::submit`. Mirrors the
@@ -432,8 +472,13 @@ pub(crate) fn simulate_fill_inner(a: &FillRequest) -> FillRecord {
     let approx_units = if want_flat {
         a.pos.abs()
     } else {
-        let usd_at_risk = a.equity * a.risk_pct;
-        let units = (usd_at_risk / a.next_open).max(0.0);
+        let units = compute_entry_units(
+            a.equity,
+            a.risk_pct,
+            a.next_open,
+            a.stop_loss_pct,
+            a.max_position_pct_nav,
+        );
         if a.pos != 0.0 {
             // Reversing: pay close leg + open leg.
             a.pos.abs() + units
@@ -508,8 +553,13 @@ pub(crate) fn simulate_fill_inner(a: &FillRequest) -> FillRecord {
     let new_pos_units = if want_flat {
         0.0
     } else {
-        let usd_at_risk = a.equity * a.risk_pct;
-        let units = (usd_at_risk / fill_price).max(0.0);
+        let units = compute_entry_units(
+            a.equity,
+            a.risk_pct,
+            fill_price,
+            a.stop_loss_pct,
+            a.max_position_pct_nav,
+        );
         if want_long {
             units
         } else {
@@ -615,6 +665,8 @@ mod tests {
             bar_close: 100.5,
             decision_to_fill_ms: 0,
             bar_duration_ms: 3_600_000,
+            stop_loss_pct: None,
+            max_position_pct_nav: None,
         }
     }
 
@@ -719,5 +771,25 @@ mod tests {
             rec.fill_price.unwrap(),
             expected,
         );
+    }
+
+    #[test]
+    fn compute_entry_units_uses_stop_loss_and_nav_cap() {
+        // 4h olympus BTC case: equity=$2500, risk=1.5% ($37.50), SL=3% -> raw=$1250,
+        // capped at 25% NAV ($625) -> 625 / 45020.7 = 0.01388 BTC (>> 0.001 minQty).
+        let u4h = compute_entry_units(2_500.0, 0.015, 45_020.7, Some(3.0), Some(25.0));
+        assert!((u4h - 625.0 / 45_020.7).abs() < 1e-9, "u4h={u4h}");
+
+        // 15m olympus BTC case: equity=$2500, risk=1.5% ($37.50), SL=3% -> raw=$1250,
+        // cap=50% NAV ($1250) -> 1250 / 46514.5 = 0.02687 BTC.
+        let u15m = compute_entry_units(2_500.0, 0.015, 46_514.5, Some(3.0), Some(50.0));
+        assert!((u15m - 1_250.0 / 46_514.5).abs() < 1e-9, "u15m={u15m}");
+
+        // Legacy fallback when stop_loss_pct is None preserves equity * risk_pct / price.
+        let legacy = compute_entry_units(2_500.0, 0.015, 45_020.7, None, None);
+        assert!((legacy - 37.5 / 45_020.7).abs() < 1e-9, "legacy={legacy}");
+
+        // Degenerate price returns 0.
+        assert_eq!(compute_entry_units(2_500.0, 0.015, 0.0, Some(3.0), Some(25.0)), 0.0);
     }
 }

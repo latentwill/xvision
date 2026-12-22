@@ -32,6 +32,8 @@ fn base_req(pos: f64, entry: f64, action: &str, next_open: f64) -> FillRequest {
         bar_close: next_open,
         decision_to_fill_ms: 0,
         bar_duration_ms: 3_600_000,
+        stop_loss_pct: None,
+        max_position_pct_nav: None,
     }
 }
 

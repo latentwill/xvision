@@ -45,7 +45,7 @@ use xvision_execution::broker_surface::{
 };
 
 use crate::agent::observability::{fresh_span_id, ObsEmitter};
-use crate::eval::executor::traits::{FillRecord, FillRequest, FillSink};
+use crate::eval::executor::traits::{compute_entry_units, FillRecord, FillRequest, FillSink};
 use crate::eval::orders::OrderState;
 use crate::eval::scenario::FillProvenance;
 use xvision_observability::BrokerCallOutcome;
@@ -121,8 +121,13 @@ impl FillSink for RealBrokerFills {
         let target_pos = if want_flat {
             0.0
         } else {
-            let usd_at_risk = req.equity * req.risk_pct;
-            let units = (usd_at_risk / req.next_open).max(0.0);
+            let units = compute_entry_units(
+                req.equity,
+                req.risk_pct,
+                req.next_open,
+                req.stop_loss_pct,
+                req.max_position_pct_nav,
+            );
             if want_long {
                 units
             } else {
@@ -496,6 +501,8 @@ use std::sync::Arc;
             bar_close: 110.0,
             decision_to_fill_ms: 0,
             bar_duration_ms: 60_000,
+            stop_loss_pct: None,
+            max_position_pct_nav: None,
         }
     }
 

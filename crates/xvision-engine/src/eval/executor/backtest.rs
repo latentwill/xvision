@@ -3460,6 +3460,11 @@ impl Executor {
                                 bar_close: fill_bar_close,
                                 decision_to_fill_ms: scenario.venue.latency.decision_to_fill_ms,
                                 bar_duration_ms: bar_secs * 1_000,
+                                stop_loss_pct: strategy
+                                    .exit_policy
+                                    .as_ref()
+                                    .and_then(|ep| ep.hard_stop_loss_pct),
+                                max_position_pct_nav: Some(strategy.risk.max_position_pct_nav),
                             })
                             .await;
 
@@ -6467,6 +6472,11 @@ impl Executor {
                     bar_close: bar.close,
                     decision_to_fill_ms: scenario.venue.latency.decision_to_fill_ms,
                     bar_duration_ms: u64::from(strategy.manifest.decision_cadence_minutes.max(1)) * 60_000,
+                    stop_loss_pct: strategy
+                        .exit_policy
+                        .as_ref()
+                        .and_then(|ep| ep.hard_stop_loss_pct),
+                    max_position_pct_nav: Some(strategy.risk.max_position_pct_nav),
                 })
                 .await
         };
@@ -6826,6 +6836,8 @@ impl Executor {
                     bar_close: reference,
                     decision_to_fill_ms: scenario.venue.latency.decision_to_fill_ms,
                     bar_duration_ms: u64::from(strategy.manifest.decision_cadence_minutes.max(1)) * 60_000,
+                    stop_loss_pct: None,
+                    max_position_pct_nav: None,
                 })
                 .await;
 
@@ -8672,6 +8684,8 @@ fn live_sltp_close_request(
         bar_close: next_open,
         decision_to_fill_ms: 0,
         bar_duration_ms: bar_duration_minutes.max(1) * 60_000,
+        stop_loss_pct: None,
+        max_position_pct_nav: None,
     }
 }
 

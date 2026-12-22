@@ -143,6 +143,8 @@ fn golden_request(pos: f64, action: &str) -> FillRequest {
         bar_close: 60_500.0,
         decision_to_fill_ms: 0,
         bar_duration_ms: 3_600_000,
+        stop_loss_pct: None,
+        max_position_pct_nav: None,
     }
 }
 

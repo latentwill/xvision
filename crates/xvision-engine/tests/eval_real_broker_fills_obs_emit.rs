@@ -55,6 +55,8 @@ fn req(action: &str, pos: f64, equity: f64, risk_pct: f64, next_open: f64) -> Fi
         bar_close: next_open,
         decision_to_fill_ms: 0,
         bar_duration_ms: 3_600_000,
+        stop_loss_pct: None,
+        max_position_pct_nav: None,
     }
 }
 
