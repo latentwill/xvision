@@ -1164,11 +1164,44 @@ pub async fn serve(
     let phase = std::time::Instant::now();
     match api_eval::fail_orphan_runs(&state.api_context()).await {
         Ok(0) => {}
-        Ok(n) => tracing::info!(
-            target: "xvision::dashboard",
-            reconciled = n,
-            "swept orphan eval runs at startup",
-        ),
+        Ok(n) => {
+            tracing::info!(
+                target: "xvision::dashboard",
+                reconciled = n,
+                "swept orphan eval runs at startup",
+            );
+            // Opt-in auto-reconnect for forward-test runs orphaned by a daemon restart.
+            let auto_resume = std::env::var("XVN_AUTO_RESUME_FWD")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            if auto_resume {
+                let ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT id FROM eval_runs \
+                     WHERE mode = 'fwd' AND status = 'disconnected' \
+                       AND error LIKE 'process_exited_unexpectedly%' \
+                     ORDER BY started_at ASC",
+                )
+                .fetch_all(&state.pool)
+                .await
+                .unwrap_or_default();
+                let ctx = state.api_context();
+                for rid in ids {
+                    match api_eval::resume_disconnected_run(&ctx, &rid).await {
+                        Ok(_) => tracing::info!(
+                            target: "xvision::dashboard",
+                            run_id = %rid,
+                            "auto-resumed disconnected forward run at startup",
+                        ),
+                        Err(e) => tracing::warn!(
+                            target: "xvision::dashboard",
+                            run_id = %rid,
+                            error = %e,
+                            "failed to auto-resume disconnected forward run at startup",
+                        ),
+                    }
+                }
+            }
+        }
         Err(e) => tracing::warn!(
             target: "xvision::dashboard",
             error = %e,

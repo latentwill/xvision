@@ -86,6 +86,21 @@ impl Default for ReconcileSource {
     }
 }
 
+/// Format a concise one-line summary of material position drift across assets.
+/// Returns `None` when there are no material mismatches.
+pub fn drift_summary(diffs: &[ReconcileDiff]) -> Option<String> {
+    let parts: Vec<String> = diffs
+        .iter()
+        .filter(|d| d.material)
+        .map(|d| format!("{}: broker={} expected={} (delta={:+.6})", d.asset, d.broker_size, d.expected_size, d.delta))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReconcileResult {
     /// True iff broker and expected positions agree on every asset.
@@ -793,5 +808,32 @@ mod tests {
         assert_eq!(positions[0].size, 1.0);
         // Reported PnL honored verbatim.
         assert_eq!(positions[0].mark_to_market_usd, 3100.0);
+    }
+
+    #[test]
+    fn drift_summary_formats_only_material_diffs() {
+        let diffs = vec![
+            ReconcileDiff {
+                asset: "ETH/USD".into(),
+                broker_size: 0.1,
+                expected_size: 0.1,
+                delta: 0.0,
+                entry_bps_diff: None,
+                material: false,
+                reason: None,
+            },
+            ReconcileDiff {
+                asset: "SOL/USD".into(),
+                broker_size: 2.62,
+                expected_size: 0.0,
+                delta: 2.62,
+                entry_bps_diff: None,
+                material: true,
+                reason: Some("orphaned".into()),
+            },
+        ];
+        let summary = drift_summary(&diffs).expect("has material drift");
+        assert!(summary.contains("SOL/USD"), "summary={summary}");
+        assert!(!summary.contains("ETH/USD"), "summary={summary}");
     }
 }
