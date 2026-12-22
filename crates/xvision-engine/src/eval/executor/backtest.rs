@@ -4497,6 +4497,10 @@ impl Executor {
         // health signal (limits.rs contract), unlike the cumulative
         // `skipped_dispatches` above which never resets.
         let mut consecutive_skips: u64 = 0;
+        // Consecutive broker_min_order_size rejections — reset to 0 on a
+        // successful fill. Aborts via `repeated_broker_error` once N=3 consecutive
+        // rejections occur so a single undersized order doesn't kill the run.
+        let mut consecutive_min_order_rejections: u32 = 0;
 
         tracing::info!(
             target: "xvision_engine::live_executor",
@@ -5237,9 +5241,28 @@ impl Executor {
                         error_message = %msg,
                         "live broker: unsupported trade skipped (no-fill, run continues)"
                     );
+                } else if class == BrokerErrorClass::MinOrderSize {
+                    consecutive_min_order_rejections += 1;
+                    const MAX_CONSECUTIVE_MIN_ORDER: u32 = 3;
+                    if consecutive_min_order_rejections >= MAX_CONSECUTIVE_MIN_ORDER {
+                        anyhow::bail!(
+                            "repeated_broker_error: aborted after {consecutive_min_order_rejections} consecutive {} rejections; last error: {msg}",
+                            class.as_tag()
+                        );
+                    }
+                    tracing::warn!(
+                        target: "xvision_engine::live_executor",
+                        error_class = class.as_tag(),
+                        consecutive = consecutive_min_order_rejections,
+                        max_consecutive = MAX_CONSECUTIVE_MIN_ORDER,
+                        error_message = %msg,
+                        "live broker: min-order-size rejection skipped (no-fill, run continues)"
+                    );
                 } else {
                     anyhow::bail!("[{}] live broker submit failed: {}", class.as_tag(), msg);
                 }
+            } else if outcome.fill_happened {
+                consecutive_min_order_rejections = 0;
             }
             // CT5 honesty (§6.1): source drawdown from the ONE session-tracker
             // authority instead of re-deriving it with a literal-0 fallback. The

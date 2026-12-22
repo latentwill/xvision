@@ -21,7 +21,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xvision_engine::eval::determinism::read_receipt;
-use xvision_engine::eval::run::RunStatus;
+use xvision_engine::eval::run::{RunMode, RunStatus};
 
 use xvision_engine::api::chart::{self as chart_api, CompareChartPayload, RunChartEvent, RunChartPayload};
 use xvision_engine::api::eval::{
@@ -296,17 +296,27 @@ pub async fn pause_run(
     Ok(Json(eval::summarise_run(run)))
 }
 
-/// `POST /api/eval/runs/:id/resume` — clear the per-run `paused` flag.
+/// `POST /api/eval/runs/:id/resume` — resume a paused or disconnected run.
 ///
-/// Counterpart to [`pause_run`]. Idempotent. Returns the refreshed
-/// `RunSummary`.
+/// For `Disconnected` forward-test runs, delegates to
+/// [`eval::resume_disconnected_run`] (rebuilding the ledger from persisted
+/// decisions + equity and respawning the executor). Otherwise clears the
+/// per-run `paused` flag. Idempotent. Returns the refreshed `RunSummary`.
 pub async fn resume_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<RunSummary>, DashboardError> {
-    let run = eval::resume(&state.api_context(), &id).await?;
+    let ctx = state.api_context();
+    let existing = eval::get_run(&ctx, &id).await?;
+    let summary = if existing.summary.status == RunStatus::Disconnected.as_str()
+        && existing.summary.mode == RunMode::Forward.as_str()
+    {
+        eval::resume_disconnected_run(&ctx, &id).await?.summary
+    } else {
+        eval::summarise_run(eval::resume(&ctx, &id).await?)
+    };
     state.eval_run_cache_invalidate(&id);
-    Ok(Json(eval::summarise_run(run)))
+    Ok(Json(summary))
 }
 
 /// `POST /api/eval/runs/:id/flatten` — request a one-shot "flatten positions".
