@@ -254,6 +254,8 @@ async fn simulated_fill_realized_pnl_subtracts_nonzero_fee_on_open_and_close() {
             bar_close: 50_000.0,
             decision_to_fill_ms: 0,
             bar_duration_ms: 3_600_000,
+            stop_loss_pct: None,
+            max_position_pct_nav: None,
         })
         .await;
     let open_fee = open.fee.expect("open fee");
@@ -288,6 +290,8 @@ async fn simulated_fill_realized_pnl_subtracts_nonzero_fee_on_open_and_close() {
             bar_close: 50_100.0,
             decision_to_fill_ms: 0,
             bar_duration_ms: 3_600_000,
+            stop_loss_pct: None,
+            max_position_pct_nav: None,
         })
         .await;
     let close_fee = close.fee.expect("close fee");

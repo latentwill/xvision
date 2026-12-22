@@ -37,6 +37,8 @@ fn req_with_latency(
         bar_close,
         decision_to_fill_ms,
         bar_duration_ms,
+        stop_loss_pct: None,
+        max_position_pct_nav: None,
     }
 }
 
@@ -158,6 +160,8 @@ fn zero_bar_duration_ms_falls_back_to_next_open() {
         bar_close: 105.0,
         decision_to_fill_ms: 1_000,
         bar_duration_ms: 0, // zero → no latency
+        stop_loss_pct: None,
+        max_position_pct_nav: None,
     };
     // Use simulate_fill_inner via SimulatedFills submit.
     // We just verify it compiles and runs without panic.
