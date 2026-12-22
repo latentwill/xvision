@@ -29,6 +29,7 @@ pub mod export;
 pub mod filter_hook;
 pub mod finalize_writer;
 pub mod findings;
+pub mod fleet;
 pub mod guardrail_summary;
 pub mod guardrails;
 pub mod limits;

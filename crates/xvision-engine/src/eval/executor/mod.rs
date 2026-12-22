@@ -33,6 +33,85 @@ pub(crate) mod sltp;
 pub mod trace_types;
 pub mod trader_output;
 pub mod traits;
+
+/// Decision returned by [`BrokerCircuitBreaker::record_error`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CircuitDecision {
+    /// Non-fatal rejection: log and continue the live run.
+    Skip { consecutive: u32, max_consecutive: u32 },
+    /// Fatal rejection or threshold tripped: abort the live run with this message.
+    Abort(String),
+}
+
+/// Tracks consecutive identical recoverable broker rejections for a live run.
+///
+/// - Structural `UnsupportedAsset` rejections always skip.
+/// - Recoverable rejections (`MinOrderSize`, `RateLimited`, `InsufficientFunds`,
+///   `PositionAlreadyOpen`, `MarketClosed`) skip until `max_consecutive`
+///   identical errors happen in a row, then abort with `repeated_broker_error`.
+/// - Alternating recoverable error classes do not accumulate.
+/// - Successful fills reset the streak.
+/// - Fatal classes (`AuthFailed`, `NetworkUnreachable`, `Unknown`) abort immediately.
+#[derive(Debug, Clone)]
+pub struct BrokerCircuitBreaker {
+    last_class: Option<xvision_execution::broker_surface::BrokerErrorClass>,
+    consecutive: u32,
+    max_consecutive: u32,
+}
+
+impl BrokerCircuitBreaker {
+    pub fn new(max_consecutive: u32) -> Self {
+        Self {
+            last_class: None,
+            consecutive: 0,
+            max_consecutive: max_consecutive.max(1),
+        }
+    }
+
+    pub fn record_fill(&mut self) {
+        self.last_class = None;
+        self.consecutive = 0;
+    }
+
+    pub fn record_error(
+        &mut self,
+        class: xvision_execution::broker_surface::BrokerErrorClass,
+        msg: &str,
+    ) -> CircuitDecision {
+        use xvision_execution::broker_surface::BrokerErrorClass;
+
+        if class == BrokerErrorClass::UnsupportedAsset {
+            return CircuitDecision::Skip {
+                consecutive: 0,
+                max_consecutive: self.max_consecutive,
+            };
+        }
+        if !class.is_recoverable() {
+            return CircuitDecision::Abort(format!(
+                "[{}] live broker submit failed: {msg}",
+                class.as_tag()
+            ));
+        }
+        if self.last_class == Some(class) {
+            self.consecutive += 1;
+        } else {
+            self.last_class = Some(class);
+            self.consecutive = 1;
+        }
+        if self.consecutive >= self.max_consecutive {
+            CircuitDecision::Abort(format!(
+                "repeated_broker_error: aborted after {} consecutive {} rejections; last error: {msg}",
+                self.consecutive,
+                class.as_tag()
+            ))
+        } else {
+            CircuitDecision::Skip {
+                consecutive: self.consecutive,
+                max_consecutive: self.max_consecutive,
+            }
+        }
+    }
+}
 pub mod wall_clock;
 
 pub use byreal_spot_marks::ByrealSpotPriceFetcher;
@@ -336,5 +415,66 @@ mod tests {
              error=Some(\"User not found.\")"
         );
         assert_eq!(classify_run_failure(&e), "sidecar_auth");
+    }
+
+    #[test]
+    fn broker_circuit_breaker_skips_until_three_consecutive_identical_errors() {
+        use xvision_execution::broker_surface::BrokerErrorClass;
+        let mut cb = BrokerCircuitBreaker::new(3);
+        assert_eq!(
+            cb.record_error(BrokerErrorClass::MinOrderSize, "too small"),
+            CircuitDecision::Skip {
+                consecutive: 1,
+                max_consecutive: 3
+            }
+        );
+        assert_eq!(
+            cb.record_error(BrokerErrorClass::MinOrderSize, "too small"),
+            CircuitDecision::Skip {
+                consecutive: 2,
+                max_consecutive: 3
+            }
+        );
+        match cb.record_error(BrokerErrorClass::MinOrderSize, "too small") {
+            CircuitDecision::Abort(msg) => {
+                assert!(msg.starts_with("repeated_broker_error:"), "msg={msg}");
+                assert_eq!(classify_run_failure(&anyhow::anyhow!(msg)), "repeated_broker_error");
+            }
+            other => panic!("expected Abort, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn broker_circuit_breaker_resets_on_fill_and_alternating_classes() {
+        use xvision_execution::broker_surface::BrokerErrorClass;
+        let mut cb = BrokerCircuitBreaker::new(3);
+        assert!(matches!(
+            cb.record_error(BrokerErrorClass::MinOrderSize, "a"),
+            CircuitDecision::Skip { consecutive: 1, .. }
+        ));
+        assert!(matches!(
+            cb.record_error(BrokerErrorClass::MinOrderSize, "b"),
+            CircuitDecision::Skip { consecutive: 2, .. }
+        ));
+        // A successful fill clears the streak.
+        cb.record_fill();
+        assert!(matches!(
+            cb.record_error(BrokerErrorClass::MinOrderSize, "c"),
+            CircuitDecision::Skip { consecutive: 1, .. }
+        ));
+        // Alternating recoverable error class resets streak to 1.
+        assert!(matches!(
+            cb.record_error(BrokerErrorClass::RateLimited, "429"),
+            CircuitDecision::Skip { consecutive: 1, .. }
+        ));
+        assert!(matches!(
+            cb.record_error(BrokerErrorClass::MinOrderSize, "d"),
+            CircuitDecision::Skip { consecutive: 1, .. }
+        ));
+        // Fatal error aborts immediately.
+        assert!(matches!(
+            cb.record_error(BrokerErrorClass::AuthFailed, "bad key"),
+            CircuitDecision::Abort(_)
+        ));
     }
 }

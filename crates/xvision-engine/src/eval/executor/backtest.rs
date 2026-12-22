@@ -81,7 +81,7 @@ use crate::strategies::{
 use crate::tools::ToolRegistry;
 
 use super::trader_output::TraderOutput;
-use xvision_execution::broker_surface::{BrokerErrorClass, BrokerSurface};
+use xvision_execution::broker_surface::BrokerSurface;
 
 pub(crate) struct LiveRuntime {
     /// Multi-asset live bar fanout. A single active asset is a 1-element
@@ -4497,6 +4497,9 @@ impl Executor {
         // health signal (limits.rs contract), unlike the cumulative
         // `skipped_dispatches` above which never resets.
         let mut consecutive_skips: u64 = 0;
+        // Tracks consecutive identical recoverable broker rejections so a single
+        // transient/min-order-size rejection skips instead of killing the run.
+        let mut broker_cb = crate::eval::executor::BrokerCircuitBreaker::new(3);
 
         tracing::info!(
             target: "xvision_engine::live_executor",
@@ -5230,16 +5233,26 @@ impl Executor {
             // the run continues. All other rejection classes terminate the run
             // so the operator sees the failure immediately.
             if let Some((class, msg)) = outcome.broker_error {
-                if class == BrokerErrorClass::UnsupportedAsset {
-                    tracing::warn!(
-                        target: "xvision_engine::live_executor",
-                        error_class = class.as_tag(),
-                        error_message = %msg,
-                        "live broker: unsupported trade skipped (no-fill, run continues)"
-                    );
-                } else {
-                    anyhow::bail!("[{}] live broker submit failed: {}", class.as_tag(), msg);
+                match broker_cb.record_error(class, &msg) {
+                    crate::eval::executor::CircuitDecision::Skip {
+                        consecutive,
+                        max_consecutive,
+                    } => {
+                        tracing::warn!(
+                            target: "xvision_engine::live_executor",
+                            error_class = class.as_tag(),
+                            consecutive,
+                            max_consecutive,
+                            error_message = %msg,
+                            "live broker: rejection skipped (no-fill, run continues)"
+                        );
+                    }
+                    crate::eval::executor::CircuitDecision::Abort(err_msg) => {
+                        anyhow::bail!("{err_msg}");
+                    }
                 }
+            } else if outcome.fill_happened {
+                broker_cb.record_fill();
             }
             // CT5 honesty (§6.1): source drawdown from the ONE session-tracker
             // authority instead of re-deriving it with a literal-0 fallback. The

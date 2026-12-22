@@ -322,6 +322,50 @@ impl LiveConfig {
     }
 }
 
+/// Known venue minimum lot rules for pre-flight launch checks.
+/// Returns `(min_qty, min_notional_usd)` when known.
+pub fn known_min_order_limits(venue: &str, asset: &str) -> Option<(f64, f64)> {
+    if !venue.eq_ignore_ascii_case("aster") {
+        return None;
+    }
+    let base = aster_base(asset).ok()?.to_string();
+    match base.as_str() {
+        "BTC" => Some((0.001, 5.0)),
+        "ETH" => Some((0.001, 5.0)),
+        "SOL" => Some((0.01, 5.0)),
+        _ => None,
+    }
+}
+
+/// Pre-flight check that estimated entry size clears known venue minimums.
+pub fn check_live_lot_size(
+    venue: &str,
+    asset: &str,
+    capital_initial: f64,
+    risk_pct: f64,
+    ref_price: f64,
+    stop_loss_pct: Option<f64>,
+    max_position_pct_nav: Option<f64>,
+) -> Result<(), String> {
+    let Some((min_qty, min_notional)) = known_min_order_limits(venue, asset) else {
+        return Ok(());
+    };
+    let units = crate::eval::executor::traits::compute_entry_units(
+        capital_initial,
+        risk_pct,
+        ref_price,
+        stop_loss_pct,
+        max_position_pct_nav,
+    );
+    let notional = units * ref_price;
+    if units < min_qty || notional < min_notional {
+        return Err(format!(
+            "pre-flight lot-size check failed for {venue} {asset}: estimated order {units:.6} (${notional:.2}) is below minimum {min_qty} / ${min_notional:.2}; increase capital.initial or risk_pct_per_trade"
+        ));
+    }
+    Ok(())
+}
+
 fn default_live_granularity() -> BarGranularity {
     BarGranularity::Minute1
 }
@@ -850,5 +894,25 @@ mod tests {
         // struct). The empty-object form lets the launch endpoint surface the
         // shape unambiguously.
         assert_eq!(policy.as_object().map(|o| o.len()), Some(0));
+    }
+
+    #[test]
+    fn lot_size_preflight_catches_undersized_aster_btc() {
+        // Legacy sizing on $2,500 * 1.5% = $37.50 -> 0.000833 BTC < 0.001 minQty.
+        let err = check_live_lot_size("aster", "BTC/USD", 2_500.0, 0.015, 45_020.7, None, None)
+            .expect_err("must reject undersized BTC");
+        assert!(err.contains("0.001"), "err={err}");
+
+        // Risk-based sizing with 3% stop and 25% NAV cap -> $625 -> 0.01388 BTC (passes).
+        check_live_lot_size(
+            "aster",
+            "BTC/USD",
+            2_500.0,
+            0.015,
+            45_020.7,
+            Some(3.0),
+            Some(25.0),
+        )
+        .expect("risk-based sizing clears minQty");
     }
 }
